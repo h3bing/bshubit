@@ -10,7 +10,7 @@
 | 8 | `L1-base/hub_lz4.bs` | L1-base | 309 | 10 | used | 8/8 | N | 0 | 7 | 0/0 | 85 | 无@score |
 | 9 | `L1-base/hub_math.bs` | L1-base | 29 | 2 | used | 8/8 | N | 0 | 0 | 0/0 | 7 | 无@score |
 | 10 | `L1-base/hub_meta.bs` | L1-base | 195 | 12 | used | 8/8 | N | 2 | 12 | 0/2 | 20 | 无@score |
-| 11 | `L1-base/hub_ptr.bs` | L1-base | 143 | 28 | used | 8/8 | N | 0 | 27 | 0/0 | 7 | 无@score |
+| 11 | `L1-base/hub_ptr.bs` | L1-base | 156 | 30 | used | 8/8 | N | 0 | 29 | 0/0 | 7 | 无@score |
 | 12 | `L1-base/hub_ref.bs` | L1-base | 132 | 12 | used | 8/8 | N | 8 | 12 | 0/3 | 17 | 无@score 零引用67% |
 | 13 | `L1-base/hub_slot.bs` | L1-base | 38 | 6 | used | 8/8 | N | 6 | 6 | 0/4 | 3 | 无@score 零引用100% |
 | 14 | `L1-base/hub_text.bs` | L1-base | 942 | 48 | used | 8/8 | Y | 20 | 30 | 0/6 | 68 |  |
@@ -129,9 +129,9 @@
 | 127 | `L4-domain/codec/video/anim_gif.bs` | L4-domain/codec | 617 | 10 | used | 7/8 | N | 1 | 8 | 1/2 | 162 | 头注-ai_keywords 无@score |
 | 128 | `L4-domain/codec/video/apng.bs` | L4-domain/codec | 771 | 11 | used | 7/8 | N | 1 | 8 | 1/2 | 160 | 头注-ai_keywords 无@score |
 | 129 | `L4-domain/codec/video/ass.bs` | L4-domain/codec | 513 | 12 | used | 8/8 | N | 1 | 10 | 0/1 | 97 | 无@score |
-| 130 | `L4-domain/codec/video/avi.bs` | L4-domain/codec | 1132 | 41 | used | 8/8 | N | 2 | 36 | 6/9 | 295 | 无@score |
-| 131 | `L4-domain/codec/video/mkv.bs` | L4-domain/codec | 2138 | 74 | used | 8/8 | N | 3 | 65 | 5/13 | 368 | 无@score TODO2 大文件 长函数368 |
-| 132 | `L4-domain/codec/video/mp4.bs` | L4-domain/codec | 2203 | 71 | used | 8/8 | N | 6 | 68 | 7/11 | 403 | 无@score 大文件 长函数403 |
+| 130 | `L4-domain/codec/video/avi.bs` | L4-domain/codec | 1120 | 39 | used | 8/8 | N | 2 | 34 | 4/7 | 295 | 无@score |
+| 131 | `L4-domain/codec/video/mkv.bs` | L4-domain/codec | 2126 | 72 | used | 8/8 | N | 3 | 63 | 3/11 | 368 | 无@score TODO2 大文件 长函数368 |
+| 132 | `L4-domain/codec/video/mp4.bs` | L4-domain/codec | 2191 | 69 | used | 8/8 | N | 4 | 66 | 5/9 | 403 | 无@score 大文件 长函数403 |
 | 133 | `L4-domain/codec/video/srt.bs` | L4-domain/codec | 313 | 8 | used | 8/8 | N | 1 | 6 | 0/2 | 89 | 无@score |
 | 134 | `L4-domain/codec/video/timed_text.bs` | L4-domain/codec | 557 | 17 | used | 8/8 | N | 0 | 16 | 0/0 | 99 | 无@score |
 | 135 | `L4-domain/codec/video/ttml.bs` | L4-domain/codec | 639 | 17 | used | 8/8 | N | 1 | 14 | 0/1 | 94 | 无@score |
