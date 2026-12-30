@@ -8,7 +8,7 @@
 
 | 可达性 | 模块 | 行数 | 含义 |
 |---|---:|---:|---|
-| used | 303 | 207,180 | 至少被一个生产模块 import |
+| used | 303 | 207,251 | 至少被一个生产模块 import |
 | entry | 18 | 9,363 | Makefile/MCP 主件 + 门禁/文档入口 |
 | test-only | 59 | 18,671 | 只被 `tests/**/*.bs` import |
 | orphan | 0 | 0 | 生产、测试都不 import |
@@ -88,7 +88,7 @@
 
 ## 3. 已执行
 
-1. **已接线：`hub_dns`**（2026-12-29）。`net_common.net_resolve_sockaddr` 在 `hub_gethostbyname` 失败时兜底调用 `hub_dns_resolve_first_ip`；`hub_dns` 从 test-only 转 used（importers=1）。**已补超时**：2026-12-29 新增 `hub_recv_timeout`（POSIX/Windows 都用 `select` 等可读，超时回 -1），`hub_dns` 的 UDP 收包改为 2 秒超时，不再无限阻塞。硬编码 `8.8.8.8` 仍是兜底默认值。
+1. **已接线：`hub_dns`**（2026-12-29）。`net_common.net_resolve_sockaddr` 在 `hub_gethostbyname` 失败时兜底调用 `hub_dns_resolve_first_ip`；`hub_dns` 从 test-only 转 used（importers=1）。**已补超时**：2026-12-29 新增 `hub_recv_timeout`（POSIX/Windows 都用 `select` 等可读，超时回 -1），`hub_dns` 的 UDP 收包改为 2 秒超时，不再无限阻塞。默认读 `/etc/resolv.conf` 第一个 nameserver，读不到回退 `8.8.8.8`。
 2. **已接线：`hub_bzip2_enc`**（2026-12-29）。`hub_bzip2.bs` import 同域编码腿，调用方只 import `hub_bzip2.bs` 即可同时拿到 `hub_bzip2_encode`/`hub_bzip2_decode`；测试 `bzip2_roundtrip` 已改为只 import 本模块。
 3. **已接线：`ttml` / `ass`**（2026-12-29）。`subtitle.bs` 新增 `ttml_doc_decode/encode`、`ass_doc_decode/encode`（DOC↔HubSubtitle，µs 精度），`doc_pipe` 的 `G_DOC_OPS` 增加两行；`ttml`/`ass` 从 test-only 转 used。金标 `render_doc_matrix`（ok=52/empty=5）与 `doc_route_safety`（ok=57）已同步。
 4. **已归档 4 个真孤儿**（880 行，2026-12-29）：`hub_protocol`、`hub_result_set`、`hub_scraper`、`hub_random` → `attic/`。

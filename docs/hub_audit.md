@@ -1,6 +1,6 @@
 # Hub 库分层与逐模块审计（2026-12-29）
 
-> 范围：`core.bs` + `L1-base` / `L2-structure` / `L3-interaction` / `L4-domain` / `L5-pipe` / `L6-app`，共 **381 个 `.bs`、236,238 行、9,076 个顶层 `fn`**。
+> 范围：`core.bs` + `L1-base` / `L2-structure` / `L3-interaction` / `L4-domain` / `L5-pipe` / `L6-app`，共 **381 个 `.bs`、236,309 行、9,078 个顶层 `fn`**。
 > 目的：回答三个问题 —— ① 分层架构是否合理；② 模块之间重复多少、通用性如何；③ 完整度与风格差在哪。
 > 复算：`python3 tests/tools/hub_audit.py`（摘要）、`--modules docs/hub_audit_modules.md`（380 行逐模块表）、`--json`（机器可读）。
 > 口径：模块 = 一个 `.bs`；函数 = 顶层 `fn`（`extern fn` 不计）；可达性 = 生产 `.bs` 的 import 图（入口件单列）；重复 = 归一化 token 指纹 + 5-gram Jaccard + 6 行窗口；零引用 = 全仓标识符计数减定义数。**词法近似，不替代语义分析**。
@@ -36,7 +36,7 @@
 | L1-base | 15 | 4,718 | 2.0% | 236 | 315 | 1,288 |
 | L2-structure | 17 | 4,932 | 2.1% | 345 | 290 | 1,194 |
 | L3-interaction | 10 | 1,876 | 0.8% | 125 | 188 | 360 |
-| **L4-domain** | **228** | **155,427** | **65.8%** | **5,637** | **682** | **8,613** |
+| **L4-domain** | **228** | **155,498** | **65.8%** | **5,639** | **682** | **8,613** |
 | L5-pipe | 6 | 5,925 | 2.5% | 267 | 988 | 2,180 |
 | **L6-app** | **104** | **62,934** | **26.6%** | **2,462** | **605** | **5,830** |
 
@@ -121,7 +121,7 @@ edges=2518  upward=0  module-SCC=0
 
 | 可达性 | 模块 | 行数 | 含义 |
 |---|---:|---:|---|
-| used | 303 | 207,180 | 至少被一个生产模块 import |
+| used | 303 | 207,251 | 至少被一个生产模块 import |
 | entry | 18 | 9,363 | Makefile/MCP 主件 + 门禁/文档入口 |
 | **test-only** | **59** | **18,671（7.9%）** | 只被 `tests/**/*.bs` import |
 | **orphan** | **0** | **0** | 生产、测试都不 import |
@@ -367,13 +367,13 @@ L4-domain/network/hub_ssh_proto.bs         1034 行
 
 **判定**：❌ 最弱的一层。79% 零引用、0 个 hub 结构参数、7 个 test-only + 0 个 orphan（`hub_protocol` 已归档）；只有 `hub_message` 有真实生产 import，`hub_log`/`hub_queue` 各 1 个。**建议**：把 L3 缩成 `hub_message` + `hub_log` + `hub_queue` 三个真在用的模块，其余归档或标"未落地"；不要把新代码再挂到 command/event/pipeline/rpc/scheduler/statemachine 上。
 
-### L4-domain（228 / 155,427 / 5,637）
+### L4-domain（228 / 155,498 / 5,639）
 
 **判定**：⚠️ 体量最大、问题最集中。
 - 子域环已断（§2.2）；
 - 36 个 test-only（13,972 行）+ 0 个 orphan + 1 个 draft（1,034 行）；4 个真孤儿已归档；
 - 头注 208/228（91.2%），1 个 `@score`；
-- 838/5,637（15%）零引用；4,206/5,637（75%）裸 `Ptr`；
+- 838/5,639（15%）零引用；4,206/5,639（75%）裸 `Ptr`；
 - 24 个 >2000 行模块里 13 个在 L4；最长函数 900 行（`semacore`）。
 
 **按子域**：
@@ -381,7 +381,7 @@ L4-domain/network/hub_ssh_proto.bs         1034 行
 - `media`：纯类型/几何/处理层（`hub_sdf` 8,607 行是最大单文件）；`hub_imagedoc`/`hub_timeline_render` 已移到 `gui`，media 不再 import codec/font。
 - `gui`：生产主力（15/16 used），`gui_surface` 4,037 行、`hub_imagedoc` 3,315 行；`gui_doc_view` test-only。
 - `ai-ml`：**7/17 test-only**（autograd/ml_train/ml_runtime/ml_data/ml_onnx/ml_convert/ml_serve），整个 ML 层没有生产消费者。
-- `network`：22 used、8 test-only（http2/sse/jsonrpc/ssh_*/tls_session_ops）、1 draft（ssh_proto）；`hub_dns` 已由 `net_common` 接线（系统 resolver 失败时兜底，UDP 收包 2 秒超时）；`hub_scraper` 已归档。
+- `network`：22 used、8 test-only（http2/sse/jsonrpc/ssh_*/tls_session_ops）、1 draft（ssh_proto）；`hub_dns` 已由 `net_common` 接线（系统 resolver 失败时兜底；UDP 收包 2 秒超时；server 读 `/etc/resolv.conf` 第一个 nameserver，读不到回退 8.8.8.8）；`hub_scraper` 已归档。
 - `compiler`：4 used（semacore/codegencore/parsercore/lexcore），4 个门禁入口（lexer/parser/sema/codegen，由 `*_cross.sh` 直接跑，不是 orphan）；`semacore` 900 行函数。
 - `crypto`：33 used、2 test-only（tls13_clientauth/tls13_ticket）；`tls_session_ops` 已移到 network。
 - `font`：7/7 used；`hub_font_color` 已移到 gui，font 不再 import codec。

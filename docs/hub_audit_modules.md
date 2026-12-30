@@ -233,7 +233,7 @@
 | 231 | `L4-domain/media/hub_timeline.bs` | L4-domain/media | 344 | 17 | used | 8/8 | N | 0 | 17 | 0/2 | 49 | 无@score |
 | 232 | `L4-domain/media/hub_video.bs` | L4-domain/media | 712 | 36 | used | 8/8 | N | 15 | 7 | 0/0 | 79 | 无@score TODO1 |
 | 233 | `L4-domain/media/hub_video_fx.bs` | L4-domain/media | 502 | 10 | used | 8/8 | N | 4 | 1 | 0/0 | 128 | 无@score |
-| 234 | `L4-domain/network/hub_dns.bs` | L4-domain/network | 226 | 6 | used | 8/8 | N | 1 | 2 | 0/0 | 52 | 无@score |
+| 234 | `L4-domain/network/hub_dns.bs` | L4-domain/network | 297 | 8 | used | 8/8 | N | 1 | 4 | 0/0 | 54 | 无@score |
 | 235 | `L4-domain/network/hub_ftp.bs` | L4-domain/network | 649 | 27 | used | 8/8 | N | 8 | 27 | 0/5 | 80 | 无@score |
 | 236 | `L4-domain/network/hub_hpack.bs` | L4-domain/network | 625 | 13 | used | 8/8 | N | 1 | 12 | 0/0 | 210 | 无@score TODO1 |
 | 237 | `L4-domain/network/hub_http.bs` | L4-domain/network | 549 | 25 | used | 8/8 | N | 10 | 23 | 0/3 | 74 | 无@score |
