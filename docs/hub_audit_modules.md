@@ -16,7 +16,7 @@
 | 11 | `L1-base/hub_ptr.bs` | L1-base | 157 | 30 | used | 8/8 | D4 F4 P2 T2 3.00 A | 0 | 29 | 0/0 | 7 |  |
 | 12 | `L1-base/hub_ref.bs` | L1-base | 133 | 12 | used | 8/8 | D4 F3 P2 T0 2.25 B | 8 | 12 | 0/3 | 17 | 零引用67% |
 | 13 | `L1-base/hub_slot.bs` | L1-base | 39 | 6 | used | 8/8 | D4 F3 P2 T0 2.25 B | 6 | 6 | 0/4 | 3 | 零引用100% |
-| 14 | `L1-base/hub_text.bs` | L1-base | 1060 | 55 | used | 8/8 | D4 F4 P2 T3 3.25 A | 20 | 36 | 0/7 | 68 |  |
+| 14 | `L1-base/hub_text.bs` | L1-base | 1084 | 57 | used | 8/8 | D4 F4 P2 T3 3.25 A | 20 | 38 | 0/8 | 68 |  |
 | 15 | `L1-base/hub_value.bs` | L1-base | 221 | 19 | used | 8/8 | D4 F4 P2 T2 3.00 A | 15 | 3 | 0/0 | 22 | 零引用79% |
 | 16 | `L2-structure/hub_array.bs` | L2-structure | 178 | 16 | test-only | 8/8 | D4 F3 P2 T0 2.25 B | 12 | 2 | 0/0 | 15 | 零引用75% |
 | 17 | `L2-structure/hub_buffer.bs` | L2-structure | 106 | 8 | used | 8/8 | D4 F4 P2 T2 3.00 A | 4 | 3 | 0/1 | 15 | 零引用50% |
@@ -51,9 +51,9 @@
 | 46 | `L4-domain/ai-ml/hub_jinja.bs` | L4-domain/ai-ml | 3314 | 96 | used | 8/8 | D4 F4 P2 T2 3.00 A | 1 | 92 | 0/3 | 403 | 大文件 长函数403 |
 | 47 | `L4-domain/ai-ml/hub_ml_convert.bs` | L4-domain/ai-ml | 105 | 2 | test-only | 8/8 | D4 F4 P2 T4 3.50 A | 2 | 2 | 0/0 | 43 | 零引用100% |
 | 48 | `L4-domain/ai-ml/hub_ml_data.bs` | L4-domain/ai-ml | 262 | 10 | test-only | 8/8 | D4 F4 P2 T3 3.25 A | 6 | 5 | 0/0 | 78 | 零引用60% |
-| 49 | `L4-domain/ai-ml/hub_ml_model.bs` | L4-domain/ai-ml | 563 | 23 | used | 8/8 | D4 F4 P2 T2 3.00 A | 1 | 23 | 1/2 | 140 |  |
+| 49 | `L4-domain/ai-ml/hub_ml_model.bs` | L4-domain/ai-ml | 554 | 22 | used | 8/8 | D4 F4 P2 T2 3.00 A | 1 | 22 | 0/1 | 140 |  |
 | 50 | `L4-domain/ai-ml/hub_ml_onnx.bs` | L4-domain/ai-ml | 398 | 5 | test-only | 8/8 | D4 F4 P2 T4 3.50 A | 1 | 5 | 0/0 | 233 |  |
-| 51 | `L4-domain/ai-ml/hub_ml_runtime.bs` | L4-domain/ai-ml | 264 | 17 | test-only | 8/8 | D4 F4 P2 T2 3.00 A | 11 | 17 | 1/4 | 37 | 零引用65% |
+| 51 | `L4-domain/ai-ml/hub_ml_runtime.bs` | L4-domain/ai-ml | 256 | 16 | test-only | 8/8 | D4 F4 P2 T2 3.00 A | 11 | 16 | 0/3 | 37 | 零引用69% |
 | 52 | `L4-domain/ai-ml/hub_ml_safetensors.bs` | L4-domain/ai-ml | 361 | 8 | used | 8/8 | D4 F4 P2 T4 3.50 A | 0 | 7 | 0/1 | 135 |  |
 | 53 | `L4-domain/ai-ml/hub_ml_serve.bs` | L4-domain/ai-ml | 588 | 19 | test-only | 8/8 | D4 F4 P2 T3 3.25 A | 1 | 19 | 0/0 | 105 |  |
 | 54 | `L4-domain/ai-ml/hub_ml_train.bs` | L4-domain/ai-ml | 816 | 46 | test-only | 8/8 | D4 F4 P2 T2 3.00 A | 31 | 22 | 0/3 | 59 | 零引用67% |
@@ -103,7 +103,7 @@
 | 98 | `L4-domain/codec/document/json5.bs` | L4-domain/codec | 300 | 7 | used | 8/8 | D4 F4 P2 T3 3.25 A | 0 | 2 | 0/2 | 177 |  |
 | 99 | `L4-domain/codec/document/latex.bs` | L4-domain/codec | 773 | 22 | used | 8/8 | D4 F4 P2 T3 3.25 A | 0 | 20 | 0/3 | 198 |  |
 | 100 | `L4-domain/codec/document/lightweight_markup.bs` | L4-domain/codec | 386 | 12 | used | 8/8 | D4 F4 P2 T4 3.50 A | 0 | 10 | 2/5 | 70 |  |
-| 101 | `L4-domain/codec/document/markdown.bs` | L4-domain/codec | 692 | 17 | used | 8/8 | D4 F4 P2 T3 3.25 A | 0 | 13 | 1/3 | 169 |  |
+| 101 | `L4-domain/codec/document/markdown.bs` | L4-domain/codec | 682 | 16 | used | 8/8 | D4 F4 P2 T3 3.25 A | 0 | 12 | 0/2 | 169 |  |
 | 102 | `L4-domain/codec/document/md_variants.bs` | L4-domain/codec | 420 | 16 | used | 8/8 | D4 F4 P2 T2 3.00 A | 1 | 13 | 1/4 | 112 |  |
 | 103 | `L4-domain/codec/document/mermaid.bs` | L4-domain/codec | 1002 | 55 | used | 8/8 | D4 F4 P2 T4 3.50 A | 0 | 24 | 3/7 | 54 |  |
 | 104 | `L4-domain/codec/document/odf_formats.bs` | L4-domain/codec | 1666 | 69 | used | 8/8 | D4 F4 P2 T2 3.00 A | 9 | 53 | 4/14 | 153 |  |
@@ -278,7 +278,7 @@
 | 273 | `L5-pipe/lsp_pipe.bs` | L5-pipe | 972 | 52 | used | 8/8 | D4 F4 P2 T2 3.00 A | 1 | 49 | 1/3 | 72 |  |
 | 274 | `L5-pipe/net_pipe.bs` | L5-pipe | 1227 | 74 | test-only | 8/8 | D4 F2 P2 T4 3.00 A | 7 | 67 | 0/4 | 50 | TODO5 |
 | 275 | `L5-pipe/render_pipe.bs` | L5-pipe | 531 | 16 | used | 8/8 | D4 F2 P2 T3 2.75 B | 1 | 15 | 0/1 | 63 | TODO1 |
-| 276 | `L5-pipe/renderdocpipe.bs` | L5-pipe | 2147 | 77 | used | 8/8 | D4 F4 P2 T2 3.00 A | 2 | 72 | 3/3 | 147 | TODO1 大文件 |
+| 276 | `L5-pipe/renderdocpipe.bs` | L5-pipe | 2137 | 76 | used | 8/8 | D4 F4 P2 T2 3.00 A | 2 | 71 | 2/2 | 147 | TODO1 大文件 |
 | 277 | `L6-app/agent/acp.bs` | L6-app/agent | 229 | 10 | used | 8/8 | D4 F2 P2 T3 2.75 B | 7 | 6 | 0/0 | 28 | TODO3 零引用70% |
 | 278 | `L6-app/agent/acp_agent.bs` | L6-app/agent | 144 | 5 | used | 8/8 | D4 F4 P2 T3 3.25 A | 0 | 5 | 0/0 | 39 |  |
 | 279 | `L6-app/agent/acp_peer.bs` | L6-app/agent | 126 | 5 | test-only | 8/8 | D4 F4 P2 T3 3.25 A | 5 | 5 | 0/0 | 31 | 零引用100% |
