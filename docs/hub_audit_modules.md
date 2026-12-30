@@ -230,7 +230,7 @@
 | 225 | `L4-domain/media/hub_scene2d.bs` | L4-domain/media | 135 | 4 | test-only | 8/8 | D4 F4 P2 T2 3.00 A | 1 | 3 | 0/1 | 80 |  |
 | 226 | `L4-domain/media/hub_scene3d.bs` | L4-domain/media | 198 | 13 | used | 8/8 | D4 F4 P2 T3 3.25 A | 2 | 13 | 0/0 | 29 |  |
 | 227 | `L4-domain/media/hub_scene_render.bs` | L4-domain/media | 214 | 3 | used | 8/8 | D4 F4 P2 T2 3.00 A | 0 | 3 | 0/0 | 165 |  |
-| 228 | `L4-domain/media/hub_sdf.bs` | L4-domain/media | 8608 | 339 | used | 8/8 | D4 F4 P2 T3 3.25 A | 43 | 248 | 2/16 | 428 | 大文件 长函数428 |
+| 228 | `L4-domain/media/hub_sdf.bs` | L4-domain/media | 8608 | 339 | used | 8/8 | D4 F4 P3 T3 3.50 A | 43 | 248 | 2/16 | 428 | 大文件 长函数428 |
 | 229 | `L4-domain/media/hub_shape.bs` | L4-domain/media | 251 | 9 | used | 8/8 | D4 F4 P2 T2 3.00 A | 8 | 0 | 0/1 | 58 | 零引用89% |
 | 230 | `L4-domain/media/hub_subtitle.bs` | L4-domain/media | 497 | 22 | used | 8/8 | D4 F4 P2 T4 3.50 A | 5 | 21 | 0/0 | 44 |  |
 | 231 | `L4-domain/media/hub_timeline.bs` | L4-domain/media | 345 | 17 | used | 8/8 | D4 F4 P2 T3 3.25 A | 0 | 17 | 0/2 | 49 |  |
