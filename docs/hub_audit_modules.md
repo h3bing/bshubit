@@ -13,7 +13,7 @@
 | 11 | `L1-base/hub_ptr.bs` | L1-base | 156 | 30 | used | 8/8 | N | 0 | 29 | 0/0 | 7 | 无@score |
 | 12 | `L1-base/hub_ref.bs` | L1-base | 132 | 12 | used | 8/8 | N | 8 | 12 | 0/3 | 17 | 无@score 零引用67% |
 | 13 | `L1-base/hub_slot.bs` | L1-base | 38 | 6 | used | 8/8 | N | 6 | 6 | 0/4 | 3 | 无@score 零引用100% |
-| 14 | `L1-base/hub_text.bs` | L1-base | 1000 | 51 | used | 8/8 | Y | 20 | 33 | 0/6 | 68 |  |
+| 14 | `L1-base/hub_text.bs` | L1-base | 1016 | 52 | used | 8/8 | Y | 20 | 34 | 0/7 | 68 |  |
 | 15 | `L1-base/hub_value.bs` | L1-base | 220 | 19 | used | 8/8 | N | 15 | 3 | 0/0 | 22 | 无@score 零引用79% |
 | 16 | `L2-structure/hub_array.bs` | L2-structure | 177 | 16 | test-only | 8/8 | N | 12 | 2 | 0/0 | 15 | 无@score 零引用75% |
 | 17 | `L2-structure/hub_buffer.bs` | L2-structure | 105 | 8 | used | 8/8 | N | 4 | 3 | 0/1 | 15 | 无@score 零引用50% |
@@ -201,17 +201,17 @@
 | 199 | `L4-domain/gui/gui_fontset.bs` | L4-domain/gui | 1076 | 45 | used | 8/8 | N | 17 | 42 | 0/13 | 73 | 无@score TODO22 |
 | 200 | `L4-domain/gui/gui_frame.bs` | L4-domain/gui | 1395 | 60 | used | 8/8 | N | 15 | 40 | 0/2 | 194 | 无@score TODO1 |
 | 201 | `L4-domain/gui/gui_icon.bs` | L4-domain/gui | 811 | 25 | used | 8/8 | N | 1 | 25 | 0/2 | 91 | 无@score TODO2 |
-| 202 | `L4-domain/gui/gui_interact.bs` | L4-domain/gui | 2618 | 99 | used | 8/8 | N | 1 | 95 | 1/3 | 214 | 无@score TODO2 大文件 |
+| 202 | `L4-domain/gui/gui_interact.bs` | L4-domain/gui | 2604 | 98 | used | 8/8 | N | 1 | 94 | 0/2 | 214 | 无@score TODO2 大文件 |
 | 203 | `L4-domain/gui/gui_layout.bs` | L4-domain/gui | 887 | 44 | used | 8/8 | N | 10 | 43 | 0/12 | 410 | 无@score TODO1 长函数410 |
-| 204 | `L4-domain/gui/gui_surface.bs` | L4-domain/gui | 4037 | 130 | used | 8/8 | N | 5 | 106 | 1/8 | 183 | 无@score TODO7 大文件 |
+| 204 | `L4-domain/gui/gui_surface.bs` | L4-domain/gui | 4021 | 129 | used | 8/8 | N | 5 | 105 | 0/6 | 183 | 无@score TODO7 大文件 |
 | 205 | `L4-domain/gui/gui_svg.bs` | L4-domain/gui | 1673 | 36 | used | 8/8 | N | 1 | 20 | 0/0 | 380 | 无@score 长函数380 |
 | 206 | `L4-domain/gui/gui_text.bs` | L4-domain/gui | 330 | 19 | used | 8/8 | N | 7 | 16 | 0/8 | 86 | 无@score |
 | 207 | `L4-domain/gui/gui_theme.bs` | L4-domain/gui | 732 | 29 | used | 8/8 | N | 3 | 26 | 0/3 | 95 | 无@score |
 | 208 | `L4-domain/gui/gui_view3d.bs` | L4-domain/gui | 184 | 6 | used | 8/8 | N | 0 | 4 | 0/0 | 64 | 无@score |
-| 209 | `L4-domain/gui/gui_widget.bs` | L4-domain/gui | 1065 | 65 | used | 8/8 | N | 16 | 58 | 0/8 | 84 | 无@score TODO5 |
+| 209 | `L4-domain/gui/gui_widget.bs` | L4-domain/gui | 1079 | 66 | used | 8/8 | N | 16 | 59 | 0/8 | 84 | 无@score TODO5 |
 | 210 | `L4-domain/gui/hub_font_color.bs` | L4-domain/gui | 187 | 4 | used | 8/8 | N | 1 | 0 | 0/0 | 103 | 无@score |
 | 211 | `L4-domain/gui/hub_imagedoc.bs` | L4-domain/gui | 3301 | 181 | used | 8/8 | N | 5 | 156 | 0/18 | 162 | 无@score TODO1 大文件 |
-| 212 | `L4-domain/gui/hub_timeline_render.bs` | L4-domain/gui | 397 | 15 | used | 8/8 | N | 0 | 12 | 1/1 | 93 | 无@score |
+| 212 | `L4-domain/gui/hub_timeline_render.bs` | L4-domain/gui | 382 | 14 | used | 8/8 | N | 0 | 11 | 0/0 | 93 | 无@score |
 | 213 | `L4-domain/media/hub_audio.bs` | L4-domain/media | 484 | 28 | used | 8/8 | N | 5 | 3 | 0/2 | 45 | 无@score |
 | 214 | `L4-domain/media/hub_camera.bs` | L4-domain/media | 193 | 14 | used | 8/8 | N | 2 | 14 | 2/2 | 35 | 无@score |
 | 215 | `L4-domain/media/hub_color.bs` | L4-domain/media | 276 | 31 | used | 8/8 | N | 19 | 11 | 0/0 | 21 | 无@score 零引用61% |
@@ -290,7 +290,7 @@
 | 288 | `L6-app/agent/bs_agent.bs` | L6-app/agent | 1105 | 53 | entry | 8/8 | N | 1 | 50 | 0/0 | 293 | 无@score |
 | 289 | `L6-app/agent/bs_cli.bs` | L6-app/agent | 1239 | 38 | entry | 8/8 | N | 2 | 36 | 0/1 | 132 | 无@score |
 | 290 | `L6-app/agent/catalog.bs` | L6-app/agent | 97 | 3 | used | 8/8 | N | 0 | 3 | 0/0 | 37 | 无@score |
-| 291 | `L6-app/agent/ckb/index.bs` | L6-app/agent | 2075 | 100 | used | 8/8 | N | 2 | 92 | 1/12 | 126 | 无@score 大文件 |
+| 291 | `L6-app/agent/ckb/index.bs` | L6-app/agent | 2062 | 99 | used | 8/8 | N | 2 | 91 | 0/11 | 126 | 无@score 大文件 |
 | 292 | `L6-app/agent/fix_ledger.bs` | L6-app/agent | 244 | 10 | used | 8/8 | N | 2 | 10 | 0/5 | 40 | 无@score |
 | 293 | `L6-app/agent/hub_agent.bs` | L6-app/agent | 176 | 9 | used | 8/8 | N | 6 | 6 | 0/0 | 22 | 无@score 零引用67% |
 | 294 | `L6-app/agent/hub_plugin.bs` | L6-app/agent | 164 | 6 | used | 8/8 | N | 1 | 6 | 0/0 | 32 | 无@score |
