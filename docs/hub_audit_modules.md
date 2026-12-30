@@ -28,7 +28,7 @@
 | 26 | `L2-structure/hub_map.bs` | L2-structure | 329 | 20 | used | 8/8 | N | 3 | 19 | 0/1 | 29 | 无@score TODO1 |
 | 27 | `L2-structure/hub_path.bs` | L2-structure | 453 | 21 | used | 8/8 | Y | 6 | 16 | 1/2 | 74 |  |
 | 28 | `L2-structure/hub_set.bs` | L2-structure | 113 | 14 | test-only | 8/8 | N | 7 | 4 | 0/1 | 13 | 无@score TODO1 零引用50% |
-| 29 | `L2-structure/hub_slice.bs` | L2-structure | 586 | 36 | used | 8/8 | Y | 13 | 14 | 0/2 | 47 |  |
+| 29 | `L2-structure/hub_slice.bs` | L2-structure | 591 | 37 | used | 8/8 | Y | 13 | 15 | 0/3 | 47 |  |
 | 30 | `L2-structure/hub_stack.bs` | L2-structure | 68 | 8 | test-only | 8/8 | N | 7 | 3 | 0/0 | 8 | 无@score 零引用88% |
 | 31 | `L2-structure/hub_table.bs` | L2-structure | 163 | 15 | used | 8/8 | N | 3 | 6 | 0/1 | 16 | 无@score |
 | 32 | `L2-structure/hub_tree.bs` | L2-structure | 205 | 15 | test-only | 8/8 | N | 10 | 11 | 0/0 | 34 | 无@score 零引用67% |
@@ -126,8 +126,8 @@
 | 124 | `L4-domain/codec/image/png.bs` | L4-domain/codec | 995 | 20 | used | 8/8 | N | 2 | 13 | 0/1 | 367 | 无@score TODO1 长函数367 |
 | 125 | `L4-domain/codec/image/pnm.bs` | L4-domain/codec | 314 | 10 | used | 8/8 | N | 1 | 6 | 0/0 | 61 | 无@score |
 | 126 | `L4-domain/codec/image/tiff.bs` | L4-domain/codec | 777 | 22 | used | 8/8 | N | 1 | 16 | 2/5 | 198 | 无@score |
-| 127 | `L4-domain/codec/video/anim_gif.bs` | L4-domain/codec | 620 | 11 | used | 7/8 | N | 1 | 9 | 2/3 | 162 | 头注-ai_keywords 无@score |
-| 128 | `L4-domain/codec/video/apng.bs` | L4-domain/codec | 774 | 12 | used | 7/8 | N | 1 | 9 | 2/3 | 160 | 头注-ai_keywords 无@score |
+| 127 | `L4-domain/codec/video/anim_gif.bs` | L4-domain/codec | 617 | 10 | used | 7/8 | N | 1 | 8 | 1/2 | 162 | 头注-ai_keywords 无@score |
+| 128 | `L4-domain/codec/video/apng.bs` | L4-domain/codec | 771 | 11 | used | 7/8 | N | 1 | 8 | 1/2 | 160 | 头注-ai_keywords 无@score |
 | 129 | `L4-domain/codec/video/ass.bs` | L4-domain/codec | 513 | 12 | used | 8/8 | N | 1 | 10 | 0/1 | 97 | 无@score |
 | 130 | `L4-domain/codec/video/avi.bs` | L4-domain/codec | 1132 | 41 | used | 8/8 | N | 2 | 36 | 6/9 | 295 | 无@score |
 | 131 | `L4-domain/codec/video/mkv.bs` | L4-domain/codec | 2138 | 74 | used | 8/8 | N | 3 | 65 | 5/13 | 368 | 无@score TODO2 大文件 长函数368 |
