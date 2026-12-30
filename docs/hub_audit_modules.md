@@ -26,7 +26,7 @@
 | 21 | `L2-structure/hub_fmt.bs` | L2-structure | 244 | 11 | used | 8/8 | D4 F4 P2 T3 3.25 A | 2 | 8 | 0/0 | 75 |  |
 | 22 | `L2-structure/hub_heap.bs` | L2-structure | 112 | 11 | test-only | 8/8 | D4 F3 P2 T0 2.25 B | 7 | 5 | 0/1 | 15 | 零引用64% |
 | 23 | `L2-structure/hub_intmap.bs` | L2-structure | 283 | 18 | used | 8/8 | D4 F4 P2 T3 3.25 A | 3 | 1 | 0/0 | 29 |  |
-| 24 | `L2-structure/hub_ir.bs` | L2-structure | 1222 | 84 | used | 8/8 | D4 F4 P2 T3 3.25 A | 7 | 81 | 0/5 | 58 |  |
+| 24 | `L2-structure/hub_ir.bs` | L2-structure | 1238 | 85 | used | 8/8 | D4 F4 P2 T3 3.25 A | 7 | 82 | 0/5 | 58 |  |
 | 25 | `L2-structure/hub_list.bs` | L2-structure | 291 | 23 | test-only | 8/8 | D4 F3 P2 T0 2.25 B | 18 | 17 | 0/4 | 24 | 零引用78% |
 | 26 | `L2-structure/hub_map.bs` | L2-structure | 330 | 20 | used | 8/8 | D4 F4 P2 T3 3.25 A | 3 | 19 | 0/1 | 29 | TODO1 |
 | 27 | `L2-structure/hub_path.bs` | L2-structure | 453 | 21 | used | 8/8 | D4 F4 P2 T3 3.25 A | 6 | 16 | 0/1 | 74 |  |
@@ -188,7 +188,7 @@
 | 183 | `L4-domain/crypto/tls_prf.bs` | L4-domain/crypto | 115 | 3 | used | 8/8 | D4 F4 P2 T4 3.50 A | 0 | 3 | 0/0 | 54 |  |
 | 184 | `L4-domain/crypto/tls_record.bs` | L4-domain/crypto | 276 | 15 | used | 8/8 | D4 F4 P2 T4 3.50 A | 3 | 15 | 0/1 | 35 |  |
 | 185 | `L4-domain/document/doc_layout.bs` | L4-domain/document | 880 | 22 | used | 8/8 | D4 F4 P2 T3 3.25 A | 4 | 16 | 0/2 | 289 |  |
-| 186 | `L4-domain/document/doc_normalize.bs` | L4-domain/document | 674 | 26 | used | 8/8 | D4 F4 P2 T2 3.00 A | 0 | 25 | 2/6 | 118 |  |
+| 186 | `L4-domain/document/doc_normalize.bs` | L4-domain/document | 659 | 25 | used | 8/8 | D4 F4 P2 T2 3.00 A | 0 | 24 | 1/5 | 118 |  |
 | 187 | `L4-domain/document/doc_vector.bs` | L4-domain/document | 802 | 42 | used | 8/8 | D4 F4 P2 T3 3.25 A | 2 | 39 | 0/1 | 89 |  |
 | 188 | `L4-domain/document/hub_document.bs` | L4-domain/document | 370 | 30 | used | 8/8 | D4 F4 P2 T2 3.00 A | 12 | 18 | 0/2 | 34 |  |
 | 189 | `L4-domain/document/hub_kv.bs` | L4-domain/document | 109 | 14 | used | 8/8 | D4 F4 P2 T2 3.00 A | 9 | 11 | 0/3 | 8 | 零引用64% |
@@ -278,7 +278,7 @@
 | 273 | `L5-pipe/lsp_pipe.bs` | L5-pipe | 972 | 52 | used | 8/8 | D4 F4 P2 T2 3.00 A | 1 | 49 | 1/3 | 72 |  |
 | 274 | `L5-pipe/net_pipe.bs` | L5-pipe | 1227 | 74 | test-only | 8/8 | D4 F2 P2 T4 3.00 A | 7 | 67 | 0/4 | 50 | TODO5 |
 | 275 | `L5-pipe/render_pipe.bs` | L5-pipe | 531 | 16 | used | 8/8 | D4 F2 P2 T3 2.75 B | 1 | 15 | 0/1 | 63 | TODO1 |
-| 276 | `L5-pipe/renderdocpipe.bs` | L5-pipe | 2162 | 78 | used | 8/8 | D4 F4 P2 T2 3.00 A | 2 | 73 | 4/4 | 147 | TODO1 大文件 |
+| 276 | `L5-pipe/renderdocpipe.bs` | L5-pipe | 2147 | 77 | used | 8/8 | D4 F4 P2 T2 3.00 A | 2 | 72 | 3/3 | 147 | TODO1 大文件 |
 | 277 | `L6-app/agent/acp.bs` | L6-app/agent | 229 | 10 | used | 8/8 | D4 F2 P2 T3 2.75 B | 7 | 6 | 0/0 | 28 | TODO3 零引用70% |
 | 278 | `L6-app/agent/acp_agent.bs` | L6-app/agent | 144 | 5 | used | 8/8 | D4 F4 P2 T3 3.25 A | 0 | 5 | 0/0 | 39 |  |
 | 279 | `L6-app/agent/acp_peer.bs` | L6-app/agent | 126 | 5 | test-only | 8/8 | D4 F4 P2 T3 3.25 A | 5 | 5 | 0/0 | 31 | 零引用100% |
