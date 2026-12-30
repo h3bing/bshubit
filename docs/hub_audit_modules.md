@@ -13,7 +13,7 @@
 | 11 | `L1-base/hub_ptr.bs` | L1-base | 143 | 28 | used | 8/8 | N | 0 | 27 | 0/0 | 7 | 无@score |
 | 12 | `L1-base/hub_ref.bs` | L1-base | 132 | 12 | used | 8/8 | N | 8 | 12 | 0/3 | 17 | 无@score 零引用67% |
 | 13 | `L1-base/hub_slot.bs` | L1-base | 38 | 6 | used | 8/8 | N | 6 | 6 | 0/4 | 3 | 无@score 零引用100% |
-| 14 | `L1-base/hub_text.bs` | L1-base | 930 | 47 | used | 8/8 | Y | 20 | 29 | 2/6 | 68 |  |
+| 14 | `L1-base/hub_text.bs` | L1-base | 930 | 47 | used | 8/8 | Y | 20 | 29 | 1/6 | 68 |  |
 | 15 | `L1-base/hub_value.bs` | L1-base | 220 | 19 | used | 8/8 | N | 15 | 3 | 0/0 | 22 | 无@score 零引用79% |
 | 16 | `L2-structure/hub_array.bs` | L2-structure | 177 | 16 | test-only | 8/8 | N | 12 | 2 | 0/0 | 15 | 无@score 零引用75% |
 | 17 | `L2-structure/hub_buffer.bs` | L2-structure | 105 | 8 | used | 8/8 | N | 4 | 3 | 0/1 | 15 | 无@score 零引用50% |
@@ -138,7 +138,7 @@
 | 136 | `L4-domain/codec/video/vtt.bs` | L4-domain/codec | 347 | 8 | used | 8/8 | N | 1 | 6 | 0/2 | 84 | 无@score |
 | 137 | `L4-domain/compiler/codegen.bs` | L4-domain/compiler | 21 | 1 | entry | 7/8 | N | 1 | 0 | 0/0 | 2 | 头注-complexity 无@score 零引用100% |
 | 138 | `L4-domain/compiler/codegencore.bs` | L4-domain/compiler | 2651 | 82 | used | 6/8 | N | 0 | 29 | 0/1 | 240 | 头注-usage,complexity 无@score 大文件 |
-| 139 | `L4-domain/compiler/lexcore.bs` | L4-domain/compiler | 853 | 34 | used | 8/8 | N | 0 | 4 | 1/2 | 201 | 无@score |
+| 139 | `L4-domain/compiler/lexcore.bs` | L4-domain/compiler | 851 | 33 | used | 8/8 | N | 0 | 4 | 0/1 | 201 | 无@score |
 | 140 | `L4-domain/compiler/lexer.bs` | L4-domain/compiler | 182 | 3 | entry | 8/8 | N | 1 | 2 | 0/0 | 121 | 无@score |
 | 141 | `L4-domain/compiler/parser.bs` | L4-domain/compiler | 74 | 3 | entry | 7/8 | N | 1 | 2 | 0/0 | 34 | 头注-complexity 无@score |
 | 142 | `L4-domain/compiler/parsercore.bs` | L4-domain/compiler | 2272 | 112 | used | 7/8 | N | 4 | 55 | 0/2 | 122 | 头注-complexity 无@score TODO2 大文件 |
