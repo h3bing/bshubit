@@ -87,36 +87,36 @@
 | 85 | `L4-domain/codec/data/proto_schema.bs` | L4-domain/codec | 1121 | 61 | test-only | 8/8 | N | 12 | 40 | 0/8 | 83 | 无@score |
 | 86 | `L4-domain/codec/data/protobuf.bs` | L4-domain/codec | 343 | 17 | test-only | 8/8 | N | 1 | 12 | 0/6 | 45 | 无@score |
 | 87 | `L4-domain/codec/data/table_csv.bs` | L4-domain/codec | 174 | 6 | test-only | 8/8 | N | 1 | 4 | 0/1 | 59 | 无@score |
-| 88 | `L4-domain/codec/document/calendar_vcard.bs` | L4-domain/codec | 480 | 23 | used | 8/8 | N | 2 | 20 | 1/5 | 99 | 无@score |
+| 88 | `L4-domain/codec/document/calendar_vcard.bs` | L4-domain/codec | 470 | 22 | used | 8/8 | N | 2 | 19 | 0/4 | 99 | 无@score |
 | 89 | `L4-domain/codec/document/csv.bs` | L4-domain/codec | 454 | 14 | used | 8/8 | N | 0 | 10 | 0/2 | 101 | 无@score |
 | 90 | `L4-domain/codec/document/doc_json.bs` | L4-domain/codec | 280 | 6 | used | 8/8 | N | 0 | 6 | 0/0 | 63 | 无@score |
-| 91 | `L4-domain/codec/document/dxf.bs` | L4-domain/codec | 3743 | 151 | used | 8/8 | N | 3 | 92 | 6/13 | 129 | 无@score 大文件 |
+| 91 | `L4-domain/codec/document/dxf.bs` | L4-domain/codec | 3721 | 149 | used | 8/8 | N | 3 | 90 | 4/11 | 129 | 无@score 大文件 |
 | 92 | `L4-domain/codec/document/epub.bs` | L4-domain/codec | 568 | 16 | used | 8/8 | N | 1 | 15 | 0/1 | 105 | 无@score |
-| 93 | `L4-domain/codec/document/feed.bs` | L4-domain/codec | 215 | 8 | used | 8/8 | N | 2 | 6 | 1/5 | 69 | 无@score |
+| 93 | `L4-domain/codec/document/feed.bs` | L4-domain/codec | 205 | 7 | used | 8/8 | N | 2 | 5 | 1/4 | 69 | 无@score |
 | 94 | `L4-domain/codec/document/html.bs` | L4-domain/codec | 898 | 25 | used | 8/8 | N | 0 | 21 | 1/4 | 192 | 无@score |
 | 95 | `L4-domain/codec/document/ini.bs` | L4-domain/codec | 155 | 6 | used | 8/8 | N | 1 | 5 | 0/1 | 41 | 无@score |
 | 96 | `L4-domain/codec/document/ipynb.bs` | L4-domain/codec | 247 | 11 | used | 8/8 | N | 1 | 10 | 0/5 | 68 | 无@score TODO3 |
 | 97 | `L4-domain/codec/document/json.bs` | L4-domain/codec | 903 | 25 | used | 8/8 | N | 0 | 17 | 0/4 | 94 | 无@score TODO1 |
 | 98 | `L4-domain/codec/document/json5.bs` | L4-domain/codec | 308 | 8 | used | 8/8 | N | 0 | 2 | 1/3 | 177 | 无@score |
-| 99 | `L4-domain/codec/document/latex.bs` | L4-domain/codec | 797 | 24 | used | 8/8 | N | 0 | 22 | 2/5 | 198 | 无@score |
+| 99 | `L4-domain/codec/document/latex.bs` | L4-domain/codec | 786 | 23 | used | 8/8 | N | 0 | 21 | 1/4 | 198 | 无@score |
 | 100 | `L4-domain/codec/document/lightweight_markup.bs` | L4-domain/codec | 385 | 12 | used | 8/8 | N | 0 | 10 | 2/5 | 70 | 无@score |
-| 101 | `L4-domain/codec/document/markdown.bs` | L4-domain/codec | 702 | 18 | used | 8/8 | N | 0 | 14 | 2/4 | 169 | 无@score |
-| 102 | `L4-domain/codec/document/md_variants.bs` | L4-domain/codec | 430 | 17 | used | 8/8 | N | 1 | 14 | 2/5 | 112 | 无@score |
+| 101 | `L4-domain/codec/document/markdown.bs` | L4-domain/codec | 691 | 17 | used | 8/8 | N | 0 | 13 | 1/3 | 169 | 无@score |
+| 102 | `L4-domain/codec/document/md_variants.bs` | L4-domain/codec | 419 | 16 | used | 8/8 | N | 1 | 13 | 1/4 | 112 | 无@score |
 | 103 | `L4-domain/codec/document/mermaid.bs` | L4-domain/codec | 1001 | 55 | used | 8/8 | N | 0 | 24 | 3/7 | 54 | 无@score |
-| 104 | `L4-domain/codec/document/odf_formats.bs` | L4-domain/codec | 1665 | 69 | used | 8/8 | N | 9 | 53 | 3/14 | 153 | 无@score |
+| 104 | `L4-domain/codec/document/odf_formats.bs` | L4-domain/codec | 1665 | 69 | used | 8/8 | N | 9 | 53 | 4/14 | 153 | 无@score |
 | 105 | `L4-domain/codec/document/office_formats.bs` | L4-domain/codec | 3956 | 112 | used | 8/8 | N | 6 | 101 | 3/8 | 220 | 无@score TODO1 大文件 |
-| 106 | `L4-domain/codec/document/ooxml_util.bs` | L4-domain/codec | 287 | 15 | used | 8/8 | N | 1 | 12 | 2/3 | 65 | 无@score |
+| 106 | `L4-domain/codec/document/ooxml_util.bs` | L4-domain/codec | 276 | 14 | used | 8/8 | N | 1 | 11 | 1/2 | 65 | 无@score |
 | 107 | `L4-domain/codec/document/pdf.bs` | L4-domain/codec | 5782 | 160 | used | 8/8 | N | 2 | 136 | 3/7 | 388 | 无@score TODO2 大文件 长函数388 |
-| 108 | `L4-domain/codec/document/roff.bs` | L4-domain/codec | 365 | 14 | used | 8/8 | N | 2 | 11 | 1/6 | 107 | 无@score TODO3 |
-| 109 | `L4-domain/codec/document/rst.bs` | L4-domain/codec | 877 | 26 | used | 8/8 | N | 0 | 19 | 3/7 | 245 | 无@score |
+| 108 | `L4-domain/codec/document/roff.bs` | L4-domain/codec | 355 | 13 | used | 8/8 | N | 2 | 10 | 0/5 | 107 | 无@score TODO3 |
+| 109 | `L4-domain/codec/document/rst.bs` | L4-domain/codec | 866 | 25 | used | 8/8 | N | 0 | 18 | 2/6 | 245 | 无@score |
 | 110 | `L4-domain/codec/document/rst_inline.bs` | L4-domain/codec | 215 | 5 | used | 8/8 | N | 1 | 5 | 0/0 | 123 | 无@score |
 | 111 | `L4-domain/codec/document/rtf.bs` | L4-domain/codec | 339 | 11 | used | 8/8 | N | 1 | 7 | 3/4 | 152 | 无@score |
 | 112 | `L4-domain/codec/document/subtitle.bs` | L4-domain/codec | 415 | 22 | used | 8/8 | N | 2 | 18 | 0/3 | 100 | 无@score |
 | 113 | `L4-domain/codec/document/svg.bs` | L4-domain/codec | 2622 | 73 | used | 8/8 | N | 0 | 37 | 1/5 | 241 | 无@score 大文件 |
 | 114 | `L4-domain/codec/document/table_md.bs` | L4-domain/codec | 306 | 11 | used | 8/8 | N | 1 | 10 | 1/2 | 58 | 无@score |
-| 115 | `L4-domain/codec/document/text_formats.bs` | L4-domain/codec | 399 | 31 | used | 8/8 | N | 5 | 25 | 2/8 | 54 | 无@score |
+| 115 | `L4-domain/codec/document/text_formats.bs` | L4-domain/codec | 388 | 30 | used | 8/8 | N | 5 | 24 | 1/7 | 54 | 无@score |
 | 116 | `L4-domain/codec/document/toml.bs` | L4-domain/codec | 317 | 8 | used | 8/8 | N | 0 | 6 | 0/3 | 102 | 无@score TODO1 |
-| 117 | `L4-domain/codec/document/web_formats.bs` | L4-domain/codec | 483 | 21 | used | 8/8 | N | 3 | 16 | 2/5 | 83 | 无@score |
+| 117 | `L4-domain/codec/document/web_formats.bs` | L4-domain/codec | 472 | 20 | used | 8/8 | N | 3 | 15 | 1/4 | 83 | 无@score |
 | 118 | `L4-domain/codec/document/xml.bs` | L4-domain/codec | 791 | 28 | used | 8/8 | N | 1 | 21 | 1/5 | 149 | 无@score |
 | 119 | `L4-domain/codec/document/yaml.bs` | L4-domain/codec | 779 | 32 | used | 8/8 | N | 1 | 19 | 1/4 | 91 | 无@score |
 | 120 | `L4-domain/codec/image/bmp.bs` | L4-domain/codec | 275 | 8 | used | 8/8 | N | 1 | 4 | 1/2 | 73 | 无@score |
@@ -185,7 +185,7 @@
 | 183 | `L4-domain/crypto/tls_prf.bs` | L4-domain/crypto | 114 | 3 | used | 8/8 | N | 0 | 3 | 0/0 | 54 | 无@score |
 | 184 | `L4-domain/crypto/tls_record.bs` | L4-domain/crypto | 275 | 15 | used | 8/8 | N | 3 | 15 | 0/1 | 35 | 无@score |
 | 185 | `L4-domain/document/doc_layout.bs` | L4-domain/document | 891 | 23 | used | 8/8 | N | 4 | 17 | 1/3 | 289 | 无@score |
-| 186 | `L4-domain/document/doc_normalize.bs` | L4-domain/document | 685 | 27 | used | 8/8 | N | 0 | 26 | 3/7 | 118 | 无@score |
+| 186 | `L4-domain/document/doc_normalize.bs` | L4-domain/document | 673 | 26 | used | 8/8 | N | 0 | 25 | 2/6 | 118 | 无@score |
 | 187 | `L4-domain/document/doc_vector.bs` | L4-domain/document | 812 | 43 | used | 8/8 | N | 2 | 40 | 1/2 | 89 | 无@score |
 | 188 | `L4-domain/document/hub_document.bs` | L4-domain/document | 369 | 30 | used | 8/8 | N | 12 | 18 | 0/2 | 34 | 无@score |
 | 189 | `L4-domain/document/hub_kv.bs` | L4-domain/document | 108 | 14 | used | 8/8 | N | 9 | 11 | 0/3 | 8 | 无@score 零引用64% |
@@ -275,7 +275,7 @@
 | 273 | `L5-pipe/lsp_pipe.bs` | L5-pipe | 1004 | 54 | used | 8/8 | N | 1 | 51 | 3/6 | 72 | 无@score |
 | 274 | `L5-pipe/net_pipe.bs` | L5-pipe | 1226 | 74 | test-only | 8/8 | N | 7 | 67 | 0/4 | 50 | 无@score TODO5 |
 | 275 | `L5-pipe/render_pipe.bs` | L5-pipe | 542 | 17 | used | 8/8 | N | 1 | 16 | 1/2 | 63 | 无@score TODO1 |
-| 276 | `L5-pipe/renderdocpipe.bs` | L5-pipe | 2173 | 79 | used | 7/8 | N | 2 | 74 | 5/5 | 147 | 头注-ai_keywords 无@score TODO1 大文件 |
+| 276 | `L5-pipe/renderdocpipe.bs` | L5-pipe | 2160 | 78 | used | 7/8 | N | 2 | 73 | 4/4 | 147 | 头注-ai_keywords 无@score TODO1 大文件 |
 | 277 | `L6-app/agent/acp.bs` | L6-app/agent | 229 | 10 | used | 8/8 | Y | 7 | 6 | 0/0 | 28 | TODO3 零引用70% |
 | 278 | `L6-app/agent/acp_agent.bs` | L6-app/agent | 143 | 5 | used | 8/8 | N | 0 | 5 | 0/0 | 39 | 无@score |
 | 279 | `L6-app/agent/acp_peer.bs` | L6-app/agent | 125 | 5 | test-only | 8/8 | N | 5 | 5 | 0/0 | 31 | 无@score 零引用100% |
