@@ -296,7 +296,7 @@
 | 294 | `L6-app/agent/hub_plugin.bs` | L6-app/agent | 170 | 7 | used | 8/8 | N | 1 | 7 | 1/1 | 32 | 无@score |
 | 295 | `L6-app/agent/hub_plugin_conformance.bs` | L6-app/agent | 78 | 2 | test-only | 8/8 | N | 1 | 2 | 0/0 | 32 | 无@score 零引用50% |
 | 296 | `L6-app/agent/hub_plugin_registry.bs` | L6-app/agent | 207 | 9 | test-only | 8/8 | N | 6 | 9 | 0/5 | 47 | 无@score 零引用67% |
-| 297 | `L6-app/agent/idle.bs` | L6-app/agent | 391 | 17 | used | 8/8 | N | 2 | 17 | 0/5 | 50 | 无@score |
+| 297 | `L6-app/agent/idle.bs` | L6-app/agent | 391 | 17 | used | 8/8 | N | 2 | 17 | 0/4 | 50 | 无@score |
 | 298 | `L6-app/agent/journal.bs` | L6-app/agent | 475 | 23 | used | 8/8 | N | 4 | 23 | 0/4 | 63 | 无@score |
 | 299 | `L6-app/agent/llm/llm_provider.bs` | L6-app/agent | 1193 | 53 | used | 8/8 | N | 2 | 51 | 2/19 | 168 | 无@score |
 | 300 | `L6-app/agent/llm/llm_transport.bs` | L6-app/agent | 219 | 12 | used | 8/8 | N | 7 | 10 | 0/3 | 24 | 无@score 零引用58% |
@@ -326,10 +326,10 @@
 | 324 | `L6-app/agent/memory/store.bs` | L6-app/agent | 944 | 50 | used | 8/8 | N | 9 | 46 | 2/15 | 72 | 无@score |
 | 325 | `L6-app/agent/memory/wire.bs` | L6-app/agent | 93 | 2 | used | 8/8 | N | 1 | 2 | 0/0 | 40 | 无@score 零引用50% |
 | 326 | `L6-app/agent/msg_log.bs` | L6-app/agent | 264 | 19 | used | 8/8 | N | 1 | 19 | 0/10 | 23 | 无@score |
-| 327 | `L6-app/agent/notify_queue.bs` | L6-app/agent | 387 | 22 | used | 8/8 | N | 2 | 22 | 2/6 | 37 | 无@score |
+| 327 | `L6-app/agent/notify_queue.bs` | L6-app/agent | 382 | 21 | used | 8/8 | N | 2 | 21 | 1/5 | 37 | 无@score |
 | 328 | `L6-app/agent/orchestrator.bs` | L6-app/agent | 1853 | 73 | used | 8/8 | N | 9 | 68 | 0/18 | 133 | 无@score |
 | 329 | `L6-app/agent/prompt_build.bs` | L6-app/agent | 955 | 40 | used | 8/8 | N | 7 | 38 | 1/6 | 70 | 无@score |
-| 330 | `L6-app/agent/repair_plan.bs` | L6-app/agent | 174 | 12 | used | 8/8 | N | 4 | 12 | 1/4 | 21 | 无@score |
+| 330 | `L6-app/agent/repair_plan.bs` | L6-app/agent | 169 | 11 | used | 8/8 | N | 4 | 11 | 0/3 | 21 | 无@score |
 | 331 | `L6-app/agent/router.bs` | L6-app/agent | 60 | 2 | used | 8/8 | Y | 0 | 2 | 0/0 | 36 |  |
 | 332 | `L6-app/agent/rpc_frame.bs` | L6-app/agent | 543 | 30 | used | 8/8 | N | 3 | 30 | 0/13 | 115 | 无@score |
 | 333 | `L6-app/agent/session.bs` | L6-app/agent | 860 | 35 | used | 8/8 | N | 4 | 34 | 2/12 | 143 | 无@score TODO1 |
