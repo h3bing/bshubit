@@ -308,16 +308,16 @@
 | 303 | `L6-app/agent/llm/transport_https.bs` | L6-app/agent | 462 | 16 | used | 8/8 | D4 F4 P2 T2 3.00 A | 3 | 10 | 0/1 | 87 |  |
 | 304 | `L6-app/agent/manifest_util.bs` | L6-app/agent | 112 | 5 | used | 8/8 | D4 F3 P2 T0 2.25 B | 0 | 5 | 0/0 | 28 |  |
 | 305 | `L6-app/agent/mcp/audiomcp.bs` | L6-app/agent | 53 | 1 | entry | 8/8 | D4 F4 P2 T3 3.25 A | 1 | 0 | 0/0 | 39 | 零引用100% |
-| 306 | `L6-app/agent/mcp/audiomcp_lib.bs` | L6-app/agent | 5157 | 181 | used | 8/8 | D4 F4 P2 T2 3.00 A | 3 | 113 | 0/24 | 194 | 大文件 |
+| 306 | `L6-app/agent/mcp/audiomcp_lib.bs` | L6-app/agent | 5136 | 180 | used | 8/8 | D4 F4 P2 T2 3.00 A | 3 | 112 | 0/23 | 194 | 大文件 |
 | 307 | `L6-app/agent/mcp/broker.bs` | L6-app/agent | 622 | 31 | used | 8/8 | D4 F4 P2 T3 3.25 A | 4 | 31 | 0/12 | 74 |  |
 | 308 | `L6-app/agent/mcp/client.bs` | L6-app/agent | 496 | 27 | used | 8/8 | D4 F4 P2 T3 3.25 A | 2 | 25 | 0/2 | 69 |  |
 | 309 | `L6-app/agent/mcp/guimcp.bs` | L6-app/agent | 113 | 3 | entry | 8/8 | D4 F4 P2 T3 3.25 A | 1 | 2 | 0/0 | 43 |  |
 | 310 | `L6-app/agent/mcp/guimcp_lib.bs` | L6-app/agent | 1756 | 64 | used | 8/8 | D4 F4 P2 T2 3.00 A | 1 | 62 | 1/11 | 100 |  |
 | 311 | `L6-app/agent/mcp/imagemcp.bs` | L6-app/agent | 54 | 1 | entry | 8/8 | D4 F4 P2 T3 3.25 A | 1 | 0 | 0/0 | 40 | 零引用100% |
-| 312 | `L6-app/agent/mcp/imagemcp_lib.bs` | L6-app/agent | 3001 | 104 | used | 8/8 | D4 F4 P2 T2 3.00 A | 1 | 71 | 0/13 | 96 | 大文件 |
-| 313 | `L6-app/agent/mcp/mcp_common.bs` | L6-app/agent | 91 | 9 | used | 8/8 | D4 F3 P2 T0 2.25 B | 0 | 7 | 0/4 | 13 |  |
+| 312 | `L6-app/agent/mcp/imagemcp_lib.bs` | L6-app/agent | 2980 | 103 | used | 8/8 | D4 F4 P2 T2 3.00 A | 1 | 70 | 0/12 | 96 | 大文件 |
+| 313 | `L6-app/agent/mcp/mcp_common.bs` | L6-app/agent | 112 | 10 | used | 8/8 | D4 F3 P2 T0 2.25 B | 0 | 8 | 0/4 | 20 |  |
 | 314 | `L6-app/agent/mcp/sdfmcp.bs` | L6-app/agent | 57 | 1 | entry | 8/8 | D4 F4 P2 T3 3.25 A | 1 | 0 | 0/0 | 43 | 零引用100% |
-| 315 | `L6-app/agent/mcp/sdfmcp_lib.bs` | L6-app/agent | 5732 | 190 | used | 8/8 | D4 F4 P2 T2 3.00 A | 0 | 140 | 0/26 | 356 | 大文件 长函数356 |
+| 315 | `L6-app/agent/mcp/sdfmcp_lib.bs` | L6-app/agent | 5711 | 189 | used | 8/8 | D4 F4 P2 T2 3.00 A | 0 | 139 | 0/25 | 356 | 大文件 长函数356 |
 | 316 | `L6-app/agent/mcp/server_lib.bs` | L6-app/agent | 351 | 14 | used | 8/8 | D4 F2 P2 T2 2.50 B | 0 | 13 | 0/6 | 56 | TODO1 |
 | 317 | `L6-app/agent/mcp/server_main.bs` | L6-app/agent | 30 | 1 | entry | 8/8 | D4 F4 P2 T2 3.00 A | 1 | 0 | 0/0 | 16 | 零引用100% |
 | 318 | `L6-app/agent/mcp/videomcp.bs` | L6-app/agent | 52 | 1 | entry | 8/8 | D4 F4 P2 T3 3.25 A | 1 | 0 | 0/0 | 40 | 零引用100% |
