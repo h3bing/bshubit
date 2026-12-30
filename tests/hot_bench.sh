@@ -77,6 +77,13 @@ run "L4-domain/gui/hub_font_color.bs" hub_font_color 2200 || fail=1
 run "L4-domain/media/hub_audio.bs" audio 1200 || fail=1
 run "L4-domain/media/hub_color.bs" color_pack_flow 800 || fail=1
 run "L2-structure/hub_fmt.bs" json_escape 8000 || fail=1
+run "L4-domain/ai-ml/hub_gguf.bs" gguf 1200 || fail=1
+run "L4-domain/ai-ml/hub_ml_safetensors.bs" ml_safetensors 2500 || fail=1
+run "L4-domain/ai-ml/hub_ml_onnx.bs" ml_onnx 2000 || fail=1
+run "L4-domain/ai-ml/hub_qwen.bs" qwen 3000 || fail=1
+run "L4-domain/ai-ml/hub_nn.bs" nn 800 || fail=1
+run "L4-domain/ai-ml/hub_bpe.bs" bpe 1800 || fail=1
+run "L2-structure/hub_map.bs" hub_map_sorted_flow 1200 || fail=1
 # 同案覆盖（不重复跑）：L4-domain/media/hub_gpath.bs -> gfx_curves
 # 同案覆盖（不重复跑，只为 module_score 留下基准证据）：
 #   L1-base/hub_deflate_enc.bs  -> deflate_roundtrip
