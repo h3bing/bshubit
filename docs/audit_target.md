@@ -134,7 +134,7 @@ grep -rhoE 'fn [a-z_0-9]+\([^)]*\bHub(Slice|Map|Text|Array|Table|IrModel|Buffer|
 | ~~**P1**~~ | ~~`@score` 覆盖仅 2.6%（371 个模块未评分）~~ | **已做（2026-12-30）**：`module_score.py --init` 批量落复算值，`--check` 改为 100% 覆盖基线 | 后续改行为重评；`perf` 仍待按模块补基准 |
 | ~~**P1**~~ | ~~**BS 侧平台分支 + 项目外临时路径**~~ | **已修（D-68）**：`hub_trust_system_ca_path` | `crypto_trust` PASS |
 | **P2** | Windows 只剩 `fork`/`setsid` 两个不可实现原语（`exec` 已补，`cond/mutex/waitpid` 是真实现） | `docs/platform_stubs.md` | `fork` 走 `hub_spawn_io`；`setsid` 在 Windows 不适用 |
-| **P1** | 按模块性能基准只覆盖 5 个热点 | **5 个 perf=3、377 个 perf=2** | 扩展 `tests/hot_bench.sh` 到压缩族/更多 codec；每个加上限 |
+| **P1** | 按模块性能基准只覆盖 15 个热点 | **15 个 perf=3、367 个 perf=2** | 扩展 `tests/hot_bench.sh` 到更多 codec/god module；每个加上限 |
 | ~~**P2**~~ | ~~错误码表 3 个"登记位未实现"~~ | **已做（2026-12-30）**：活动表只留会发射的码；4 个登记位/历史码移到 §18.3 | 无 |
 | ~~**P2**~~ | ~~2 个占位段位~~ | **已做（2026-12-30）**：`HUB_GUI_EVENTQ` 显式标"未落地"，`HUB_SSH_CRYPTO` 由 `hub_ssh_proto` 承载 | 无 |
 | ~~**P3**~~ | ~~头注 8/8 率 94.0%（23 个模块缺字段）~~ | **已做（2026-12-30）**：19 个缺字段模块全部补齐；**382/382 = 100%** | 无 |

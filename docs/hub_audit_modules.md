@@ -4,13 +4,13 @@
 | # | 模块 | 层/子域 | 行 | 函数 | 可达 | 头注 | @score | 零引用 | 裸Ptr | 重复(精确/结构) | 最长函数 | 备注 |
 |---:|---|---|---:|---:|---|---|---:|---:|---:|---|---:|---|
 | 1 | `L1-base/hub_cell.bs` | L1-base | 101 | 10 | used | 8/8 | D4 F4 P2 T3 3.25 A | 7 | 10 | 0/2 | 7 | 零引用70% |
-| 2 | `L1-base/hub_crc32.bs` | L1-base | 52 | 1 | used | 8/8 | D4 F4 P2 T2 3.00 A | 0 | 1 | 0/0 | 25 |  |
+| 2 | `L1-base/hub_crc32.bs` | L1-base | 52 | 1 | used | 8/8 | D4 F4 P3 T2 3.25 A | 0 | 1 | 0/0 | 25 |  |
 | 3 | `L1-base/hub_deflate.bs` | L1-base | 872 | 28 | used | 8/8 | D4 F4 P3 T2 3.25 A | 1 | 12 | 0/0 | 126 |  |
-| 4 | `L1-base/hub_deflate_enc.bs` | L1-base | 1289 | 38 | used | 8/8 | D4 F4 P2 T2 3.00 A | 0 | 17 | 0/5 | 177 |  |
+| 4 | `L1-base/hub_deflate_enc.bs` | L1-base | 1289 | 38 | used | 8/8 | D4 F4 P3 T2 3.25 A | 0 | 17 | 0/5 | 177 |  |
 | 5 | `L1-base/hub_fn.bs` | L1-base | 45 | 0 | used | 8/8 | D4 F4 P2 T2 3.00 A | 0 | 0 | 0/0 | 0 |  |
 | 6 | `L1-base/hub_handle.bs` | L1-base | 215 | 12 | test-only | 8/8 | D4 F3 P2 T0 2.25 B | 12 | 4 | 0/1 | 38 | 零引用100% |
 | 7 | `L1-base/hub_header.bs` | L1-base | 155 | 11 | used | 8/8 | D4 F4 P2 T2 3.00 A | 9 | 6 | 0/0 | 13 | 零引用82% |
-| 8 | `L1-base/hub_lz4.bs` | L1-base | 310 | 10 | used | 8/8 | D4 F4 P2 T2 3.00 A | 0 | 7 | 0/0 | 85 |  |
+| 8 | `L1-base/hub_lz4.bs` | L1-base | 310 | 10 | used | 8/8 | D4 F4 P3 T2 3.25 A | 0 | 7 | 0/0 | 85 |  |
 | 9 | `L1-base/hub_math.bs` | L1-base | 39 | 3 | used | 8/8 | D4 F3 P2 T0 2.25 B | 0 | 0 | 0/0 | 7 |  |
 | 10 | `L1-base/hub_meta.bs` | L1-base | 196 | 12 | used | 8/8 | D4 F4 P2 T2 3.00 A | 2 | 12 | 0/2 | 20 |  |
 | 11 | `L1-base/hub_ptr.bs` | L1-base | 175 | 33 | used | 8/8 | D4 F4 P2 T2 3.00 A | 0 | 32 | 0/0 | 7 |  |
@@ -26,7 +26,7 @@
 | 21 | `L2-structure/hub_fmt.bs` | L2-structure | 244 | 11 | used | 8/8 | D4 F4 P2 T3 3.25 A | 2 | 8 | 0/0 | 75 |  |
 | 22 | `L2-structure/hub_heap.bs` | L2-structure | 112 | 11 | test-only | 8/8 | D4 F3 P2 T0 2.25 B | 7 | 5 | 0/1 | 15 | 零引用64% |
 | 23 | `L2-structure/hub_intmap.bs` | L2-structure | 283 | 18 | used | 8/8 | D4 F4 P2 T3 3.25 A | 3 | 1 | 0/0 | 29 |  |
-| 24 | `L2-structure/hub_ir.bs` | L2-structure | 1317 | 96 | used | 8/8 | D4 F4 P2 T3 3.25 A | 7 | 93 | 0/12 | 58 |  |
+| 24 | `L2-structure/hub_ir.bs` | L2-structure | 1317 | 96 | used | 8/8 | D4 F4 P3 T3 3.50 A | 7 | 93 | 0/12 | 58 |  |
 | 25 | `L2-structure/hub_list.bs` | L2-structure | 291 | 23 | test-only | 8/8 | D4 F3 P2 T0 2.25 B | 18 | 17 | 0/4 | 24 | 零引用78% |
 | 26 | `L2-structure/hub_map.bs` | L2-structure | 330 | 20 | used | 8/8 | D4 F4 P2 T3 3.25 A | 3 | 19 | 0/1 | 29 | TODO1 |
 | 27 | `L2-structure/hub_path.bs` | L2-structure | 453 | 21 | used | 8/8 | D4 F4 P2 T3 3.25 A | 6 | 16 | 0/1 | 74 |  |
@@ -122,13 +122,13 @@
 | 117 | `L4-domain/codec/document/web_formats.bs` | L4-domain/codec | 449 | 19 | used | 8/8 | D4 F4 P2 T2 3.00 A | 3 | 14 | 0/3 | 83 |  |
 | 118 | `L4-domain/codec/document/xml.bs` | L4-domain/codec | 762 | 26 | used | 8/8 | D4 F4 P2 T3 3.25 A | 1 | 19 | 0/3 | 149 |  |
 | 119 | `L4-domain/codec/document/yaml.bs` | L4-domain/codec | 772 | 31 | used | 8/8 | D4 F4 P2 T3 3.25 A | 1 | 19 | 0/3 | 91 |  |
-| 120 | `L4-domain/codec/image/bmp.bs` | L4-domain/codec | 268 | 7 | used | 8/8 | D4 F4 P2 T3 3.25 A | 1 | 4 | 0/1 | 73 |  |
-| 121 | `L4-domain/codec/image/gif.bs` | L4-domain/codec | 734 | 15 | used | 8/8 | D4 F4 P2 T3 3.25 A | 1 | 12 | 0/3 | 197 |  |
+| 120 | `L4-domain/codec/image/bmp.bs` | L4-domain/codec | 268 | 7 | used | 8/8 | D4 F4 P3 T3 3.50 A | 1 | 4 | 0/1 | 73 |  |
+| 121 | `L4-domain/codec/image/gif.bs` | L4-domain/codec | 734 | 15 | used | 8/8 | D4 F4 P3 T3 3.50 A | 1 | 12 | 0/3 | 197 |  |
 | 122 | `L4-domain/codec/image/ico.bs` | L4-domain/codec | 220 | 6 | used | 8/8 | D4 F4 P2 T3 3.25 A | 1 | 4 | 0/1 | 55 |  |
 | 123 | `L4-domain/codec/image/jpeg.bs` | L4-domain/codec | 6995 | 117 | used | 8/8 | D4 F2 P3 T4 3.25 A | 5 | 91 | 0/7 | 753 | TODO1 大文件 长函数753 |
 | 124 | `L4-domain/codec/image/png.bs` | L4-domain/codec | 996 | 20 | used | 8/8 | D4 F4 P3 T4 3.75 S | 2 | 13 | 0/1 | 367 | TODO1 长函数367 |
 | 125 | `L4-domain/codec/image/pnm.bs` | L4-domain/codec | 315 | 10 | used | 8/8 | D4 F4 P2 T3 3.25 A | 1 | 6 | 0/0 | 61 |  |
-| 126 | `L4-domain/codec/image/tiff.bs` | L4-domain/codec | 765 | 20 | used | 8/8 | D4 F4 P2 T3 3.25 A | 1 | 16 | 0/3 | 198 |  |
+| 126 | `L4-domain/codec/image/tiff.bs` | L4-domain/codec | 765 | 20 | used | 8/8 | D4 F4 P3 T3 3.50 A | 1 | 16 | 0/3 | 198 |  |
 | 127 | `L4-domain/codec/video/anim_gif.bs` | L4-domain/codec | 614 | 9 | used | 8/8 | D4 F4 P2 T4 3.50 A | 1 | 7 | 0/1 | 162 |  |
 | 128 | `L4-domain/codec/video/apng.bs` | L4-domain/codec | 768 | 10 | used | 8/8 | D4 F4 P2 T3 3.25 A | 1 | 7 | 0/1 | 160 |  |
 | 129 | `L4-domain/codec/video/ass.bs` | L4-domain/codec | 514 | 12 | used | 8/8 | D4 F4 P2 T3 3.25 A | 1 | 10 | 0/1 | 97 |  |
@@ -149,9 +149,9 @@
 | 144 | `L4-domain/compiler/semacore.bs` | L4-domain/compiler | 4438 | 125 | used | 8/8 | D4 F3 P2 T0 2.25 B | 8 | 76 | 0/6 | 900 | 大文件 长函数900 |
 | 145 | `L4-domain/compression/hub_bzip2.bs` | L4-domain/compression | 640 | 5 | used | 8/8 | D4 F4 P2 T2 3.00 A | 2 | 4 | 0/0 | 507 | 长函数507 |
 | 146 | `L4-domain/compression/hub_bzip2_enc.bs` | L4-domain/compression | 488 | 9 | used | 8/8 | D4 F4 P2 T2 3.00 A | 1 | 5 | 0/0 | 267 |  |
-| 147 | `L4-domain/compression/hub_gzip.bs` | L4-domain/compression | 259 | 7 | test-only | 8/8 | D4 F4 P2 T2 3.00 A | 2 | 5 | 0/2 | 51 |  |
-| 148 | `L4-domain/compression/hub_lz4_frame.bs` | L4-domain/compression | 372 | 8 | test-only | 8/8 | D4 F4 P2 T2 3.00 A | 2 | 7 | 0/0 | 114 |  |
-| 149 | `L4-domain/compression/hub_zip.bs` | L4-domain/compression | 727 | 20 | used | 8/8 | D4 F4 P2 T2 3.00 A | 2 | 13 | 0/2 | 156 | TODO1 |
+| 147 | `L4-domain/compression/hub_gzip.bs` | L4-domain/compression | 259 | 7 | test-only | 8/8 | D4 F4 P3 T2 3.25 A | 2 | 5 | 0/2 | 51 |  |
+| 148 | `L4-domain/compression/hub_lz4_frame.bs` | L4-domain/compression | 372 | 8 | test-only | 8/8 | D4 F4 P3 T2 3.25 A | 2 | 7 | 0/0 | 114 |  |
+| 149 | `L4-domain/compression/hub_zip.bs` | L4-domain/compression | 727 | 20 | used | 8/8 | D4 F4 P3 T2 3.25 A | 2 | 13 | 0/2 | 156 | TODO1 |
 | 150 | `L4-domain/crypto/hub_aes.bs` | L4-domain/crypto | 375 | 19 | used | 8/8 | D4 F4 P2 T2 3.00 A | 1 | 17 | 0/0 | 45 | TODO1 |
 | 151 | `L4-domain/crypto/hub_asn1.bs` | L4-domain/crypto | 440 | 21 | used | 8/8 | D4 F4 P2 T2 3.00 A | 5 | 19 | 0/0 | 77 |  |
 | 152 | `L4-domain/crypto/hub_bn.bs` | L4-domain/crypto | 645 | 33 | used | 8/8 | D4 F4 P2 T2 3.00 A | 0 | 31 | 0/1 | 67 |  |
