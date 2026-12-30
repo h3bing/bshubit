@@ -62,11 +62,11 @@
 | 57 | `L4-domain/ai-ml/hub_sparse_tensor.bs` | L4-domain/ai-ml | 584 | 28 | used | 8/8 | D4 F4 P2 T2 3.00 A | 11 | 2 | 0/0 | 54 |  |
 | 58 | `L4-domain/ai-ml/hub_tensor.bs` | L4-domain/ai-ml | 312 | 28 | used | 8/8 | D4 F4 P2 T2 3.00 A | 14 | 9 | 0/0 | 29 | 零引用50% |
 | 59 | `L4-domain/ai-ml/hub_tensor_ops.bs` | L4-domain/ai-ml | 564 | 25 | used | 8/8 | D4 F4 P2 T2 3.00 A | 9 | 1 | 0/0 | 70 |  |
-| 60 | `L4-domain/binary/hub_binary.bs` | L4-domain/binary | 475 | 27 | used | 8/8 | D4 F4 P2 T2 3.00 A | 4 | 25 | 0/2 | 34 |  |
+| 60 | `L4-domain/binary/hub_binary.bs` | L4-domain/binary | 482 | 28 | used | 8/8 | D4 F4 P2 T2 3.00 A | 4 | 26 | 0/2 | 34 |  |
 | 61 | `L4-domain/binary/hub_binfmt.bs` | L4-domain/binary | 67 | 2 | test-only | 8/8 | D4 F4 P2 T2 3.00 A | 1 | 2 | 0/0 | 32 | 零引用50% |
-| 62 | `L4-domain/binary/hub_elf.bs` | L4-domain/binary | 673 | 19 | used | 8/8 | D4 F4 P2 T2 3.00 A | 0 | 14 | 1/1 | 393 | 长函数393 |
+| 62 | `L4-domain/binary/hub_elf.bs` | L4-domain/binary | 668 | 18 | used | 8/8 | D4 F4 P2 T2 3.00 A | 0 | 13 | 0/0 | 393 | 长函数393 |
 | 63 | `L4-domain/binary/hub_macho.bs` | L4-domain/binary | 384 | 4 | used | 8/8 | D4 F4 P2 T2 3.00 A | 0 | 2 | 0/0 | 309 | 长函数309 |
-| 64 | `L4-domain/binary/hub_pe.bs` | L4-domain/binary | 649 | 10 | used | 8/8 | D4 F4 P2 T2 3.00 A | 1 | 10 | 1/1 | 175 |  |
+| 64 | `L4-domain/binary/hub_pe.bs` | L4-domain/binary | 644 | 9 | used | 8/8 | D4 F4 P2 T2 3.00 A | 0 | 9 | 0/0 | 175 |  |
 | 65 | `L4-domain/codec/audio/aiff.bs` | L4-domain/codec | 373 | 11 | used | 8/8 | D4 F4 P2 T3 3.25 A | 1 | 8 | 0/2 | 149 |  |
 | 66 | `L4-domain/codec/audio/wav.bs` | L4-domain/codec | 349 | 10 | used | 8/8 | D4 F4 P2 T3 3.25 A | 1 | 6 | 0/2 | 139 |  |
 | 67 | `L4-domain/codec/barcode/barcode_err.bs` | L4-domain/codec | 39 | 0 | used | 8/8 | D4 F4 P2 T2 3.00 A | 0 | 0 | 0/0 | 0 | TODO1 |
