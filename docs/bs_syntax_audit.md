@@ -118,4 +118,4 @@ python3 tests/tools/mut_scan.py
 grep -rn '\bmatch\b\|\bmut\b' --include='*.bs' L1-base L2-structure L3-interaction L4-domain L5-pipe L6-app
 ```
 
-> 本文件是 `docs/audit_target.md` B 面的展开；B 面当前 **7/8**，唯一欠账是 §18 错误码表的 3 个"登记位未实现"（E0007/E1004/E1013），与语法特性使用无关。
+> 本文件是 `docs/audit_target.md` B 面的展开；B 面当前 **8/8**。§18 错误码表的 4 个登记位/历史码（E0007/E1004/E1013/E1027）已移到 `lang_spec.md` §18.3，不再混在活动表里。
