@@ -13,7 +13,7 @@
 | 8 | `L1-base/hub_lz4.bs` | L1-base | 310 | 10 | used | 8/8 | D4 F4 P2 T2 3.00 A | 0 | 7 | 0/0 | 85 |  |
 | 9 | `L1-base/hub_math.bs` | L1-base | 39 | 3 | used | 8/8 | D4 F3 P2 T0 2.25 B | 0 | 0 | 0/0 | 7 |  |
 | 10 | `L1-base/hub_meta.bs` | L1-base | 196 | 12 | used | 8/8 | D4 F4 P2 T2 3.00 A | 2 | 12 | 0/2 | 20 |  |
-| 11 | `L1-base/hub_ptr.bs` | L1-base | 157 | 30 | used | 8/8 | D4 F4 P2 T2 3.00 A | 0 | 29 | 0/0 | 7 |  |
+| 11 | `L1-base/hub_ptr.bs` | L1-base | 165 | 31 | used | 8/8 | D4 F4 P2 T2 3.00 A | 0 | 30 | 0/0 | 8 |  |
 | 12 | `L1-base/hub_ref.bs` | L1-base | 133 | 12 | used | 8/8 | D4 F3 P2 T0 2.25 B | 8 | 12 | 0/3 | 17 | 零引用67% |
 | 13 | `L1-base/hub_slot.bs` | L1-base | 39 | 6 | used | 8/8 | D4 F3 P2 T0 2.25 B | 6 | 6 | 0/4 | 3 | 零引用100% |
 | 14 | `L1-base/hub_text.bs` | L1-base | 1084 | 57 | used | 8/8 | D4 F4 P2 T3 3.25 A | 20 | 38 | 0/8 | 68 |  |
@@ -105,7 +105,7 @@
 | 100 | `L4-domain/codec/document/lightweight_markup.bs` | L4-domain/codec | 364 | 10 | used | 8/8 | D4 F4 P2 T4 3.50 A | 0 | 8 | 0/3 | 70 |  |
 | 101 | `L4-domain/codec/document/markdown.bs` | L4-domain/codec | 682 | 16 | used | 8/8 | D4 F4 P2 T3 3.25 A | 0 | 12 | 0/2 | 169 |  |
 | 102 | `L4-domain/codec/document/md_variants.bs` | L4-domain/codec | 420 | 16 | used | 8/8 | D4 F4 P2 T2 3.00 A | 1 | 13 | 1/4 | 112 |  |
-| 103 | `L4-domain/codec/document/mermaid.bs` | L4-domain/codec | 986 | 51 | used | 8/8 | D4 F4 P2 T4 3.50 A | 0 | 20 | 1/3 | 54 |  |
+| 103 | `L4-domain/codec/document/mermaid.bs` | L4-domain/codec | 979 | 50 | used | 8/8 | D4 F4 P2 T4 3.50 A | 0 | 19 | 0/2 | 54 |  |
 | 104 | `L4-domain/codec/document/odf_formats.bs` | L4-domain/codec | 1636 | 65 | used | 8/8 | D4 F4 P2 T2 3.00 A | 9 | 50 | 0/10 | 153 |  |
 | 105 | `L4-domain/codec/document/office_formats.bs` | L4-domain/codec | 3934 | 109 | used | 8/8 | D4 F3 P2 T0 2.25 B | 6 | 99 | 0/5 | 220 | TODO1 大文件 |
 | 106 | `L4-domain/codec/document/ooxml_util.bs` | L4-domain/codec | 264 | 14 | used | 8/8 | D4 F3 P2 T0 2.25 B | 1 | 11 | 0/2 | 67 |  |
@@ -132,9 +132,9 @@
 | 127 | `L4-domain/codec/video/anim_gif.bs` | L4-domain/codec | 619 | 10 | used | 8/8 | D4 F4 P2 T4 3.50 A | 1 | 8 | 1/2 | 162 |  |
 | 128 | `L4-domain/codec/video/apng.bs` | L4-domain/codec | 773 | 11 | used | 8/8 | D4 F4 P2 T3 3.25 A | 1 | 8 | 1/2 | 160 |  |
 | 129 | `L4-domain/codec/video/ass.bs` | L4-domain/codec | 514 | 12 | used | 8/8 | D4 F4 P2 T3 3.25 A | 1 | 10 | 0/1 | 97 |  |
-| 130 | `L4-domain/codec/video/avi.bs` | L4-domain/codec | 1103 | 36 | used | 8/8 | D4 F4 P2 T4 3.50 A | 2 | 31 | 1/4 | 295 |  |
+| 130 | `L4-domain/codec/video/avi.bs` | L4-domain/codec | 1097 | 35 | used | 8/8 | D4 F4 P2 T4 3.50 A | 2 | 30 | 0/3 | 295 |  |
 | 131 | `L4-domain/codec/video/mkv.bs` | L4-domain/codec | 2118 | 70 | used | 8/8 | D4 F4 P2 T4 3.50 A | 3 | 61 | 1/8 | 368 | TODO2 大文件 长函数368 |
-| 132 | `L4-domain/codec/video/mp4.bs` | L4-domain/codec | 2174 | 66 | used | 8/8 | D4 F4 P2 T4 3.50 A | 4 | 63 | 2/6 | 403 | 大文件 长函数403 |
+| 132 | `L4-domain/codec/video/mp4.bs` | L4-domain/codec | 2168 | 65 | used | 8/8 | D4 F4 P2 T4 3.50 A | 3 | 62 | 1/5 | 403 | 大文件 长函数403 |
 | 133 | `L4-domain/codec/video/srt.bs` | L4-domain/codec | 314 | 8 | used | 8/8 | D4 F4 P2 T4 3.50 A | 1 | 6 | 0/2 | 89 |  |
 | 134 | `L4-domain/codec/video/timed_text.bs` | L4-domain/codec | 558 | 17 | used | 8/8 | D4 F4 P2 T2 3.00 A | 0 | 16 | 0/0 | 99 |  |
 | 135 | `L4-domain/codec/video/ttml.bs` | L4-domain/codec | 640 | 17 | used | 8/8 | D4 F4 P2 T3 3.25 A | 1 | 14 | 0/1 | 94 |  |
@@ -278,7 +278,7 @@
 | 273 | `L5-pipe/lsp_pipe.bs` | L5-pipe | 972 | 52 | used | 8/8 | D4 F4 P2 T2 3.00 A | 1 | 49 | 1/3 | 72 |  |
 | 274 | `L5-pipe/net_pipe.bs` | L5-pipe | 1227 | 74 | test-only | 8/8 | D4 F2 P2 T4 3.00 A | 7 | 67 | 0/4 | 50 | TODO5 |
 | 275 | `L5-pipe/render_pipe.bs` | L5-pipe | 531 | 16 | used | 8/8 | D4 F2 P2 T3 2.75 B | 1 | 15 | 0/1 | 63 | TODO1 |
-| 276 | `L5-pipe/renderdocpipe.bs` | L5-pipe | 2132 | 75 | used | 8/8 | D4 F4 P2 T2 3.00 A | 2 | 70 | 1/1 | 147 | TODO1 大文件 |
+| 276 | `L5-pipe/renderdocpipe.bs` | L5-pipe | 2127 | 74 | used | 8/8 | D4 F4 P2 T2 3.00 A | 2 | 69 | 0/0 | 147 | TODO1 大文件 |
 | 277 | `L6-app/agent/acp.bs` | L6-app/agent | 229 | 10 | used | 8/8 | D4 F2 P2 T3 2.75 B | 7 | 6 | 0/0 | 28 | TODO3 零引用70% |
 | 278 | `L6-app/agent/acp_agent.bs` | L6-app/agent | 144 | 5 | used | 8/8 | D4 F4 P2 T3 3.25 A | 0 | 5 | 0/0 | 39 |  |
 | 279 | `L6-app/agent/acp_peer.bs` | L6-app/agent | 126 | 5 | test-only | 8/8 | D4 F4 P2 T3 3.25 A | 5 | 5 | 0/0 | 31 | 零引用100% |
@@ -301,7 +301,7 @@
 | 296 | `L6-app/agent/hub_plugin_registry.bs` | L6-app/agent | 208 | 9 | test-only | 8/8 | D4 F4 P2 T3 3.25 A | 6 | 9 | 0/5 | 47 | 零引用67% |
 | 297 | `L6-app/agent/idle.bs` | L6-app/agent | 392 | 17 | used | 8/8 | D4 F4 P2 T3 3.25 A | 2 | 17 | 0/5 | 50 |  |
 | 298 | `L6-app/agent/journal.bs` | L6-app/agent | 476 | 23 | used | 8/8 | D4 F4 P2 T3 3.25 A | 4 | 23 | 0/4 | 63 |  |
-| 299 | `L6-app/agent/llm/llm_provider.bs` | L6-app/agent | 1188 | 52 | used | 8/8 | D4 F4 P2 T2 3.00 A | 2 | 50 | 1/18 | 168 |  |
+| 299 | `L6-app/agent/llm/llm_provider.bs` | L6-app/agent | 1182 | 51 | used | 8/8 | D4 F4 P2 T2 3.00 A | 2 | 49 | 0/15 | 168 |  |
 | 300 | `L6-app/agent/llm/llm_transport.bs` | L6-app/agent | 220 | 12 | used | 8/8 | D4 F4 P2 T2 3.00 A | 7 | 10 | 0/3 | 24 | 零引用58% |
 | 301 | `L6-app/agent/llm/llm_wire.bs` | L6-app/agent | 795 | 40 | used | 8/8 | D4 F4 P2 T2 3.00 A | 0 | 31 | 0/5 | 81 |  |
 | 302 | `L6-app/agent/llm/transport_http.bs` | L6-app/agent | 200 | 6 | used | 8/8 | D4 F4 P2 T2 3.00 A | 0 | 5 | 0/1 | 59 |  |
@@ -326,8 +326,8 @@
 | 321 | `L6-app/agent/mcp/videomcp_plan.bs` | L6-app/agent | 905 | 39 | used | 8/8 | D4 F3 P2 T0 2.25 B | 0 | 38 | 0/4 | 94 |  |
 | 322 | `L6-app/agent/mcp/videomcp_render.bs` | L6-app/agent | 1137 | 37 | used | 8/8 | D4 F3 P2 T0 2.25 B | 1 | 29 | 0/3 | 111 |  |
 | 323 | `L6-app/agent/mcp/videomcp_tools.bs` | L6-app/agent | 975 | 17 | used | 8/8 | D4 F4 P2 T2 3.00 A | 0 | 15 | 0/1 | 248 |  |
-| 324 | `L6-app/agent/media/image_gen.bs` | L6-app/agent | 176 | 7 | used | 8/8 | D4 F4 P2 T3 3.25 A | 0 | 7 | 1/1 | 54 |  |
-| 325 | `L6-app/agent/memory/store.bs` | L6-app/agent | 936 | 49 | used | 8/8 | D4 F4 P2 T4 3.50 A | 9 | 45 | 1/14 | 72 |  |
+| 324 | `L6-app/agent/media/image_gen.bs` | L6-app/agent | 170 | 6 | used | 8/8 | D4 F4 P2 T3 3.25 A | 0 | 6 | 0/0 | 54 |  |
+| 325 | `L6-app/agent/memory/store.bs` | L6-app/agent | 929 | 48 | used | 8/8 | D4 F4 P2 T4 3.50 A | 9 | 44 | 0/13 | 72 |  |
 | 326 | `L6-app/agent/memory/wire.bs` | L6-app/agent | 94 | 2 | used | 8/8 | D4 F4 P2 T3 3.25 A | 1 | 2 | 0/0 | 40 | 零引用50% |
 | 327 | `L6-app/agent/msg_log.bs` | L6-app/agent | 265 | 19 | used | 8/8 | D4 F4 P2 T2 3.00 A | 1 | 19 | 0/10 | 23 |  |
 | 328 | `L6-app/agent/notify_queue.bs` | L6-app/agent | 377 | 20 | used | 8/8 | D4 F4 P2 T3 3.25 A | 2 | 20 | 0/4 | 37 |  |
@@ -336,12 +336,12 @@
 | 331 | `L6-app/agent/repair_plan.bs` | L6-app/agent | 170 | 11 | used | 8/8 | D4 F4 P2 T3 3.25 A | 4 | 11 | 0/3 | 21 |  |
 | 332 | `L6-app/agent/router.bs` | L6-app/agent | 60 | 2 | used | 8/8 | D4 F4 P2 T4 3.50 A | 0 | 2 | 0/0 | 36 |  |
 | 333 | `L6-app/agent/rpc_frame.bs` | L6-app/agent | 544 | 30 | used | 8/8 | D4 F4 P2 T2 3.00 A | 3 | 30 | 0/13 | 115 |  |
-| 334 | `L6-app/agent/session.bs` | L6-app/agent | 852 | 34 | used | 8/8 | D4 F4 P2 T4 3.50 A | 4 | 33 | 1/11 | 143 | TODO1 |
+| 334 | `L6-app/agent/session.bs` | L6-app/agent | 846 | 33 | used | 8/8 | D4 F4 P2 T4 3.50 A | 4 | 32 | 0/10 | 143 | TODO1 |
 | 335 | `L6-app/agent/skill.bs` | L6-app/agent | 245 | 10 | used | 8/8 | D4 F4 P2 T4 3.50 A | 1 | 9 | 0/0 | 78 |  |
 | 336 | `L6-app/agent/subagent.bs` | L6-app/agent | 1194 | 58 | used | 8/8 | D4 F4 P2 T3 3.25 A | 5 | 58 | 0/13 | 93 |  |
 | 337 | `L6-app/agent/task_tree.bs` | L6-app/agent | 1413 | 80 | used | 8/8 | D4 F4 P2 T4 3.50 A | 13 | 76 | 0/9 | 75 |  |
 | 338 | `L6-app/agent/tool_args.bs` | L6-app/agent | 142 | 7 | used | 8/8 | D4 F4 P2 T2 3.00 A | 1 | 7 | 0/1 | 27 |  |
-| 339 | `L6-app/agent/tool_ctx.bs` | L6-app/agent | 610 | 44 | used | 8/8 | D4 F4 P2 T2 3.00 A | 2 | 44 | 0/24 | 31 |  |
+| 339 | `L6-app/agent/tool_ctx.bs` | L6-app/agent | 618 | 45 | used | 8/8 | D4 F4 P2 T2 3.00 A | 2 | 45 | 0/24 | 31 |  |
 | 340 | `L6-app/agent/tool_guard.bs` | L6-app/agent | 656 | 22 | used | 8/8 | D4 F4 P2 T2 3.00 A | 3 | 17 | 0/0 | 148 |  |
 | 341 | `L6-app/agent/tool_package.bs` | L6-app/agent | 153 | 8 | used | 8/8 | D4 F4 P2 T3 3.25 A | 2 | 8 | 0/4 | 42 |  |
 | 342 | `L6-app/agent/tool_package_canary.bs` | L6-app/agent | 225 | 11 | test-only | 8/8 | D4 F4 P2 T3 3.25 A | 7 | 11 | 0/8 | 41 | 零引用64% |
