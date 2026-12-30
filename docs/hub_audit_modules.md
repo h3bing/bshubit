@@ -26,7 +26,7 @@
 | 21 | `L2-structure/hub_fmt.bs` | L2-structure | 244 | 11 | used | 8/8 | D4 F4 P2 T3 3.25 A | 2 | 8 | 0/0 | 75 |  |
 | 22 | `L2-structure/hub_heap.bs` | L2-structure | 112 | 11 | test-only | 8/8 | D4 F3 P2 T0 2.25 B | 7 | 5 | 0/1 | 15 | 零引用64% |
 | 23 | `L2-structure/hub_intmap.bs` | L2-structure | 283 | 18 | used | 8/8 | D4 F4 P2 T3 3.25 A | 3 | 1 | 0/0 | 29 |  |
-| 24 | `L2-structure/hub_ir.bs` | L2-structure | 1260 | 87 | used | 8/8 | D4 F4 P2 T3 3.25 A | 7 | 84 | 0/6 | 58 |  |
+| 24 | `L2-structure/hub_ir.bs` | L2-structure | 1268 | 88 | used | 8/8 | D4 F4 P2 T3 3.25 A | 7 | 85 | 0/6 | 58 |  |
 | 25 | `L2-structure/hub_list.bs` | L2-structure | 291 | 23 | test-only | 8/8 | D4 F3 P2 T0 2.25 B | 18 | 17 | 0/4 | 24 | 零引用78% |
 | 26 | `L2-structure/hub_map.bs` | L2-structure | 330 | 20 | used | 8/8 | D4 F4 P2 T3 3.25 A | 3 | 19 | 0/1 | 29 | TODO1 |
 | 27 | `L2-structure/hub_path.bs` | L2-structure | 453 | 21 | used | 8/8 | D4 F4 P2 T3 3.25 A | 6 | 16 | 0/1 | 74 |  |
@@ -93,7 +93,7 @@
 | 88 | `L4-domain/codec/document/calendar_vcard.bs` | L4-domain/codec | 471 | 22 | used | 8/8 | D4 F4 P2 T4 3.50 A | 2 | 19 | 0/4 | 99 |  |
 | 89 | `L4-domain/codec/document/csv.bs` | L4-domain/codec | 455 | 14 | used | 8/8 | D4 F4 P2 T3 3.25 A | 0 | 10 | 0/2 | 101 |  |
 | 90 | `L4-domain/codec/document/doc_json.bs` | L4-domain/codec | 281 | 6 | used | 8/8 | D4 F4 P2 T3 3.25 A | 0 | 6 | 0/0 | 63 |  |
-| 91 | `L4-domain/codec/document/dxf.bs` | L4-domain/codec | 3718 | 148 | used | 8/8 | D4 F4 P2 T3 3.25 A | 3 | 90 | 3/10 | 129 | 大文件 |
+| 91 | `L4-domain/codec/document/dxf.bs` | L4-domain/codec | 3712 | 147 | used | 8/8 | D4 F4 P2 T3 3.25 A | 3 | 89 | 2/9 | 129 | 大文件 |
 | 92 | `L4-domain/codec/document/epub.bs` | L4-domain/codec | 569 | 16 | used | 8/8 | D4 F4 P2 T4 3.50 A | 1 | 15 | 0/1 | 105 |  |
 | 93 | `L4-domain/codec/document/feed.bs` | L4-domain/codec | 206 | 7 | used | 8/8 | D4 F4 P2 T4 3.50 A | 2 | 5 | 1/4 | 69 |  |
 | 94 | `L4-domain/codec/document/html.bs` | L4-domain/codec | 893 | 24 | used | 8/8 | D4 F4 P2 T3 3.25 A | 0 | 21 | 0/3 | 192 |  |
@@ -105,7 +105,7 @@
 | 100 | `L4-domain/codec/document/lightweight_markup.bs` | L4-domain/codec | 386 | 12 | used | 8/8 | D4 F4 P2 T4 3.50 A | 0 | 10 | 2/5 | 70 |  |
 | 101 | `L4-domain/codec/document/markdown.bs` | L4-domain/codec | 682 | 16 | used | 8/8 | D4 F4 P2 T3 3.25 A | 0 | 12 | 0/2 | 169 |  |
 | 102 | `L4-domain/codec/document/md_variants.bs` | L4-domain/codec | 420 | 16 | used | 8/8 | D4 F4 P2 T2 3.00 A | 1 | 13 | 1/4 | 112 |  |
-| 103 | `L4-domain/codec/document/mermaid.bs` | L4-domain/codec | 1002 | 55 | used | 8/8 | D4 F4 P2 T4 3.50 A | 0 | 24 | 3/7 | 54 |  |
+| 103 | `L4-domain/codec/document/mermaid.bs` | L4-domain/codec | 996 | 54 | used | 8/8 | D4 F4 P2 T4 3.50 A | 0 | 23 | 2/6 | 54 |  |
 | 104 | `L4-domain/codec/document/odf_formats.bs` | L4-domain/codec | 1666 | 69 | used | 8/8 | D4 F4 P2 T2 3.00 A | 9 | 53 | 4/14 | 153 |  |
 | 105 | `L4-domain/codec/document/office_formats.bs` | L4-domain/codec | 3957 | 112 | used | 8/8 | D4 F3 P2 T0 2.25 B | 6 | 101 | 3/8 | 220 | TODO1 大文件 |
 | 106 | `L4-domain/codec/document/ooxml_util.bs` | L4-domain/codec | 257 | 13 | used | 8/8 | D4 F3 P2 T0 2.25 B | 1 | 10 | 0/1 | 65 |  |
@@ -278,7 +278,7 @@
 | 273 | `L5-pipe/lsp_pipe.bs` | L5-pipe | 972 | 52 | used | 8/8 | D4 F4 P2 T2 3.00 A | 1 | 49 | 1/3 | 72 |  |
 | 274 | `L5-pipe/net_pipe.bs` | L5-pipe | 1227 | 74 | test-only | 8/8 | D4 F2 P2 T4 3.00 A | 7 | 67 | 0/4 | 50 | TODO5 |
 | 275 | `L5-pipe/render_pipe.bs` | L5-pipe | 531 | 16 | used | 8/8 | D4 F2 P2 T3 2.75 B | 1 | 15 | 0/1 | 63 | TODO1 |
-| 276 | `L5-pipe/renderdocpipe.bs` | L5-pipe | 2137 | 76 | used | 8/8 | D4 F4 P2 T2 3.00 A | 2 | 71 | 2/2 | 147 | TODO1 大文件 |
+| 276 | `L5-pipe/renderdocpipe.bs` | L5-pipe | 2132 | 75 | used | 8/8 | D4 F4 P2 T2 3.00 A | 2 | 70 | 1/1 | 147 | TODO1 大文件 |
 | 277 | `L6-app/agent/acp.bs` | L6-app/agent | 229 | 10 | used | 8/8 | D4 F2 P2 T3 2.75 B | 7 | 6 | 0/0 | 28 | TODO3 零引用70% |
 | 278 | `L6-app/agent/acp_agent.bs` | L6-app/agent | 144 | 5 | used | 8/8 | D4 F4 P2 T3 3.25 A | 0 | 5 | 0/0 | 39 |  |
 | 279 | `L6-app/agent/acp_peer.bs` | L6-app/agent | 126 | 5 | test-only | 8/8 | D4 F4 P2 T3 3.25 A | 5 | 5 | 0/0 | 31 | 零引用100% |
