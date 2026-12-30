@@ -67,8 +67,8 @@
 | 62 | `L4-domain/binary/hub_elf.bs` | L4-domain/binary | 668 | 18 | used | 8/8 | D4 F4 P2 T2 3.00 A | 0 | 13 | 0/0 | 393 | 长函数393 |
 | 63 | `L4-domain/binary/hub_macho.bs` | L4-domain/binary | 384 | 4 | used | 8/8 | D4 F4 P2 T2 3.00 A | 0 | 2 | 0/0 | 309 | 长函数309 |
 | 64 | `L4-domain/binary/hub_pe.bs` | L4-domain/binary | 644 | 9 | used | 8/8 | D4 F4 P2 T2 3.00 A | 0 | 9 | 0/0 | 175 |  |
-| 65 | `L4-domain/codec/audio/aiff.bs` | L4-domain/codec | 373 | 11 | used | 8/8 | D4 F4 P2 T3 3.25 A | 1 | 8 | 0/2 | 149 |  |
-| 66 | `L4-domain/codec/audio/wav.bs` | L4-domain/codec | 349 | 10 | used | 8/8 | D4 F4 P2 T3 3.25 A | 1 | 6 | 0/2 | 139 |  |
+| 65 | `L4-domain/codec/audio/aiff.bs` | L4-domain/codec | 373 | 11 | used | 8/8 | D4 F4 P3 T3 3.50 A | 1 | 8 | 0/2 | 149 |  |
+| 66 | `L4-domain/codec/audio/wav.bs` | L4-domain/codec | 349 | 10 | used | 8/8 | D4 F4 P3 T3 3.50 A | 1 | 6 | 0/2 | 139 |  |
 | 67 | `L4-domain/codec/barcode/barcode_err.bs` | L4-domain/codec | 39 | 0 | used | 8/8 | D4 F4 P2 T2 3.00 A | 0 | 0 | 0/0 | 0 | TODO1 |
 | 68 | `L4-domain/codec/barcode/qr.bs` | L4-domain/codec | 751 | 27 | used | 8/8 | D4 F4 P2 T4 3.50 A | 2 | 21 | 0/1 | 109 |  |
 | 69 | `L4-domain/codec/barcode/qr_render.bs` | L4-domain/codec | 162 | 6 | test-only | 8/8 | D4 F4 P2 T2 3.00 A | 3 | 2 | 0/0 | 34 | 零引用50% |
@@ -124,17 +124,17 @@
 | 119 | `L4-domain/codec/document/yaml.bs` | L4-domain/codec | 772 | 31 | used | 8/8 | D4 F4 P2 T3 3.25 A | 1 | 19 | 0/3 | 91 |  |
 | 120 | `L4-domain/codec/image/bmp.bs` | L4-domain/codec | 268 | 7 | used | 8/8 | D4 F4 P3 T3 3.50 A | 1 | 4 | 0/1 | 73 |  |
 | 121 | `L4-domain/codec/image/gif.bs` | L4-domain/codec | 734 | 15 | used | 8/8 | D4 F4 P3 T3 3.50 A | 1 | 12 | 0/3 | 197 |  |
-| 122 | `L4-domain/codec/image/ico.bs` | L4-domain/codec | 220 | 6 | used | 8/8 | D4 F4 P2 T3 3.25 A | 1 | 4 | 0/1 | 55 |  |
+| 122 | `L4-domain/codec/image/ico.bs` | L4-domain/codec | 220 | 6 | used | 8/8 | D4 F4 P3 T3 3.50 A | 1 | 4 | 0/1 | 55 |  |
 | 123 | `L4-domain/codec/image/jpeg.bs` | L4-domain/codec | 6995 | 117 | used | 8/8 | D4 F2 P3 T4 3.25 A | 5 | 91 | 0/7 | 753 | TODO1 大文件 长函数753 |
 | 124 | `L4-domain/codec/image/png.bs` | L4-domain/codec | 996 | 20 | used | 8/8 | D4 F4 P3 T4 3.75 S | 2 | 13 | 0/1 | 367 | TODO1 长函数367 |
 | 125 | `L4-domain/codec/image/pnm.bs` | L4-domain/codec | 315 | 10 | used | 8/8 | D4 F4 P2 T3 3.25 A | 1 | 6 | 0/0 | 61 |  |
 | 126 | `L4-domain/codec/image/tiff.bs` | L4-domain/codec | 765 | 20 | used | 8/8 | D4 F4 P3 T3 3.50 A | 1 | 16 | 0/3 | 198 |  |
-| 127 | `L4-domain/codec/video/anim_gif.bs` | L4-domain/codec | 614 | 9 | used | 8/8 | D4 F4 P2 T4 3.50 A | 1 | 7 | 0/1 | 162 |  |
-| 128 | `L4-domain/codec/video/apng.bs` | L4-domain/codec | 768 | 10 | used | 8/8 | D4 F4 P2 T3 3.25 A | 1 | 7 | 0/1 | 160 |  |
+| 127 | `L4-domain/codec/video/anim_gif.bs` | L4-domain/codec | 614 | 9 | used | 8/8 | D4 F4 P3 T4 3.75 S | 1 | 7 | 0/1 | 162 |  |
+| 128 | `L4-domain/codec/video/apng.bs` | L4-domain/codec | 768 | 10 | used | 8/8 | D4 F4 P3 T3 3.50 A | 1 | 7 | 0/1 | 160 |  |
 | 129 | `L4-domain/codec/video/ass.bs` | L4-domain/codec | 514 | 12 | used | 8/8 | D4 F4 P2 T3 3.25 A | 1 | 10 | 0/1 | 97 |  |
-| 130 | `L4-domain/codec/video/avi.bs` | L4-domain/codec | 1097 | 35 | used | 8/8 | D4 F4 P2 T4 3.50 A | 2 | 30 | 0/3 | 295 |  |
-| 131 | `L4-domain/codec/video/mkv.bs` | L4-domain/codec | 2113 | 69 | used | 8/8 | D4 F4 P2 T4 3.50 A | 3 | 60 | 0/7 | 368 | TODO2 大文件 长函数368 |
-| 132 | `L4-domain/codec/video/mp4.bs` | L4-domain/codec | 2163 | 64 | used | 8/8 | D4 F4 P2 T4 3.50 A | 3 | 61 | 0/4 | 403 | 大文件 长函数403 |
+| 130 | `L4-domain/codec/video/avi.bs` | L4-domain/codec | 1097 | 35 | used | 8/8 | D4 F4 P3 T4 3.75 S | 2 | 30 | 0/3 | 295 |  |
+| 131 | `L4-domain/codec/video/mkv.bs` | L4-domain/codec | 2113 | 69 | used | 8/8 | D4 F4 P3 T4 3.75 S | 3 | 60 | 0/7 | 368 | TODO2 大文件 长函数368 |
+| 132 | `L4-domain/codec/video/mp4.bs` | L4-domain/codec | 2163 | 64 | used | 8/8 | D4 F4 P3 T4 3.75 S | 3 | 61 | 0/4 | 403 | 大文件 长函数403 |
 | 133 | `L4-domain/codec/video/srt.bs` | L4-domain/codec | 314 | 8 | used | 8/8 | D4 F4 P2 T4 3.50 A | 1 | 6 | 0/2 | 89 |  |
 | 134 | `L4-domain/codec/video/timed_text.bs` | L4-domain/codec | 558 | 17 | used | 8/8 | D4 F4 P2 T2 3.00 A | 0 | 16 | 0/0 | 99 |  |
 | 135 | `L4-domain/codec/video/ttml.bs` | L4-domain/codec | 640 | 17 | used | 8/8 | D4 F4 P2 T3 3.25 A | 1 | 14 | 0/1 | 94 |  |
@@ -196,7 +196,7 @@
 | 191 | `L4-domain/font/hub_font_bake.bs` | L4-domain/font | 308 | 18 | used | 8/8 | D4 F4 P2 T3 3.25 A | 7 | 16 | 0/2 | 54 | TODO1 |
 | 192 | `L4-domain/font/hub_font_colr.bs` | L4-domain/font | 440 | 11 | used | 8/8 | D4 F4 P2 T3 3.25 A | 0 | 6 | 0/0 | 92 |  |
 | 193 | `L4-domain/font/hub_font_draw.bs` | L4-domain/font | 136 | 2 | used | 8/8 | D4 F4 P2 T2 3.00 A | 0 | 2 | 0/0 | 51 | TODO2 |
-| 194 | `L4-domain/font/hub_font_render.bs` | L4-domain/font | 672 | 33 | used | 8/8 | D4 F4 P2 T3 3.25 A | 8 | 29 | 0/13 | 74 |  |
+| 194 | `L4-domain/font/hub_font_render.bs` | L4-domain/font | 672 | 33 | used | 8/8 | D4 F4 P3 T3 3.50 A | 8 | 29 | 0/13 | 74 |  |
 | 195 | `L4-domain/font/hub_text_wrap.bs` | L4-domain/font | 506 | 24 | used | 8/8 | D4 F4 P2 T2 3.00 A | 4 | 17 | 0/1 | 100 |  |
 | 196 | `L4-domain/font/hub_truetype.bs` | L4-domain/font | 752 | 39 | used | 8/8 | D4 F4 P2 T2 3.00 A | 11 | 3 | 0/3 | 136 |  |
 | 197 | `L4-domain/gui/gui_backend.bs` | L4-domain/gui | 642 | 42 | used | 8/8 | D4 F4 P2 T3 3.25 A | 11 | 31 | 0/8 | 68 |  |

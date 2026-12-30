@@ -48,6 +48,15 @@ run "L2-structure/hub_ir.bs"         hub_ir_flow       1500 || fail=1
 run "L4-domain/compression/hub_zip.bs"  zip_roundtrip  4000 || fail=1
 run "L4-domain/compression/hub_gzip.bs" gzip_roundtrip 3000 || fail=1
 run "L4-domain/compression/hub_lz4_frame.bs" lz4_bzip2_roundtrip 3000 || fail=1
+run "L4-domain/codec/video/mkv.bs" mkv 8000 || fail=1
+run "L4-domain/codec/video/mp4.bs" mp4 6000 || fail=1
+run "L4-domain/codec/video/avi.bs" avi 5000 || fail=1
+run "L4-domain/codec/video/anim_gif.bs" anim_gif 2000 || fail=1
+run "L4-domain/codec/video/apng.bs" apng 3000 || fail=1
+run "L4-domain/codec/audio/wav.bs" wav 1200 || fail=1
+run "L4-domain/codec/audio/aiff.bs" aiff 1200 || fail=1
+run "L4-domain/font/hub_font_render.bs" font_render 2000 || fail=1
+run "L4-domain/codec/image/ico.bs" ico 2000 || fail=1
 # 同案覆盖（不重复跑，只为 module_score 留下基准证据）：
 #   L1-base/hub_deflate_enc.bs  -> deflate_roundtrip
 #   L1-base/hub_lz4.bs -> lz4_bzip2_roundtrip
