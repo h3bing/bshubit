@@ -16,7 +16,7 @@
 | **A 外部依赖** | **6/6 = 100%** | 运行时只依赖 libc/libm；测试期可选裁判依赖已隔离 |
 | **B 语法特性** | **7/8 = 87.5%** | 关键字/类型/迁移别名全部达标；错误码表仍有 3 个"登记位未实现" |
 | **C 运行时** | **5/7 = 71.4%** | 223 extern（D-68、`hub_recv_timeout`、`hub_is_windows` 各加 1 个 OS 边界）、0 未使用、三道路障全绿；`hub_trust` 分支已修；22 个 BS 可化候选已逐条处置（0 个可安全迁移）；Windows 只剩 `fork`/`setsid` 两个不可实现原语 |
-| **D hub 模块** | **7/8 = 87.5%** | 依赖铁律 0 违规；`@score` 100%、头注 95.0% 达标；仅 2 个占位段位未落地 |
+| **D hub 模块** | **7/8 = 87.5%** | 依赖铁律 0 违规；`@score` 100%、头注 100% 达标；仅 2 个占位段位未落地 |
 | **合计** | **25/29 = 86.2%** | 骨架达标；剩余欠账集中在"按模块基准/占位段位/一处平台分支/错误码登记位"，不在正确性 |
 
 ---
@@ -85,17 +85,17 @@
 | ID | 指标 | 目标 | 现状 | 状态 | 复算命令 |
 |---|---|---|---|---|---|
 | D1 | 依赖违规 | 0 | **0**（`scan.sh` 380/380 干净） | ✅ | `bash tests/scan.sh` |
-| D2 | 头注 8/8 完整率 | ≥ 95% | **362/381 = 95.0%** | ✅ | 见 §7 片段 |
+| D2 | 头注 8/8 完整率 | ≥ 95% | **381/381 = 100%** | ✅ | 见 §7 片段 |
 | D3 | `@score` 覆盖率 | 100% | **381/381 = 100%** | ✅ | `python3 tests/tools/module_score.py --report` |
 | D4 | 零引用函数 | ≤ 基线 372（不增长） | **343 / 基线 372** | ✅ | `python3 tests/tools/l46_idle.py --report` |
 | D5 | N 变体分派注册表 | 全部走表，不写级联 | **7 个 Ops 视图 / 7 个 `find_ops`**（Backend/CompileStage/DocFormat/LlmTransport/NetProtocol/RenderTarget/Widget） | ✅ | `grep -rhoE 'view [A-Za-z]+Ops' L4-domain L5-pipe L6-app --include='*.bs' \| sort -u` |
 | D6 | 占位段位（有常量无承载者） | 0 或显式标注 | **2 个占位段位**（6 行引用：`HUB_GUI_EVENTQ=1303`、`HUB_SSH_CRYPTO=412`） | ⚠️ | `grep -oE 'HUB_GUI_EVENTQ\|HUB_SSH_CRYPTO' core.bs \| sort -u` |
-| D7 | 已评分模块的 S/A 比例 | ≥ 80% | **329/381 = 86.4%**（329 A + 52 B） | ✅ | `python3 tests/tools/module_score.py --report` |
+| D7 | 已评分模块的 S/A 比例 | ≥ 80% | **339/381 = 89.0%**（339 A + 42 B） | ✅ | `python3 tests/tools/module_score.py --report` |
 | D8 | `@score` 证据一致性 | PASS | **PASS** | ✅ | `bash tests/module_score_gate.sh` |
 
 **结论**：D 面 7/8，主要欠账只剩 D6 两个占位段位：
 - `D1=0` 说明六层依赖铁律是机器检查的，不是约定；
-- `D2=95.0%` 已达标（362/381，19 个模块各缺 1–2 个字段）；
+- `D2=100%` 已达标（381/381，0 个模块缺字段）；
 - `D3=100%` 已清零（381 个模块全部有 `@score`）；剩余短板是 D6 两个占位段位；
 - `D6=2 个占位段位` 需要"补承载者或显式标注"。
 
@@ -134,10 +134,10 @@ grep -rhoE 'fn [a-z_0-9]+\([^)]*\bHub(Slice|Map|Text|Array|Table|IrModel|Buffer|
 | ~~**P1**~~ | ~~`@score` 覆盖仅 2.6%（371 个模块未评分）~~ | **已做（2026-12-30）**：`module_score.py --init` 批量落复算值，`--check` 改为 100% 覆盖基线 | 后续改行为重评；`perf` 仍待按模块补基准 |
 | ~~**P1**~~ | ~~**BS 侧平台分支 + 项目外临时路径**~~ | **已修（D-68）**：`hub_trust_system_ca_path` | `crypto_trust` PASS |
 | **P2** | Windows 只剩 `fork`/`setsid` 两个不可实现原语（`exec` 已补，`cond/mutex/waitpid` 是真实现） | `docs/platform_stubs.md` | `fork` 走 `hub_spawn_io`；`setsid` 在 Windows 不适用 |
-| **P1** | 无按模块性能基准，`perf` 仍以 `@complexity` 复算为主 | **373 个 perf=2、8 个 perf=1** | 给热点模块（`bscc --check`、压缩族、codec）加 bench + 上限 |
+| **P1** | 无按模块性能基准，`perf` 仍以 `@complexity` 复算为主 | **381 个 perf=2** | 给热点模块（`bscc --check`、压缩族、codec）加 bench + 上限 |
 | **P2** | 错误码表 3 个"登记位未实现" | `lang_spec.md` E0007/E1004/E1013 | 移到"规划中"表或补实现 |
 | **P2** | 2 个占位段位 | `core.bs` HUB_GUI_EVENTQ/HUB_SSH_CRYPTO | 补承载者或显式标"未落地" |
-| ~~**P3**~~ | ~~头注 8/8 率 94.0%（23 个模块缺字段）~~ | **已做（2026-12-30）**：`hub_orc`/`hub_ssh_auth`/`hub_ssh_cipher` 补头注，`semacore` 补 `usage/complexity`；**362/381 = 95.0%** | 剩余 19 个模块各缺 1–2 个字段 |
+| ~~**P3**~~ | ~~头注 8/8 率 94.0%（23 个模块缺字段）~~ | **已做（2026-12-30）**：19 个缺字段模块全部补齐；**381/381 = 100%** | 无 |
 | **P3** | 22 个"可 BS 化"运行时候选已处置，但 **0 个可安全迁移** | `docs/RUNTIME_DEPS.md` 两节；`runtime_audit.py` | 若再减：改 codegen 并重 bootstrap / 给 BS 加受控状态原语 / 升级 `hub_stat` 为 wide |
 
 ---
