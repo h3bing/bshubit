@@ -376,7 +376,7 @@ L4-domain/network/hub_ssh_proto.bs         1034 行
   - `hub_jinja.bs`：11 族，`jv/je/jt/jreg/jj/scope/...`；
   - `odf_formats.bs`：9 族（od/odt/ods/odp/odg/fodt...，多格式可解释）；
   - `text_formats.bs`：7 族（tf/txt/tsv/ndjson/jsonl/env...，多格式可解释）。
-- **L2 容器前缀不统一**：`hub_list_*` / `hub_set_*` / `hub_stack_*` / `hub_tree_*`，但 `deque_*`、`heap_*` 没有 `hub_`；`hub_heap.bs`（二叉堆）还与 `hub_heap_alloc/dup/free`（Tier-2 分配器）**同名不同物**，搜索时极易混淆。
+- **L2 容器前缀不统一**：`hub_list_*` / `hub_set_*` / `hub_stack_*` / `hub_tree_*`，但 `deque_*`、`heap_*` 没有 `hub_`。本轮**不改名**（会与 `hub_heap_alloc/dup/free` 分配器撞名、并波及 49 处调用）；改为在 `hub_heap.bs` 头注明确区分两套 API，并修正 `@usage` 里误写的 `hub_heap_create`/`hub_deque_create`。
 - **L4/system 前缀不统一**：`hub_thread.bs` 用 `cond_/mutex_/thread_`，`hub_process.bs` 用 `proc_/subproc_`，`hub_random.bs` 用 `random_*`，`hub_file.bs` 用 `hub_*`。
 - **`@layer` 已统一**（2026-12-30）：84 个模块改为 `L4-domain/<sub>` / `L5-pipe` / `L6-app/<sub>`；非规范 0 个。
 
@@ -489,7 +489,7 @@ L4-domain/network/hub_ssh_proto.bs         1034 行
 
 ### P2（风格与账本）
 
-8. **风格统一**：~~`//`→`#`（2 文件 35 行）~~ 已做；~~`@layer` 统一（67 个）~~ 已做；剩余：容器前缀统一（`deque_*`/`heap_*` 是否加 `hub_`）、`hub_heap` 改名或加头注说明"不是 allocator"。
+8. **风格统一**：~~`//`→`#`（2 文件 35 行）~~ 已做；~~`@layer` 统一（67 个）~~ 已做；`deque_*`/`heap_*` 原名保留、`hub_heap` 头注已区分分配器；剩余：TODO 分类。
 9. **TODO 清理**：99 处 / 40 模块，至少把"未实现/占位"与"已知限制"分开标注；`gui_fontset`(22)、`arrow_encode2`(10) 优先。
 10. ~~**加 `hub_audit` 门禁**~~：**已加**（`tests/hub_audit_gate.sh`，2026-12-29）：子域 SCC 空、反向边 0、orphan 0、test-only ≤59、头注 ≥356、@score 100%、精确/结构重复 ≤92/292、近重复 ≤15、块 ≤200（line_has 与 L6 push/finish 合并后调用点同构 +2）；只许变好。
 
