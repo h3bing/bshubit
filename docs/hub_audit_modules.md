@@ -250,8 +250,8 @@
 | 245 | `L4-domain/network/hub_smtp.bs` | L4-domain/network | 588 | 22 | used | 8/8 | D4 F4 P2 T2 3.00 A | 2 | 19 | 0/0 | 48 |  |
 | 246 | `L4-domain/network/hub_sse.bs` | L4-domain/network | 551 | 8 | test-only | 8/8 | D4 F4 P2 T2 3.00 A | 6 | 8 | 0/1 | 196 | 零引用75% |
 | 247 | `L4-domain/network/hub_ssh.bs` | L4-domain/network | 331 | 16 | used | 8/8 | D4 F4 P2 T2 3.00 A | 7 | 15 | 0/0 | 34 |  |
-| 248 | `L4-domain/network/hub_ssh_auth.bs` | L4-domain/network | 222 | 10 | test-only | 8/8 | D4 F4 P2 T3 3.25 A | 7 | 10 | 0/0 | 34 | // 零引用70% |
-| 249 | `L4-domain/network/hub_ssh_cipher.bs` | L4-domain/network | 192 | 6 | test-only | 8/8 | D4 F4 P2 T3 3.25 A | 2 | 6 | 0/0 | 50 | // |
+| 248 | `L4-domain/network/hub_ssh_auth.bs` | L4-domain/network | 222 | 10 | test-only | 8/8 | D4 F4 P2 T3 3.25 A | 7 | 10 | 0/0 | 34 | 零引用70% |
+| 249 | `L4-domain/network/hub_ssh_cipher.bs` | L4-domain/network | 192 | 6 | test-only | 8/8 | D4 F4 P2 T3 3.25 A | 2 | 6 | 0/0 | 50 |  |
 | 250 | `L4-domain/network/hub_ssh_crypto.bs` | L4-domain/network | 155 | 8 | used | 8/8 | D4 F4 P2 T2 3.00 A | 2 | 8 | 0/0 | 82 |  |
 | 251 | `L4-domain/network/hub_ssh_hostkey.bs` | L4-domain/network | 180 | 4 | test-only | 8/8 | D4 F4 P2 T3 3.25 A | 1 | 4 | 0/0 | 51 |  |
 | 252 | `L4-domain/network/hub_ssh_kex.bs` | L4-domain/network | 147 | 6 | test-only | 8/8 | D4 F4 P2 T3 3.25 A | 4 | 6 | 0/0 | 29 | 零引用67% |
@@ -376,11 +376,11 @@
 | 371 | `L6-app/compiler/bs_host.bs` | L6-app/compiler | 474 | 16 | entry | 8/8 | D4 F4 P2 T2 3.00 A | 1 | 12 | 1/2 | 103 |  |
 | 372 | `L6-app/compiler/bs_lsp.bs` | L6-app/compiler | 80 | 2 | entry | 8/8 | D4 F4 P2 T2 3.00 A | 1 | 1 | 0/0 | 29 | 零引用50% |
 | 373 | `L6-app/gui/agent_channel.bs` | L6-app/gui | 288 | 9 | used | 8/8 | D4 F4 P2 T2 3.00 A | 0 | 9 | 0/2 | 73 |  |
-| 374 | `L6-app/gui/bs_client.bs` | L6-app/gui | 618 | 8 | entry | 8/8 | D4 F4 P2 T2 3.00 A | 1 | 7 | 1/2 | 288 |  |
+| 374 | `L6-app/gui/bs_client.bs` | L6-app/gui | 582 | 7 | entry | 8/8 | D4 F4 P2 T2 3.00 A | 1 | 6 | 0/1 | 288 |  |
 | 375 | `L6-app/gui/bsagent_client.bs` | L6-app/gui | 484 | 21 | entry | 8/8 | D4 F3 P2 T0 2.25 B | 2 | 16 | 0/1 | 124 |  |
-| 376 | `L6-app/gui/bsclient.bs` | L6-app/gui | 2500 | 87 | entry | 8/8 | D4 F4 P2 T3 3.25 A | 1 | 64 | 1/5 | 211 | 大文件 |
+| 376 | `L6-app/gui/bsclient.bs` | L6-app/gui | 2473 | 86 | entry | 8/8 | D4 F4 P2 T3 3.25 A | 1 | 63 | 0/4 | 211 | 大文件 |
 | 377 | `L6-app/gui/gui_app.bs` | L6-app/gui | 2064 | 100 | used | 8/8 | D4 F4 P2 T2 3.00 A | 5 | 44 | 0/2 | 322 | 大文件 长函数322 |
-| 378 | `L6-app/gui/gui_demo_tabs.bs` | L6-app/gui | 2118 | 40 | entry | 8/8 | D4 F3 P2 T0 2.25 B | 1 | 27 | 2/3 | 755 | 大文件 长函数755 |
-| 379 | `L6-app/gui/gui_window.bs` | L6-app/gui | 310 | 19 | used | 8/8 | D4 F4 P2 T2 3.00 A | 9 | 15 | 0/8 | 80 |  |
+| 378 | `L6-app/gui/gui_demo_tabs.bs` | L6-app/gui | 2052 | 38 | entry | 8/8 | D4 F3 P2 T0 2.25 B | 1 | 25 | 0/1 | 755 | 大文件 长函数755 |
+| 379 | `L6-app/gui/gui_window.bs` | L6-app/gui | 381 | 21 | used | 8/8 | D4 F4 P2 T2 3.00 A | 9 | 17 | 0/9 | 80 |  |
 | 380 | `L6-app/gui/ui_event.bs` | L6-app/gui | 132 | 5 | used | 8/8 | D4 F3 P2 T0 2.25 B | 1 | 4 | 0/1 | 26 |  |
 | 381 | `core.bs` | core | 427 | 4 | used | 8/8 | D4 F4 P2 T2 3.00 A | 2 | 1 | 0/0 | 132 | TODO1 零引用50% |
