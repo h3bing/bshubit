@@ -57,6 +57,17 @@ run "L4-domain/codec/audio/wav.bs" wav 1200 || fail=1
 run "L4-domain/codec/audio/aiff.bs" aiff 1200 || fail=1
 run "L4-domain/font/hub_font_render.bs" font_render 2000 || fail=1
 run "L4-domain/codec/image/ico.bs" ico 2000 || fail=1
+run "L4-domain/codec/data/cbor.bs" cbor_indef 1500 || fail=1
+run "L4-domain/codec/data/msgpack.bs" msgpack_bigint 1500 || fail=1
+run "L4-domain/codec/document/xml.bs" xml_ns 1800 || fail=1
+run "L4-domain/codec/document/feed.bs" feed_roundtrip 2500 || fail=1
+run "L4-domain/codec/document/roff.bs" roff_roundtrip 2000 || fail=1
+run "L4-domain/codec/document/rtf.bs" rtf_roundtrip 2000 || fail=1
+run "L4-domain/codec/document/calendar_vcard.bs" calendar_vcard_roundtrip 2000 || fail=1
+run "L4-domain/codec/document/html.bs" html_roundtrip 3500 || fail=1
+run "L4-domain/codec/document/markdown.bs" markdown_inline 2000 || fail=1
+run "L4-domain/codec/barcode/qr.bs" qr 8000 || fail=1
+run "L4-domain/font/hub_font_bake.bs" font_bake 3000 || fail=1
 # 同案覆盖（不重复跑，只为 module_score 留下基准证据）：
 #   L1-base/hub_deflate_enc.bs  -> deflate_roundtrip
 #   L1-base/hub_lz4.bs -> lz4_bzip2_roundtrip
