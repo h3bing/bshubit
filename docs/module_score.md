@@ -60,7 +60,7 @@ trust = S/A → yes（可信任，非必要不动）
 # @score: doc=4 fn=3 perf=1 test=4 avg=3.00 grade=A trust=yes  # 证据：tests/cases/hub_text.bs；perf 未测
 ```
 
-**381 个 hub 模块都已写这一行**（2026-12-30 批量初始化：`doc/fn/test` 用 `module_score.py` 的复算值，`perf` 按 `@complexity`/基准脚本复算）。`--check` 以 **100% 覆盖**为基线；新增模块必须在首次提交前补 `@score`，否则门禁红。
+**382 个 hub 模块都已写这一行**（2026-12-30 批量初始化：`doc/fn/test` 用 `module_score.py` 的复算值，`perf` 按 `@complexity`/基准脚本复算）。`--check` 以 **100% 覆盖**为基线；新增模块必须在首次提交前补 `@score`，否则门禁红。
 
 ---
 
