@@ -327,7 +327,7 @@
 | 322 | `L6-app/agent/mcp/videomcp_render.bs` | L6-app/agent | 1137 | 37 | used | 8/8 | D4 F3 P2 T0 2.25 B | 1 | 29 | 0/3 | 111 |  |
 | 323 | `L6-app/agent/mcp/videomcp_tools.bs` | L6-app/agent | 975 | 17 | used | 8/8 | D4 F4 P2 T2 3.00 A | 0 | 15 | 0/1 | 248 |  |
 | 324 | `L6-app/agent/media/image_gen.bs` | L6-app/agent | 176 | 7 | used | 8/8 | D4 F4 P2 T3 3.25 A | 0 | 7 | 1/1 | 54 |  |
-| 325 | `L6-app/agent/memory/store.bs` | L6-app/agent | 945 | 50 | used | 8/8 | D4 F4 P2 T4 3.50 A | 9 | 46 | 2/15 | 72 |  |
+| 325 | `L6-app/agent/memory/store.bs` | L6-app/agent | 936 | 49 | used | 8/8 | D4 F4 P2 T4 3.50 A | 9 | 45 | 1/14 | 72 |  |
 | 326 | `L6-app/agent/memory/wire.bs` | L6-app/agent | 94 | 2 | used | 8/8 | D4 F4 P2 T3 3.25 A | 1 | 2 | 0/0 | 40 | 零引用50% |
 | 327 | `L6-app/agent/msg_log.bs` | L6-app/agent | 265 | 19 | used | 8/8 | D4 F4 P2 T2 3.00 A | 1 | 19 | 0/10 | 23 |  |
 | 328 | `L6-app/agent/notify_queue.bs` | L6-app/agent | 377 | 20 | used | 8/8 | D4 F4 P2 T3 3.25 A | 2 | 20 | 0/4 | 37 |  |
@@ -336,12 +336,12 @@
 | 331 | `L6-app/agent/repair_plan.bs` | L6-app/agent | 170 | 11 | used | 8/8 | D4 F4 P2 T3 3.25 A | 4 | 11 | 0/3 | 21 |  |
 | 332 | `L6-app/agent/router.bs` | L6-app/agent | 60 | 2 | used | 8/8 | D4 F4 P2 T4 3.50 A | 0 | 2 | 0/0 | 36 |  |
 | 333 | `L6-app/agent/rpc_frame.bs` | L6-app/agent | 544 | 30 | used | 8/8 | D4 F4 P2 T2 3.00 A | 3 | 30 | 0/13 | 115 |  |
-| 334 | `L6-app/agent/session.bs` | L6-app/agent | 861 | 35 | used | 8/8 | D4 F4 P2 T4 3.50 A | 4 | 34 | 2/12 | 143 | TODO1 |
+| 334 | `L6-app/agent/session.bs` | L6-app/agent | 852 | 34 | used | 8/8 | D4 F4 P2 T4 3.50 A | 4 | 33 | 1/11 | 143 | TODO1 |
 | 335 | `L6-app/agent/skill.bs` | L6-app/agent | 245 | 10 | used | 8/8 | D4 F4 P2 T4 3.50 A | 1 | 9 | 0/0 | 78 |  |
 | 336 | `L6-app/agent/subagent.bs` | L6-app/agent | 1194 | 58 | used | 8/8 | D4 F4 P2 T3 3.25 A | 5 | 58 | 0/13 | 93 |  |
 | 337 | `L6-app/agent/task_tree.bs` | L6-app/agent | 1413 | 80 | used | 8/8 | D4 F4 P2 T4 3.50 A | 13 | 76 | 0/9 | 75 |  |
 | 338 | `L6-app/agent/tool_args.bs` | L6-app/agent | 142 | 7 | used | 8/8 | D4 F4 P2 T2 3.00 A | 1 | 7 | 0/1 | 27 |  |
-| 339 | `L6-app/agent/tool_ctx.bs` | L6-app/agent | 598 | 43 | used | 8/8 | D4 F4 P2 T2 3.00 A | 2 | 43 | 0/23 | 31 |  |
+| 339 | `L6-app/agent/tool_ctx.bs` | L6-app/agent | 610 | 44 | used | 8/8 | D4 F4 P2 T2 3.00 A | 2 | 44 | 0/24 | 31 |  |
 | 340 | `L6-app/agent/tool_guard.bs` | L6-app/agent | 656 | 22 | used | 8/8 | D4 F4 P2 T2 3.00 A | 3 | 17 | 0/0 | 148 |  |
 | 341 | `L6-app/agent/tool_package.bs` | L6-app/agent | 153 | 8 | used | 8/8 | D4 F4 P2 T3 3.25 A | 2 | 8 | 0/4 | 42 |  |
 | 342 | `L6-app/agent/tool_package_canary.bs` | L6-app/agent | 225 | 11 | test-only | 8/8 | D4 F4 P2 T3 3.25 A | 7 | 11 | 0/8 | 41 | 零引用64% |
