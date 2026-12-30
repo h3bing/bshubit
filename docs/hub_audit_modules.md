@@ -16,7 +16,7 @@
 | 11 | `L1-base/hub_ptr.bs` | L1-base | 157 | 30 | used | 8/8 | D4 F4 P2 T2 3.00 A | 0 | 29 | 0/0 | 7 |  |
 | 12 | `L1-base/hub_ref.bs` | L1-base | 133 | 12 | used | 8/8 | D4 F3 P2 T0 2.25 B | 8 | 12 | 0/3 | 17 | 零引用67% |
 | 13 | `L1-base/hub_slot.bs` | L1-base | 39 | 6 | used | 8/8 | D4 F3 P2 T0 2.25 B | 6 | 6 | 0/4 | 3 | 零引用100% |
-| 14 | `L1-base/hub_text.bs` | L1-base | 1034 | 54 | used | 8/8 | D4 F4 P2 T3 3.25 A | 20 | 35 | 0/7 | 68 |  |
+| 14 | `L1-base/hub_text.bs` | L1-base | 1060 | 55 | used | 8/8 | D4 F4 P2 T3 3.25 A | 20 | 36 | 0/7 | 68 |  |
 | 15 | `L1-base/hub_value.bs` | L1-base | 221 | 19 | used | 8/8 | D4 F4 P2 T2 3.00 A | 15 | 3 | 0/0 | 22 | 零引用79% |
 | 16 | `L2-structure/hub_array.bs` | L2-structure | 178 | 16 | test-only | 8/8 | D4 F3 P2 T0 2.25 B | 12 | 2 | 0/0 | 15 | 零引用75% |
 | 17 | `L2-structure/hub_buffer.bs` | L2-structure | 106 | 8 | used | 8/8 | D4 F4 P2 T2 3.00 A | 4 | 3 | 0/1 | 15 | 零引用50% |
@@ -109,7 +109,7 @@
 | 104 | `L4-domain/codec/document/odf_formats.bs` | L4-domain/codec | 1666 | 69 | used | 8/8 | D4 F4 P2 T2 3.00 A | 9 | 53 | 4/14 | 153 |  |
 | 105 | `L4-domain/codec/document/office_formats.bs` | L4-domain/codec | 3957 | 112 | used | 8/8 | D4 F3 P2 T0 2.25 B | 6 | 101 | 3/8 | 220 | TODO1 大文件 |
 | 106 | `L4-domain/codec/document/ooxml_util.bs` | L4-domain/codec | 257 | 13 | used | 8/8 | D4 F3 P2 T0 2.25 B | 1 | 10 | 0/1 | 65 |  |
-| 107 | `L4-domain/codec/document/pdf.bs` | L4-domain/codec | 5753 | 158 | used | 8/8 | D4 F4 P2 T3 3.25 A | 2 | 135 | 1/5 | 388 | TODO2 大文件 长函数388 |
+| 107 | `L4-domain/codec/document/pdf.bs` | L4-domain/codec | 5728 | 157 | used | 8/8 | D4 F4 P2 T3 3.25 A | 2 | 134 | 0/4 | 388 | TODO2 大文件 长函数388 |
 | 108 | `L4-domain/codec/document/roff.bs` | L4-domain/codec | 356 | 13 | used | 8/8 | D4 F4 P2 T4 3.50 A | 2 | 10 | 0/5 | 107 | TODO3 |
 | 109 | `L4-domain/codec/document/rst.bs` | L4-domain/codec | 856 | 24 | used | 8/8 | D4 F4 P2 T3 3.25 A | 0 | 17 | 1/5 | 245 |  |
 | 110 | `L4-domain/codec/document/rst_inline.bs` | L4-domain/codec | 216 | 5 | used | 8/8 | D4 F4 P2 T3 3.25 A | 1 | 5 | 0/0 | 123 |  |
@@ -119,7 +119,7 @@
 | 114 | `L4-domain/codec/document/table_md.bs` | L4-domain/codec | 297 | 10 | used | 8/8 | D4 F4 P2 T3 3.25 A | 1 | 9 | 0/1 | 58 |  |
 | 115 | `L4-domain/codec/document/text_formats.bs` | L4-domain/codec | 389 | 30 | used | 8/8 | D4 F4 P2 T2 3.00 A | 5 | 24 | 1/7 | 54 |  |
 | 116 | `L4-domain/codec/document/toml.bs` | L4-domain/codec | 318 | 8 | used | 8/8 | D4 F4 P2 T3 3.25 A | 0 | 6 | 0/3 | 102 | TODO1 |
-| 117 | `L4-domain/codec/document/web_formats.bs` | L4-domain/codec | 473 | 20 | used | 8/8 | D4 F4 P2 T2 3.00 A | 3 | 15 | 1/4 | 83 |  |
+| 117 | `L4-domain/codec/document/web_formats.bs` | L4-domain/codec | 449 | 19 | used | 8/8 | D4 F4 P2 T2 3.00 A | 3 | 14 | 0/3 | 83 |  |
 | 118 | `L4-domain/codec/document/xml.bs` | L4-domain/codec | 792 | 28 | used | 8/8 | D4 F4 P2 T3 3.25 A | 1 | 21 | 1/5 | 149 |  |
 | 119 | `L4-domain/codec/document/yaml.bs` | L4-domain/codec | 780 | 32 | used | 8/8 | D4 F4 P2 T3 3.25 A | 1 | 19 | 1/4 | 91 |  |
 | 120 | `L4-domain/codec/image/bmp.bs` | L4-domain/codec | 268 | 7 | used | 8/8 | D4 F4 P2 T3 3.25 A | 1 | 4 | 0/1 | 73 |  |

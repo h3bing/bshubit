@@ -1,6 +1,6 @@
 # Hub 库分层与逐模块审计（2026-12-29）
 
-> 范围：`core.bs` + `L1-base` / `L2-structure` / `L3-interaction` / `L4-domain` / `L5-pipe` / `L6-app`，共 **381 个 `.bs`、236,043 行、9,011 个顶层 `fn`**。
+> 范围：`core.bs` + `L1-base` / `L2-structure` / `L3-interaction` / `L4-domain` / `L5-pipe` / `L6-app`，共 **381 个 `.bs`、236,020 行、9,010 个顶层 `fn`**。
 > 目的：回答三个问题 —— ① 分层架构是否合理；② 模块之间重复多少、通用性如何；③ 完整度与风格差在哪。
 > 复算：`python3 tests/tools/hub_audit.py`（摘要）、`--modules docs/hub_audit_modules.md`（381 行逐模块表）、`--json`（机器可读）。
 > 口径：模块 = 一个 `.bs`；函数 = 顶层 `fn`（`extern fn` 不计）；可达性 = 生产 `.bs` 的 import 图（入口件单列）；重复 = 归一化 token 指纹 + 5-gram Jaccard + 6 行窗口；零引用 = 全仓标识符计数减定义数。**词法近似，不替代语义分析**。
@@ -16,8 +16,8 @@
 | H1 层间依赖 | 0 条上层→下层反向边；0 个模块级环 | ✅ |
 | H2 L4 子域无环 | **已修**：`hub_imagedoc`/`hub_timeline_render`/`hub_font_color` 移到 `gui`，`tls_session_ops` 移到 `network`；全量与 used-only 子域 SCC 均为空 | ✅ |
 | H3 可达性 | 303 used / 59 test-only / 18 entry / 0 orphan / 1 draft；test-only 18,671 行（7.9%），draft 1,034 行 | ⚠️ |
-| H4 精确重复 | 41 簇 / 88 函数 / 357 行；54 个模块涉及 | ⚠️ |
-| H5 结构重复 | 253 簇 / 989 函数 / 5,221 行（getter/注册样板为主） | ⚠️ |
+| H4 精确重复 | 40 簇 / 86 函数 / 333 行；52 个模块涉及 | ⚠️ |
+| H5 结构重复 | 252 簇 / 987 函数 / 5,197 行（getter/注册样板为主） | ⚠️ |
 | H6 头注 8/8 | 381/381 = **100%** | ✅ |
 | H7 `@score` | **381/381 = 100%** | ✅ |
 | H8 规模 | 24 个模块 >2000 行；109 个函数 >150 行；最长 900 行 | ⚠️ |
@@ -36,7 +36,7 @@
 | L1-base | 15 | 4,835 | 2.0% | 245 | 315 | 1,288 |
 | L2-structure | 17 | 4,955 | 2.1% | 348 | 290 | 1,194 |
 | L3-interaction | 10 | 1,876 | 0.8% | 125 | 188 | 360 |
-| **L4-domain** | **228** | **155,072** | **65.8%** | **5,598** | **682** | **8,613** |
+| **L4-domain** | **228** | **155,307** | **65.8%** | **5,596** | **682** | **8,613** |
 | L5-pipe | 6 | 5,925 | 2.5% | 267 | 988 | 2,180 |
 | **L6-app** | **104** | **62,683** | **26.6%** | **2,428** | **605** | **5,830** |
 
@@ -194,11 +194,11 @@ L4-domain/network/hub_ssh_proto.bs         1034 行
 ### 3.1 精确重复（归一化 token 全等）
 
 ```
-41 簇 / 88 个函数 / 357 行（保留一份可省）
-54 个模块至少涉及 1 个精确重复函数
+40 簇 / 86 个函数 / 333 行（保留一份可省）
+52 个模块至少涉及 1 个精确重复函数
 ```
 
-按层对分布：L6-L6 16、L4-L4 61、L4-L5 9、L5-L6 2。
+按层对分布：L6-L6 16、L4-L4 59、L4-L5 9、L5-L6 2。
 
 | 重复簇 | 函数数 | 单份行数 | 涉及模块 |
 |---|---:|---:|---|
@@ -213,6 +213,8 @@ L4-domain/network/hub_ssh_proto.bs         1034 行
 | `*_col_name` | 2 | 22 | odf_formats / office_formats |
 
 > 2026-12-30：L6 的 9 个 `*_push` / 8 个 `*_finish` 局部包装已并入 `hub_slice_puts` / `hub_slice_finish`；上表 `*_push` 行随之移除。
+>
+> 2026-12-30：`pdf_find`/`web_find` 收口为 `hub_text_find_in`（精确簇 -1）。
 >
 > 2026-12-30：GUI 交付件的 `cl_layout`/`dm_layout` 收口为 `gui_win_layout`，`bc_pngsave`/`dm_pngsave` 收口为 `gui_win_png_save`（L6 精确簇 -2、6 行块 189→179）。
 >
@@ -245,7 +247,7 @@ L4-domain/network/hub_ssh_proto.bs         1034 行
 ### 3.2 结构重复（标识符归一化后全等）
 
 ```
-253 簇 / 989 个函数 / 5,221 行
+252 簇 / 987 个函数 / 5,197 行
 ```
 
 结构重复的主流不是"复制粘贴业务逻辑"，而是三类**样板**：
@@ -254,7 +256,7 @@ L4-domain/network/hub_ssh_proto.bs         1034 行
 2. **注册函数**：`xxx_codec()` 返回一个 `Codec { name, decode, encode }`；
 3. **行/字段读取**：`ir_map_find(a, h, key)` 的 3 行包装。
 
-这些不一定都该消（访问器的显式偏移是规范要求；注册表需要具名函数），但 **5,221 行**说明"同一形状手写 N 遍"是常态。可收敛的方向：
+这些不一定都该消（访问器的显式偏移是规范要求；注册表需要具名函数），但 **5,197 行**说明"同一形状手写 N 遍"是常态。可收敛的方向：
 - 访问器：用 `hub_ir_int_at(model, h, offset)` + 一个偏移表，替代 100+ 个同形 getter；
 - 注册：用 `Codec { ... }` 的静态表 + 一个 `codec_row(name)`，替代 70+ 个 `xxx_codec()`；
 - 字段：用 `hub_ir_map_get(a,h,key)` 直接调用，删掉 `aum_field` 这类 3 行包装。
@@ -385,7 +387,7 @@ L4-domain/network/hub_ssh_proto.bs         1034 行
 
 **判定**：❌ 最弱的一层。79% 零引用、0 个 hub 结构参数、7 个 test-only + 0 个 orphan（`hub_protocol` 已归档）；只有 `hub_message` 有真实生产 import，`hub_log`/`hub_queue` 各 1 个。**建议**：把 L3 缩成 `hub_message` + `hub_log` + `hub_queue` 三个真在用的模块，其余归档或标"未落地"；不要把新代码再挂到 command/event/pipeline/rpc/scheduler/statemachine 上。
 
-### L4-domain（228 / 155,072 / 5,598）
+### L4-domain（228 / 155,307 / 5,596）
 
 **判定**：⚠️ 体量最大、问题最集中。
 - 子域环已断（§2.2）；
@@ -409,7 +411,7 @@ L4-domain/network/hub_ssh_proto.bs         1034 行
 - `system`：6 used；`hub_random` 已归档。
 - `database`：`hub_result_set` 已归档；当前无承载者。
 
-### L5-pipe（6 / 5,867 / 263）
+### L5-pipe（6 / 5,873 / 263）
 
 **判定**：⚠️ 小而被广泛使用，但"裸指针 + 单文件大管道"。
 - 5/6 used；`net_pipe` test-only（1,226 行，74 函数）；
