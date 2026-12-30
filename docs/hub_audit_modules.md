@@ -113,7 +113,7 @@
 | 111 | `L4-domain/codec/document/rtf.bs` | L4-domain/codec | 329 | 10 | used | 8/8 | N | 1 | 7 | 2/3 | 152 | 无@score |
 | 112 | `L4-domain/codec/document/subtitle.bs` | L4-domain/codec | 415 | 22 | used | 8/8 | N | 2 | 18 | 0/3 | 100 | 无@score |
 | 113 | `L4-domain/codec/document/svg.bs` | L4-domain/codec | 2622 | 73 | used | 8/8 | N | 0 | 37 | 1/5 | 241 | 无@score 大文件 |
-| 114 | `L4-domain/codec/document/table_md.bs` | L4-domain/codec | 306 | 11 | used | 8/8 | N | 1 | 10 | 1/2 | 58 | 无@score |
+| 114 | `L4-domain/codec/document/table_md.bs` | L4-domain/codec | 296 | 10 | used | 8/8 | N | 1 | 9 | 0/1 | 58 | 无@score |
 | 115 | `L4-domain/codec/document/text_formats.bs` | L4-domain/codec | 388 | 30 | used | 8/8 | N | 5 | 24 | 1/7 | 54 | 无@score |
 | 116 | `L4-domain/codec/document/toml.bs` | L4-domain/codec | 317 | 8 | used | 8/8 | N | 0 | 6 | 0/3 | 102 | 无@score TODO1 |
 | 117 | `L4-domain/codec/document/web_formats.bs` | L4-domain/codec | 472 | 20 | used | 8/8 | N | 3 | 15 | 1/4 | 83 | 无@score |
@@ -184,9 +184,9 @@
 | 182 | `L4-domain/crypto/tls_handshake.bs` | L4-domain/crypto | 1447 | 67 | used | 8/8 | N | 12 | 67 | 0/2 | 94 | 无@score |
 | 183 | `L4-domain/crypto/tls_prf.bs` | L4-domain/crypto | 114 | 3 | used | 8/8 | N | 0 | 3 | 0/0 | 54 | 无@score |
 | 184 | `L4-domain/crypto/tls_record.bs` | L4-domain/crypto | 275 | 15 | used | 8/8 | N | 3 | 15 | 0/1 | 35 | 无@score |
-| 185 | `L4-domain/document/doc_layout.bs` | L4-domain/document | 891 | 23 | used | 8/8 | N | 4 | 17 | 1/3 | 289 | 无@score |
+| 185 | `L4-domain/document/doc_layout.bs` | L4-domain/document | 879 | 22 | used | 8/8 | N | 4 | 16 | 0/2 | 289 | 无@score |
 | 186 | `L4-domain/document/doc_normalize.bs` | L4-domain/document | 673 | 26 | used | 8/8 | N | 0 | 25 | 2/6 | 118 | 无@score |
-| 187 | `L4-domain/document/doc_vector.bs` | L4-domain/document | 812 | 43 | used | 8/8 | N | 2 | 40 | 1/2 | 89 | 无@score |
+| 187 | `L4-domain/document/doc_vector.bs` | L4-domain/document | 801 | 42 | used | 8/8 | N | 2 | 39 | 0/1 | 89 | 无@score |
 | 188 | `L4-domain/document/hub_document.bs` | L4-domain/document | 369 | 30 | used | 8/8 | N | 12 | 18 | 0/2 | 34 | 无@score |
 | 189 | `L4-domain/document/hub_kv.bs` | L4-domain/document | 108 | 14 | used | 8/8 | N | 9 | 11 | 0/3 | 8 | 无@score 零引用64% |
 | 190 | `L4-domain/font/hub_font.bs` | L4-domain/font | 160 | 14 | used | 8/8 | N | 2 | 8 | 0/0 | 20 | 无@score |
@@ -274,7 +274,7 @@
 | 272 | `L5-pipe/doc_pipe.bs` | L5-pipe | 446 | 18 | used | 8/8 | Y | 9 | 12 | 0/1 | 52 | 零引用50% |
 | 273 | `L5-pipe/lsp_pipe.bs` | L5-pipe | 971 | 52 | used | 8/8 | N | 1 | 49 | 1/3 | 72 | 无@score |
 | 274 | `L5-pipe/net_pipe.bs` | L5-pipe | 1226 | 74 | test-only | 8/8 | N | 7 | 67 | 0/4 | 50 | 无@score TODO5 |
-| 275 | `L5-pipe/render_pipe.bs` | L5-pipe | 542 | 17 | used | 8/8 | N | 1 | 16 | 1/2 | 63 | 无@score TODO1 |
+| 275 | `L5-pipe/render_pipe.bs` | L5-pipe | 530 | 16 | used | 8/8 | N | 1 | 15 | 0/1 | 63 | 无@score TODO1 |
 | 276 | `L5-pipe/renderdocpipe.bs` | L5-pipe | 2160 | 78 | used | 7/8 | N | 2 | 73 | 4/4 | 147 | 头注-ai_keywords 无@score TODO1 大文件 |
 | 277 | `L6-app/agent/acp.bs` | L6-app/agent | 229 | 10 | used | 8/8 | Y | 7 | 6 | 0/0 | 28 | TODO3 零引用70% |
 | 278 | `L6-app/agent/acp_agent.bs` | L6-app/agent | 143 | 5 | used | 8/8 | N | 0 | 5 | 0/0 | 39 | 无@score |
