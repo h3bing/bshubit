@@ -591,7 +591,7 @@ def check(mods, graph, ex, st, pairs, blocks, sub_all, sub_used):
     expect(header8 >= 356, f"头注 8/8 模块 {header8} 个（基线 ≥356）")
     expect(score == len(mods), f"@score 模块 {score}/{len(mods)}（基线 100%）")
     expect(len(ex) <= 5, f"精确重复簇 {len(ex)} 个（基线 ≤5）")
-    expect(len(st) <= 218, f"结构重复簇 {len(st)} 个（基线 ≤218）")
+    expect(len(st) <= 217, f"结构重复簇 {len(st)} 个（基线 ≤217）")
     expect(len(pairs) <= 15, f"近重复对 {len(pairs)} 对（基线 ≤15）")
     # 2026-12-29：line_has 合并后 3 个调用点的 6 行窗口同构，块数 198→199；
     # 2026-12-30：L6 push/finish、MCP 公共层让调用点同构，块数 199→214；
