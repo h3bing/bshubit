@@ -103,6 +103,25 @@ fn xxx_codec() -> Codec:
 
 ---
 
+## 3·五、MCP 请求构造器为什么不再合并
+
+三套 MCP 库（audio/image/sdf）的 `tool_build` / `apply_one` / `tx_*` 仍有
+结构性相似，但**不是同一份逻辑**：
+
+- `tool_build`（194/79/203 行）是各域的工具表与参数 schema，工具名/描述/
+  必填字段都不同；
+- `apply_one` 的分派目标是各域的 op 表（audio clips / image layers /
+  sdf nodes），没有共同的中间表示；
+- `tx_state`/`tx_fail` 已复用 `mcp_code_name`/`mcp_code_hint`，剩余差异
+  只是各域的 version/undo/redo/clips 字段。
+
+已经收口的是**通用骨架**：push/result/err/tool_text/tool_image/progress/
+hash/code_name/code_hint。继续合并 `tool_build` 只会得到一个三倍大的
+分支函数，把“三份数据”变成“一份难读的数据”，不是去重。
+
+若以后要统一，正确方向是**表驱动 + codegen**：为每域声明工具 schema，
+由生成器产出 `tool_build`，而不是手写三份再合并。
+
 ## 4. 不建议做的
 
 - **不要为了指标把 getter 改成 map 查找**：显式偏移是确定性/性能契约的一部分。
