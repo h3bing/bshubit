@@ -26,7 +26,7 @@
 | 21 | `L2-structure/hub_fmt.bs` | L2-structure | 244 | 11 | used | 8/8 | D4 F4 P2 T3 3.25 A | 2 | 8 | 0/0 | 75 |  |
 | 22 | `L2-structure/hub_heap.bs` | L2-structure | 112 | 11 | test-only | 8/8 | D4 F3 P2 T0 2.25 B | 7 | 5 | 0/1 | 15 | 零引用64% |
 | 23 | `L2-structure/hub_intmap.bs` | L2-structure | 283 | 18 | used | 8/8 | D4 F4 P2 T3 3.25 A | 3 | 1 | 0/0 | 29 |  |
-| 24 | `L2-structure/hub_ir.bs` | L2-structure | 1310 | 95 | used | 8/8 | D4 F4 P2 T3 3.25 A | 7 | 92 | 0/11 | 58 |  |
+| 24 | `L2-structure/hub_ir.bs` | L2-structure | 1317 | 96 | used | 8/8 | D4 F4 P2 T3 3.25 A | 7 | 93 | 0/12 | 58 |  |
 | 25 | `L2-structure/hub_list.bs` | L2-structure | 291 | 23 | test-only | 8/8 | D4 F3 P2 T0 2.25 B | 18 | 17 | 0/4 | 24 | 零引用78% |
 | 26 | `L2-structure/hub_map.bs` | L2-structure | 330 | 20 | used | 8/8 | D4 F4 P2 T3 3.25 A | 3 | 19 | 0/1 | 29 | TODO1 |
 | 27 | `L2-structure/hub_path.bs` | L2-structure | 453 | 21 | used | 8/8 | D4 F4 P2 T3 3.25 A | 6 | 16 | 0/1 | 74 |  |
@@ -104,7 +104,7 @@
 | 99 | `L4-domain/codec/document/latex.bs` | L4-domain/codec | 773 | 22 | used | 8/8 | D4 F4 P2 T3 3.25 A | 0 | 20 | 0/3 | 198 |  |
 | 100 | `L4-domain/codec/document/lightweight_markup.bs` | L4-domain/codec | 364 | 10 | used | 8/8 | D4 F4 P2 T4 3.50 A | 0 | 8 | 0/3 | 70 |  |
 | 101 | `L4-domain/codec/document/markdown.bs` | L4-domain/codec | 682 | 16 | used | 8/8 | D4 F4 P2 T3 3.25 A | 0 | 12 | 0/2 | 169 |  |
-| 102 | `L4-domain/codec/document/md_variants.bs` | L4-domain/codec | 420 | 16 | used | 8/8 | D4 F4 P2 T2 3.00 A | 1 | 13 | 1/4 | 112 |  |
+| 102 | `L4-domain/codec/document/md_variants.bs` | L4-domain/codec | 415 | 15 | used | 8/8 | D4 F4 P2 T2 3.00 A | 1 | 12 | 0/3 | 112 |  |
 | 103 | `L4-domain/codec/document/mermaid.bs` | L4-domain/codec | 979 | 50 | used | 8/8 | D4 F4 P2 T4 3.50 A | 0 | 19 | 0/2 | 54 |  |
 | 104 | `L4-domain/codec/document/odf_formats.bs` | L4-domain/codec | 1636 | 65 | used | 8/8 | D4 F4 P2 T2 3.00 A | 9 | 50 | 0/10 | 153 |  |
 | 105 | `L4-domain/codec/document/office_formats.bs` | L4-domain/codec | 3934 | 109 | used | 8/8 | D4 F3 P2 T0 2.25 B | 6 | 99 | 0/5 | 220 | TODO1 大文件 |
@@ -117,7 +117,7 @@
 | 112 | `L4-domain/codec/document/subtitle.bs` | L4-domain/codec | 416 | 22 | used | 8/8 | D4 F4 P2 T3 3.25 A | 2 | 18 | 0/3 | 100 |  |
 | 113 | `L4-domain/codec/document/svg.bs` | L4-domain/codec | 2593 | 71 | used | 8/8 | D4 F4 P2 T3 3.25 A | 0 | 35 | 0/3 | 241 | 大文件 |
 | 114 | `L4-domain/codec/document/table_md.bs` | L4-domain/codec | 297 | 10 | used | 8/8 | D4 F4 P2 T3 3.25 A | 1 | 9 | 0/2 | 58 |  |
-| 115 | `L4-domain/codec/document/text_formats.bs` | L4-domain/codec | 389 | 30 | used | 8/8 | D4 F4 P2 T2 3.00 A | 5 | 24 | 1/7 | 54 |  |
+| 115 | `L4-domain/codec/document/text_formats.bs` | L4-domain/codec | 384 | 29 | used | 8/8 | D4 F4 P2 T2 3.00 A | 5 | 23 | 0/6 | 54 |  |
 | 116 | `L4-domain/codec/document/toml.bs` | L4-domain/codec | 318 | 8 | used | 8/8 | D4 F4 P2 T3 3.25 A | 0 | 6 | 0/3 | 102 | TODO1 |
 | 117 | `L4-domain/codec/document/web_formats.bs` | L4-domain/codec | 449 | 19 | used | 8/8 | D4 F4 P2 T2 3.00 A | 3 | 14 | 0/3 | 83 |  |
 | 118 | `L4-domain/codec/document/xml.bs` | L4-domain/codec | 762 | 26 | used | 8/8 | D4 F4 P2 T3 3.25 A | 1 | 19 | 0/3 | 149 |  |
@@ -273,9 +273,9 @@
 | 268 | `L4-domain/system/hub_linebuf.bs` | L4-domain/system | 119 | 7 | used | 8/8 | D4 F3 P2 T0 2.25 B | 1 | 7 | 0/1 | 32 |  |
 | 269 | `L4-domain/system/hub_process.bs` | L4-domain/system | 535 | 19 | used | 8/8 | D4 F4 P2 T2 3.00 A | 7 | 14 | 0/0 | 91 |  |
 | 270 | `L4-domain/system/hub_thread.bs` | L4-domain/system | 103 | 13 | used | 8/8 | D4 F4 P2 T2 3.00 A | 2 | 13 | 0/0 | 21 |  |
-| 271 | `L5-pipe/compile_pipe.bs` | L5-pipe | 535 | 25 | used | 8/8 | D4 F4 P2 T3 3.25 A | 1 | 20 | 0/1 | 38 |  |
+| 271 | `L5-pipe/compile_pipe.bs` | L5-pipe | 544 | 26 | used | 8/8 | D4 F4 P2 T3 3.25 A | 1 | 21 | 0/1 | 38 |  |
 | 272 | `L5-pipe/doc_pipe.bs` | L5-pipe | 446 | 18 | used | 8/8 | D4 F4 P2 T3 3.25 A | 9 | 12 | 0/1 | 52 | 零引用50% |
-| 273 | `L5-pipe/lsp_pipe.bs` | L5-pipe | 972 | 52 | used | 8/8 | D4 F4 P2 T2 3.00 A | 1 | 49 | 1/3 | 72 |  |
+| 273 | `L5-pipe/lsp_pipe.bs` | L5-pipe | 965 | 51 | used | 8/8 | D4 F4 P2 T2 3.00 A | 1 | 48 | 0/2 | 72 |  |
 | 274 | `L5-pipe/net_pipe.bs` | L5-pipe | 1227 | 74 | test-only | 8/8 | D4 F2 P2 T4 3.00 A | 7 | 67 | 0/4 | 50 | TODO5 |
 | 275 | `L5-pipe/render_pipe.bs` | L5-pipe | 531 | 16 | used | 8/8 | D4 F2 P2 T3 2.75 B | 1 | 15 | 0/1 | 63 | TODO1 |
 | 276 | `L5-pipe/renderdocpipe.bs` | L5-pipe | 2127 | 74 | used | 8/8 | D4 F4 P2 T2 3.00 A | 2 | 69 | 0/0 | 147 | TODO1 大文件 |
@@ -374,7 +374,7 @@
 | 369 | `L6-app/agent/ui_stream.bs` | L6-app/agent | 288 | 11 | used | 8/8 | D4 F4 P2 T4 3.50 A | 3 | 9 | 0/3 | 104 |  |
 | 370 | `L6-app/agent/ui_template.bs` | L6-app/agent | 858 | 43 | used | 8/8 | D4 F4 P2 T2 3.00 A | 6 | 41 | 0/8 | 164 |  |
 | 371 | `L6-app/agent/verifier.bs` | L6-app/agent | 1613 | 41 | used | 8/8 | D4 F4 P2 T3 3.25 A | 1 | 41 | 0/0 | 170 |  |
-| 372 | `L6-app/compiler/bs_host.bs` | L6-app/compiler | 474 | 16 | entry | 8/8 | D4 F4 P2 T2 3.00 A | 1 | 12 | 1/2 | 103 |  |
+| 372 | `L6-app/compiler/bs_host.bs` | L6-app/compiler | 466 | 15 | entry | 8/8 | D4 F4 P2 T2 3.00 A | 1 | 11 | 0/1 | 103 |  |
 | 373 | `L6-app/compiler/bs_lsp.bs` | L6-app/compiler | 80 | 2 | entry | 8/8 | D4 F4 P2 T2 3.00 A | 1 | 1 | 0/0 | 29 | 零引用50% |
 | 374 | `L6-app/gui/agent_channel.bs` | L6-app/gui | 288 | 9 | used | 8/8 | D4 F4 P2 T2 3.00 A | 0 | 9 | 0/2 | 73 |  |
 | 375 | `L6-app/gui/bs_client.bs` | L6-app/gui | 582 | 7 | entry | 8/8 | D4 F4 P2 T2 3.00 A | 1 | 6 | 0/1 | 288 |  |
