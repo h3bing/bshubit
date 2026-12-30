@@ -6,7 +6,7 @@
 #   · 全量/used-only 子域 SCC 必须为空（L4 三环已断）；
 #   · 上层→下层反向边 0；
 #   · orphan 0；test-only ≤59；头注 8/8 = 382；@score 382；
-#   · 精确重复簇 ≤21、结构重复簇 ≤231、近重复 ≤15、跨文件 6 行块 ≤205
+#   · 精确重复簇 ≤19、结构重复簇 ≤229、近重复 ≤15、跨文件 6 行块 ≤205
 #     （line_has / L6 push/finish / MCP 公共层后调用点同构 +14）。
 #   只许变好、不许变坏；要改基线，先改 tests/tools/hub_audit.py 的 check() 并说明理由。
 # @usage: bash tests/hub_audit_gate.sh

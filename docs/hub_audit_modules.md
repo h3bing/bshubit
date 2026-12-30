@@ -11,7 +11,7 @@
 | 6 | `L1-base/hub_handle.bs` | L1-base | 215 | 12 | test-only | 8/8 | D4 F3 P2 T0 2.25 B | 12 | 4 | 0/1 | 38 | 零引用100% |
 | 7 | `L1-base/hub_header.bs` | L1-base | 155 | 11 | used | 8/8 | D4 F4 P2 T2 3.00 A | 9 | 6 | 0/0 | 13 | 零引用82% |
 | 8 | `L1-base/hub_lz4.bs` | L1-base | 310 | 10 | used | 8/8 | D4 F4 P2 T2 3.00 A | 0 | 7 | 0/0 | 85 |  |
-| 9 | `L1-base/hub_math.bs` | L1-base | 30 | 2 | used | 8/8 | D4 F3 P2 T0 2.25 B | 0 | 0 | 0/0 | 7 |  |
+| 9 | `L1-base/hub_math.bs` | L1-base | 39 | 3 | used | 8/8 | D4 F3 P2 T0 2.25 B | 0 | 0 | 0/0 | 7 |  |
 | 10 | `L1-base/hub_meta.bs` | L1-base | 196 | 12 | used | 8/8 | D4 F4 P2 T2 3.00 A | 2 | 12 | 0/2 | 20 |  |
 | 11 | `L1-base/hub_ptr.bs` | L1-base | 157 | 30 | used | 8/8 | D4 F4 P2 T2 3.00 A | 0 | 29 | 0/0 | 7 |  |
 | 12 | `L1-base/hub_ref.bs` | L1-base | 133 | 12 | used | 8/8 | D4 F3 P2 T0 2.25 B | 8 | 12 | 0/3 | 17 | 零引用67% |
@@ -75,14 +75,14 @@
 | 70 | `L4-domain/codec/barcode/qr_tables.bs` | L4-domain/codec | 883 | 45 | used | 8/8 | D4 F4 P2 T2 3.00 A | 7 | 4 | 0/0 | 90 |  |
 | 71 | `L4-domain/codec/codec_registry.bs` | L4-domain/codec | 157 | 8 | used | 8/8 | D4 F4 P2 T2 3.00 A | 3 | 6 | 0/0 | 28 |  |
 | 72 | `L4-domain/codec/data/arrow_encode.bs` | L4-domain/codec | 278 | 10 | test-only | 8/8 | D4 F4 P2 T3 3.25 A | 3 | 8 | 0/0 | 38 |  |
-| 73 | `L4-domain/codec/data/arrow_encode2.bs` | L4-domain/codec | 787 | 34 | test-only | 8/8 | D4 F4 P2 T4 3.50 A | 7 | 34 | 1/1 | 296 | TODO10 |
+| 73 | `L4-domain/codec/data/arrow_encode2.bs` | L4-domain/codec | 781 | 33 | test-only | 8/8 | D4 F4 P2 T4 3.50 A | 7 | 33 | 0/0 | 296 | TODO10 |
 | 74 | `L4-domain/codec/data/arrow_stream.bs` | L4-domain/codec | 787 | 9 | test-only | 8/8 | D4 F4 P2 T4 3.50 A | 2 | 8 | 0/1 | 339 | TODO1 长函数339 |
 | 75 | `L4-domain/codec/data/avro.bs` | L4-domain/codec | 231 | 10 | test-only | 8/8 | D4 F4 P2 T3 3.25 A | 1 | 6 | 0/4 | 74 |  |
 | 76 | `L4-domain/codec/data/base64.bs` | L4-domain/codec | 224 | 8 | used | 8/8 | D4 F4 P2 T2 3.00 A | 1 | 4 | 0/1 | 75 |  |
 | 77 | `L4-domain/codec/data/bson.bs` | L4-domain/codec | 396 | 23 | test-only | 8/8 | D4 F4 P2 T4 3.50 A | 1 | 13 | 0/4 | 48 |  |
 | 78 | `L4-domain/codec/data/cbor.bs` | L4-domain/codec | 409 | 21 | test-only | 8/8 | D4 F4 P2 T3 3.25 A | 1 | 11 | 1/9 | 73 |  |
 | 79 | `L4-domain/codec/data/gltf.bs` | L4-domain/codec | 417 | 13 | used | 8/8 | D4 F4 P2 T2 3.00 A | 0 | 12 | 0/2 | 117 |  |
-| 80 | `L4-domain/codec/data/hub_feather2.bs` | L4-domain/codec | 498 | 26 | test-only | 8/8 | D4 F4 P2 T3 3.25 A | 5 | 26 | 1/1 | 112 | TODO2 |
+| 80 | `L4-domain/codec/data/hub_feather2.bs` | L4-domain/codec | 492 | 25 | test-only | 8/8 | D4 F4 P2 T3 3.25 A | 5 | 25 | 0/0 | 112 | TODO2 |
 | 81 | `L4-domain/codec/data/hub_orc.bs` | L4-domain/codec | 955 | 20 | test-only | 8/8 | D4 F4 P2 T4 3.50 A | 1 | 18 | 0/0 | 306 | 长函数306 |
 | 82 | `L4-domain/codec/data/mesh_formats.bs` | L4-domain/codec | 460 | 12 | used | 8/8 | D4 F4 P2 T2 3.00 A | 0 | 12 | 0/0 | 139 |  |
 | 83 | `L4-domain/codec/data/msgpack.bs` | L4-domain/codec | 411 | 24 | test-only | 8/8 | D4 F4 P2 T4 3.50 A | 1 | 12 | 1/9 | 94 |  |
@@ -196,7 +196,7 @@
 | 191 | `L4-domain/font/hub_font_bake.bs` | L4-domain/font | 308 | 18 | used | 8/8 | D4 F4 P2 T3 3.25 A | 7 | 16 | 0/2 | 54 | TODO1 |
 | 192 | `L4-domain/font/hub_font_colr.bs` | L4-domain/font | 440 | 11 | used | 8/8 | D4 F4 P2 T3 3.25 A | 0 | 6 | 0/0 | 92 |  |
 | 193 | `L4-domain/font/hub_font_draw.bs` | L4-domain/font | 136 | 2 | used | 8/8 | D4 F4 P2 T2 3.00 A | 0 | 2 | 0/0 | 51 | TODO2 |
-| 194 | `L4-domain/font/hub_font_render.bs` | L4-domain/font | 677 | 34 | used | 8/8 | D4 F4 P2 T3 3.25 A | 8 | 29 | 1/14 | 74 |  |
+| 194 | `L4-domain/font/hub_font_render.bs` | L4-domain/font | 672 | 33 | used | 8/8 | D4 F4 P2 T3 3.25 A | 8 | 29 | 0/13 | 74 |  |
 | 195 | `L4-domain/font/hub_text_wrap.bs` | L4-domain/font | 506 | 24 | used | 8/8 | D4 F4 P2 T2 3.00 A | 4 | 17 | 0/1 | 100 |  |
 | 196 | `L4-domain/font/hub_truetype.bs` | L4-domain/font | 752 | 39 | used | 8/8 | D4 F4 P2 T2 3.00 A | 11 | 3 | 0/3 | 136 |  |
 | 197 | `L4-domain/gui/gui_backend.bs` | L4-domain/gui | 642 | 42 | used | 8/8 | D4 F4 P2 T3 3.25 A | 11 | 31 | 0/8 | 68 |  |
@@ -221,7 +221,7 @@
 | 216 | `L4-domain/media/hub_gfx.bs` | L4-domain/media | 1345 | 63 | used | 8/8 | D4 F4 P2 T2 3.00 A | 5 | 22 | 0/1 | 152 |  |
 | 217 | `L4-domain/media/hub_gpath.bs` | L4-domain/media | 299 | 23 | used | 8/8 | D4 F4 P2 T2 3.00 A | 4 | 1 | 0/2 | 37 |  |
 | 218 | `L4-domain/media/hub_image.bs` | L4-domain/media | 425 | 18 | used | 8/8 | D4 F4 P2 T2 3.00 A | 9 | 1 | 0/0 | 109 | 零引用50% |
-| 219 | `L4-domain/media/hub_image_fx.bs` | L4-domain/media | 505 | 22 | used | 8/8 | D4 F4 P2 T2 3.00 A | 11 | 2 | 1/1 | 53 | 零引用50% |
+| 219 | `L4-domain/media/hub_image_fx.bs` | L4-domain/media | 499 | 21 | used | 8/8 | D4 F4 P2 T2 3.00 A | 11 | 2 | 0/0 | 53 | 零引用52% |
 | 220 | `L4-domain/media/hub_layer.bs` | L4-domain/media | 298 | 23 | used | 8/8 | D4 F4 P2 T2 3.00 A | 18 | 17 | 0/8 | 47 | 零引用78% |
 | 221 | `L4-domain/media/hub_mat4.bs` | L4-domain/media | 216 | 15 | used | 8/8 | D4 F4 P2 T2 3.00 A | 3 | 15 | 0/2 | 32 |  |
 | 222 | `L4-domain/media/hub_mesh.bs` | L4-domain/media | 166 | 11 | used | 8/8 | D4 F4 P2 T2 3.00 A | 0 | 11 | 0/0 | 41 |  |
