@@ -4,11 +4,13 @@
 # @description:
 #   模块四维评分（doc/fn/perf/test，见 docs/module_score.md）是给 agent 判断
 #   "这个模块能不能信任、要不要修/进化"的依据。本门禁做两件事：
-#     ① python3 tests/tools/module_score.py --check —— 校验已声明的 @score：
+#     ① python3 tests/tools/module_score.py --check —— 校验 @score：
 #        维度 0..4、avg/grade/trust 自洽、doc=4 必须有 8 个字段、
 #        test>=3 必须有专属引用、perf>=3 必须有基准、fn>=3 不许有 TODO/stub；
-#     ② 试点名单 tests/data/module_score_pilot.txt 里的模块必须已写 @score。
-#   全量覆盖不要求（渐进目标）；未评分的模块按 C 处理，不进"可信任"名单。
+#        **未评分模块数为 0（100% 覆盖基线）**。
+#     ② 试点名单 tests/data/module_score_pilot.txt 里的模块必须已写 @score
+#        （全量覆盖的子集，保留作回归样本）。
+#   新模块在首次提交前必须补 @score；未评分即门禁红。
 # @usage: bash tests/module_score_gate.sh
 # @complexity: small
 # ================================================================
@@ -27,7 +29,7 @@ if ! python3 "$TOOL" --check; then
   exit 1
 fi
 
-echo "---- ② 试点覆盖 ----"
+echo "---- ② 试点名单（全量覆盖子集） ----"
 fail=0
 n=0
 while IFS= read -r m; do

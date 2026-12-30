@@ -1,8 +1,8 @@
 # Hub 库分层与逐模块审计（2026-12-29）
 
-> 范围：`core.bs` + `L1-base` / `L2-structure` / `L3-interaction` / `L4-domain` / `L5-pipe` / `L6-app`，共 **381 个 `.bs`、235,669 行、9,013 个顶层 `fn`**。
+> 范围：`core.bs` + `L1-base` / `L2-structure` / `L3-interaction` / `L4-domain` / `L5-pipe` / `L6-app`，共 **381 个 `.bs`、236,040 行、9,013 个顶层 `fn`**。
 > 目的：回答三个问题 —— ① 分层架构是否合理；② 模块之间重复多少、通用性如何；③ 完整度与风格差在哪。
-> 复算：`python3 tests/tools/hub_audit.py`（摘要）、`--modules docs/hub_audit_modules.md`（380 行逐模块表）、`--json`（机器可读）。
+> 复算：`python3 tests/tools/hub_audit.py`（摘要）、`--modules docs/hub_audit_modules.md`（381 行逐模块表）、`--json`（机器可读）。
 > 口径：模块 = 一个 `.bs`；函数 = 顶层 `fn`（`extern fn` 不计）；可达性 = 生产 `.bs` 的 import 图（入口件单列）；重复 = 归一化 token 指纹 + 5-gram Jaccard + 6 行窗口；零引用 = 全仓标识符计数减定义数。**词法近似，不替代语义分析**。
 
 ---
@@ -18,8 +18,8 @@
 | H3 可达性 | 303 used / 59 test-only / 18 entry / 0 orphan / 1 draft；test-only 18,671 行（7.9%），draft 1,034 行 | ⚠️ |
 | H4 精确重复 | 43 簇 / 92 函数 / 423 行；57 个模块涉及 | ⚠️ |
 | H5 结构重复 | 254 簇 / 992 函数 / 5,282 行（getter/注册样板为主） | ⚠️ |
-| H6 头注 8/8 | 357/381 = **93.7%**；3 个模块完全没有头注 | ⚠️ |
-| H7 `@score` | **10/381 = 2.6%** | ❌ |
+| H6 头注 8/8 | 358/381 = **94.0%**；3 个模块完全没有头注 | ⚠️ |
+| H7 `@score` | **381/381 = 100%** | ✅ |
 | H8 规模 | 24 个模块 >2000 行；109 个函数 >150 行；最长 900 行 | ⚠️ |
 | H9 风格 | 67 个 `@layer` 非规范；2 个文件用 `//`；5 个模块前缀族 ≥6 | ⚠️ |
 | H10 零引用 | L3 **79%**、L1 35%、L2 36%、L4 15%、L6 9% | ⚠️ |
@@ -292,32 +292,36 @@ L4-domain/network/hub_ssh_proto.bs         1034 行
 
 ## 4. 完整度与风格
 
-### 4.1 头注：93.75%，不是 94.5%
+### 4.1 头注：94.0%
 
-按**8 个必需字段**逐个查：**357/381 = 93.7%**。旧读数 94.5% 偏高，因为它数的是"任意 8 个 `@` 字段"，`@support` 可以顶替一个必需字段。
+按**8 个必需字段**逐个查：**358/381 = 94.0%**。旧读数 94.5% 偏高，因为它数的是"任意 8 个 `@` 字段"，`@support` 可以顶替一个必需字段。
 
 - **3 个模块完全没有头注**：`L4-domain/codec/data/hub_orc.bs`、`L4-domain/network/hub_ssh_auth.bs`、`L4-domain/network/hub_ssh_cipher.bs`。
-- **24 个模块缺至少 1 个必需字段**（完整列表见附录的"备注"列）。重灾区：
+- **另 20 个模块缺 1–7 个必需字段**（完整列表见附录的"备注"列）：
   - compiler 6 个：`codegen`/`codegencore`/`parser`/`parsercore`/`sema`/`semacore` 缺 `usage`/`complexity`；
-  - codec 5 个：`jpeg`、`anim_gif`、`apng`、`hub_orc`、`proto_schema`；
+  - codec 2 个：`anim_gif`、`apng` 缺 `ai_keywords`；
   - crypto 3 个：`hub_p256`、`tls13_clientauth`、`tls13_ticket`；
-  - network 3 个：`hub_ssh_auth`、`hub_ssh_cipher`、`hub_ssh_kex`；
+  - network 2 个：`hub_ssh_kex`、`ssh_crypto_adapt`；
+  - L4 另有 `hub_truetype`/`gui_backend`/`hub_shape` 各缺 1 个字段；L5 `renderdocpipe` 缺 `ai_keywords`；
   - L6/gui 3 个：`agent_channel`、`bsagent_client`、`ui_event` 缺 `ai_keywords`。
 
-### 4.2 `@score`：2.6%
+### 4.2 `@score`：100%
 
 | 层 | 已评分 / 总数 |
 |---|---:|
-| core | 0/1 |
-| L1 | 1/14 |
-| L2 | 2/17 |
-| L3 | 1/10 |
-| L4 | 1/228 |
-| L5 | 1/6 |
-| L6 | 4/104 |
-| **合计** | **10/381 = 2.6%** |
+| core | 1/1 |
+| L1 | 15/15 |
+| L2 | 17/17 |
+| L3 | 10/10 |
+| L4 | 228/228 |
+| L5 | 6/6 |
+| L6 | 104/104 |
+| **合计** | **381/381 = 100%** |
 
-已评分的 10 个是试点，不能代表全局。`module_score.py` 能复算 `doc/test/fn`，但 `perf` 全员 2（没有按模块基准），所以"批量落盘"只能算**覆盖率**，不能算**质量结论**。
+分布（2026-12-30 批量初始化）：**A 325、B 52、C 4、S/D 0**，S/A = **85.3%**。
+四维分布：`doc` 4/3/2/0 = 359/14/5/3；`fn` 4/3/2 = 337/36/8；`perf` 2/1 = 369/12；`test` 4/3/2/0 = 42/102/200/37。
+
+初始分是 `module_score.py` 的复算值（`doc` 头注字段、`test` 测试引用、`perf` 基准/`@complexity`），不是质量结论；`perf` 仍缺按模块基准，`fn` 仍需人工复核。
 
 ### 4.3 零引用：L3 79%
 
@@ -367,7 +371,7 @@ L4-domain/network/hub_ssh_proto.bs         1034 行
 
 ### L1-base（15 / 4,835 / 245）
 
-指针、头、文本、CRC/压缩底座 + `hub_math`（clamp）。头注 15/15，1 个 `@score`。**问题**：
+指针、头、文本、CRC/压缩底座 + `hub_math`（clamp）。头注 15/15，15 个 `@score`。**问题**：
 - 80/236（34%）零引用；
 - `hub_handle.bs` 只被测试 import（214 行，12 函数）；
 - 140/236（59%）函数签名含裸 `Ptr`，hub 结构只有 26；
@@ -377,7 +381,7 @@ L4-domain/network/hub_ssh_proto.bs         1034 行
 
 ### L2-structure（17 / 4,955 / 348）
 
-切片、IR、Map/Array/Text/Fmt。头注 17/17，2 个 `@score`。**问题**：
+切片、IR、Map/Array/Text/Fmt。头注 17/17，17 个 `@score`。**问题**：
 - 122/345（35%）零引用；
 - **6 个容器只被测试 import**：`deque`(101)、`heap`(111)、`list`(290)、`set`(113)、`stack`(68)、`tree`(205)，合计 888 行；
 - 221/345（64%）裸 `Ptr`，hub 结构 164（`HubSlice`/`HubIrModel` 是主力）；
@@ -394,8 +398,8 @@ L4-domain/network/hub_ssh_proto.bs         1034 行
 **判定**：⚠️ 体量最大、问题最集中。
 - 子域环已断（§2.2）；
 - 36 个 test-only（13,972 行）+ 0 个 orphan + 1 个 draft（1,034 行）；4 个真孤儿已归档；
-- 头注 208/228（91.2%），1 个 `@score`；
-- 838/5,639（15%）零引用；4,206/5,639（75%）裸 `Ptr`；
+- 头注 209/228（91.7%），228 个 `@score`；
+- 838/5,598（15%）零引用；4,206/5,598（75%）裸 `Ptr`；
 - 24 个 >2000 行模块里 13 个在 L4；最长函数 900 行（`semacore`）。
 
 **按子域**：
@@ -425,7 +429,7 @@ L4-domain/network/hub_ssh_proto.bs         1034 行
 
 **判定**：⚠️ 应用层，生产主力，但 MCP 三件套重复严重。
 - 83 used、13 entry、7 test-only、1 orphan；
-- 头注 101/104（97.1%），4 个 `@score`；
+- 头注 101/104（97.1%），104 个 `@score`；
 - 230/2,498（9%）零引用；2,122/2,498（85%）裸 `Ptr`；
 - `agent` 54k 行，MCP 库（`sdfmcp_lib` 5,830、`audiomcp_lib` 5,287、`imagemcp_lib` 3,116）互相复制 `field/finish/push/code_hint`；
 - `agent_host.bs` 3,094 行、114 函数，12 个零引用。
@@ -454,13 +458,13 @@ L4-domain/network/hub_ssh_proto.bs         1034 行
    - `aum_code_hint`/`sdfm_code_hint`（≈300 token ×2）→ 一张 `MCP_CODE_HINT` 表。
 5. **合并 MCP 三件套的公共层**：`field/finish/push/code_hint/row_*` 抽到 `mcp_common.bs`；三件套只留格式相关部分。
 6. **拆 god modules**：`hub_sdf`(8,613)、`jpeg`(6,994)、`semacore`(4,449)、`pdf`(5,785)、`sdfmcp_lib`(5,830)、`audiomcp_lib`(5,287)。先拆"访问器/注册/错误码"这类可机械分离的部分，不动算法主体。
-7. **`@score` 批量落盘**：用 `module_score.py` 的复算值填 `doc/test/fn`，`perf` 统一 2 并标"未基准"；先把覆盖率从 2.6% 推到 ≥50%，再谈 perf 分层。
+7. ~~**`@score` 批量落盘**~~：**已做（2026-12-30）**：`module_score.py --init` 给 371 个未评分模块落复算值，覆盖 381/381；`--check` 改为 100% 覆盖基线。下一步是 `perf` 分层（按模块补 bench + 上限），以及人工复核 `fn`。
 
 ### P2（风格与账本）
 
 8. **风格统一**：`//`→`#`（2 文件 35 行）；`@layer` 统一为 `L4-domain/<sub>` / `L5-pipe` / `L6-app/<sub>`（67 个）；容器前缀统一（`deque_*`/`heap_*` 是否加 `hub_`）；`hub_heap` 改名或加头注说明"不是 allocator"。
 9. **TODO 清理**：99 处 / 40 模块，至少把"未实现/占位"与"已知限制"分开标注；`gui_fontset`(22)、`arrow_encode2`(10) 优先。
-10. ~~**加 `hub_audit` 门禁**~~：**已加**（`tests/hub_audit_gate.sh`，2026-12-29）：子域 SCC 空、反向边 0、orphan 0、test-only ≤59、头注 ≥356、@score ≥10、精确/结构重复 ≤92/292、近重复 ≤15、块 ≤200（line_has 与 L6 push/finish 合并后调用点同构 +2）；只许变好。
+10. ~~**加 `hub_audit` 门禁**~~：**已加**（`tests/hub_audit_gate.sh`，2026-12-29）：子域 SCC 空、反向边 0、orphan 0、test-only ≤59、头注 ≥356、@score 100%、精确/结构重复 ≤92/292、近重复 ≤15、块 ≤200（line_has 与 L6 push/finish 合并后调用点同构 +2）；只许变好。
 
 ---
 
@@ -476,7 +480,7 @@ python3 tests/tools/l46_idle.py --report          # L4–L6 零引用
 bash tests/scan.sh                                # 层间依赖铁律
 ```
 
-> 逐模块 380 行见 [`docs/hub_audit_modules.md`](hub_audit_modules.md)。
+> 逐模块 381 行见 [`docs/hub_audit_modules.md`](hub_audit_modules.md)。
 > 本文件是 `docs/audit_target.md` D 面的展开；D 面的 5/8 是高层指标，本文的 H1–H10 是逐模块读数。
 
 ---

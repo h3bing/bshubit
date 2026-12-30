@@ -130,9 +130,29 @@ def sub_of(path):
     return "core" if parts[0] == "core.bs" else parts[0]
 
 
+def header_lines(text):
+    """文件最前的连续注释块（允许块内空行）；头注/评分只认这一段。"""
+    out = []
+    started = False
+    for line in text.splitlines():
+        if line.startswith("#"):
+            out.append(line)
+            started = True
+            continue
+        if started and line.strip() == "":
+            out.append(line)
+            continue
+        if started:
+            break
+        if line.strip() == "":
+            continue
+        break
+    return out
+
+
 def parse_header(text):
     fields, score = {}, None
-    for line in text.splitlines()[:80]:
+    for line in header_lines(text):
         m = FIELD_RE.match(line)
         if m:
             fields[m.group(1)] = m.group(2).strip()
@@ -523,8 +543,19 @@ def fmt_row(m):
     return " ".join(flags)
 
 
+def fmt_score(s):
+    if not s:
+        return "N"
+    kv = dict(re.findall(r"(\w+)=([0-9.]+|[A-Za-z]+)", s))
+    return (f"D{kv.get('doc', '?')} F{kv.get('fn', '?')} P{kv.get('perf', '?')} "
+            f"T{kv.get('test', '?')} {kv.get('avg', '?')} {kv.get('grade', '?')}")
+
+
 def write_modules(mods, out):
-    rows = ["| # | 模块 | 层/子域 | 行 | 函数 | 可达 | 头注 | @score | 零引用 | 裸Ptr | 重复(精确/结构) | 最长函数 | 备注 |",
+    rows = ["# 逐模块附录（由 `hub_audit.py --modules` 生成）",
+            "# `@score` 列 = doc/fn/perf/test + avg + grade；完整四维见各模块头部或 `module_score.py --report`。",
+            "",
+            "| # | 模块 | 层/子域 | 行 | 函数 | 可达 | 头注 | @score | 零引用 | 裸Ptr | 重复(精确/结构) | 最长函数 | 备注 |",
             "|---:|---|---|---:|---:|---|---|---:|---:|---:|---|---:|---|"]
     for i, m in enumerate(sorted(mods.values(), key=lambda x: (x["layer"], x["path"])), 1):
         where = (f"{m['layer']}/{m['sub']}"
@@ -532,7 +563,7 @@ def write_modules(mods, out):
         rows.append(
             f"| {i} | `{m['path']}` | {where} | {m['lines']} | {m['nfunc']} | "
             f"{m['reach']} | {'8/8' if m['header8'] else str(8 - len(m['missing'])) + '/8'} | "
-            f"{'Y' if m['score_ok'] else 'N'} | {m['zero']} | {m['raw']} | "
+            f"{fmt_score(m['score'])} | {m['zero']} | {m['raw']} | "
             f"{m['dup_exact']}/{m['dup_struct']} | {m['max_flen']} | {fmt_row(m)} |")
     with open(out, "w", encoding="utf-8") as f:
         f.write("\n".join(rows) + "\n")
@@ -558,7 +589,7 @@ def check(mods, graph, ex, st, pairs, blocks, sub_all, sub_used):
     expect(orphan == 0, f"orphan 模块 {orphan} 个（基线 0）")
     expect(test_only <= 59, f"test-only 模块 {test_only} 个（基线 ≤59）")
     expect(header8 >= 356, f"头注 8/8 模块 {header8} 个（基线 ≥356）")
-    expect(score >= 10, f"@score 模块 {score} 个（基线 ≥10）")
+    expect(score == len(mods), f"@score 模块 {score}/{len(mods)}（基线 100%）")
     expect(len(ex) <= 92, f"精确重复簇 {len(ex)} 个（基线 ≤92）")
     expect(len(st) <= 292, f"结构重复簇 {len(st)} 个（基线 ≤292）")
     expect(len(pairs) <= 15, f"近重复对 {len(pairs)} 对（基线 ≤15）")

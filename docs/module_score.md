@@ -60,7 +60,7 @@ trust = S/A → yes（可信任，非必要不动）
 # @score: doc=4 fn=3 perf=1 test=4 avg=3.00 grade=A trust=yes  # 证据：tests/cases/hub_text.bs；perf 未测
 ```
 
-**未评分的模块不写这一行**。门禁只校验"写了的是否自洽"，并在报告里把未评分的列出来。
+**381 个 hub 模块都已写这一行**（2026-12-30 批量初始化：`doc/fn/test` 用 `module_score.py` 的复算值，`perf` 按 `@complexity`/基准脚本复算）。`--check` 以 **100% 覆盖**为基线；新增模块必须在首次提交前补 `@score`，否则门禁红。
 
 ---
 
@@ -70,26 +70,29 @@ trust = S/A → yes（可信任，非必要不动）
 2. **改行为就重评**：修完一个模块、补完测试或基准，重跑 `module_score.py --module <path>`，更新 `@score`。
 3. **高分不等于免检**：`trust=yes` 只表示"没有已知短板"，不表示"可以跳过回归"；改了它仍要跑相邻域。
 4. **不要为了分数改分**：把 `test` 从 2 抬到 4 的唯一方式是**真的补上专属案 + 负例**，不是改数字。
-5. **未评分按 C 处理**：新模块在第一次被审计时补 `@score`；没有评分的模块不进入"可信任"名单。
+5. **未评分即门禁红**：新增模块在第一次提交前补 `@score`；`--check` 的覆盖基线是 0 个未评分。初始分是机器复算值，不代表质量结论；改行为后必须重评。
 
 ---
 
 ## 五、工具与门禁
 
 ```bash
-# 全树评分表（声明值 + 证据复算 + 未评分清单）
+# 全树评分表（声明值 + 证据复算 + 分布）
 python3 tests/tools/module_score.py --report
 
 # 单模块复算（改完代码/测试后重评）
 python3 tests/tools/module_score.py --module L1-base/hub_text.bs
 
-# 门禁：格式/范围/证据一致性 + 试点覆盖
+# 给未评分模块批量落复算值（新模块首次初始化用）
+python3 tests/tools/module_score.py --init
+
+# 门禁：格式/范围/证据一致性 + 100% 覆盖
 bash tests/module_score_gate.sh
 ```
 
 - `tests/module_score_gate.sh` 已进 `tests/all_gates.sh`。
-- 试点名单：`tests/data/module_score_pilot.txt`（必须已评分的模块）。
-- 全量覆盖是渐进目标：`--report` 的 `unscored` 行就是待办队列。
+- 试点名单：`tests/data/module_score_pilot.txt`（全量覆盖的子集，保留作回归样本）。
+- 覆盖基线：`--check` 要求未评分模块数为 0；`--report` 的 `unscored` 行是新增模块的待办队列。
 
 ---
 

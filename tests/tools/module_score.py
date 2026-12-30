@@ -10,7 +10,8 @@
 #   用法：
 #     python3 tests/tools/module_score.py --report
 #     python3 tests/tools/module_score.py --module L1-base/hub_text.bs
-#     python3 tests/tools/module_score.py --check
+#     python3 tests/tools/module_score.py --init      # 给未评分模块批量落复算值
+#     python3 tests/tools/module_score.py --check     # 格式/证据 + 100% 覆盖
 # @related: docs/module_score.md, tests/module_score_gate.sh
 # @ai_keywords: module, score, quality, audit, 评分
 # @usage: python3 tests/tools/module_score.py --report
@@ -52,17 +53,42 @@ def read(p):
         return f.read()
 
 
+def write(p, text):
+    with open(os.path.join(ROOT, p), "w", encoding="utf-8") as f:
+        f.write(text)
+
+
+def header_lines(text):
+    """文件最前的连续注释块（允许块内空行）；评分只认这一段。"""
+    out = []
+    started = False
+    for line in text.splitlines():
+        if line.startswith("#"):
+            out.append(line)
+            started = True
+            continue
+        if started and line.strip() == "":
+            out.append(line)
+            continue
+        if started:
+            break
+        if line.strip() == "":
+            continue
+        break
+    return out
+
+
 def header_fields(text):
     fields = {}
-    for line in text.splitlines()[:40]:
+    for line in header_lines(text):
         m = re.match(r"^\s*#\s*@([a-z_]+):\s*(.*)$", line)
-        if m:
+        if m and m.group(1) != "score":
             fields[m.group(1)] = m.group(2).strip()
     return fields
 
 
 def parse_score(text):
-    for line in text.splitlines()[:40]:
+    for line in header_lines(text):
         m = SCORE_RE.match(line)
         if not m:
             continue
@@ -164,6 +190,52 @@ def fmt_declared(kv):
     return f"D{kv.get('doc','?')} F{kv.get('fn','?')} P{kv.get('perf','?')} T{kv.get('test','?')} {kv.get('avg','?')} {kv.get('grade','?')}"
 
 
+def score_line(c):
+    return (f"# @score: doc={c['doc']} fn={c['fn']} perf={c['perf']} test={c['test']} "
+            f"avg={c['avg']:.2f} grade={c['grade']} trust={c['trust']}")
+
+
+def insert_score(text, line):
+    """把 @score 插到 @complexity 之后；没有 @complexity 就用最后一个头注字段。"""
+    lines = text.splitlines()
+    idx = -1
+    last_field = -1
+    started = False
+    for i, l in enumerate(lines):
+        if l.startswith("#"):
+            started = True
+            if re.match(r"^\s*#\s*@complexity:", l):
+                idx = i
+            elif re.match(r"^\s*#\s*@[a-z_]+:", l):
+                last_field = i
+            continue
+        if started and l.strip() == "":
+            continue
+        if started:
+            break
+        if l.strip() == "":
+            continue
+        break
+    if idx < 0:
+        idx = last_field
+    lines.insert(idx + 1, line)
+    return "\n".join(lines) + "\n"
+
+
+def cmd_init():
+    mods = modules()
+    added = 0
+    for p in mods:
+        text = read(p)
+        if parse_score(text):
+            continue
+        c = compute(p, text)
+        write(p, insert_score(text, score_line(c)))
+        added += 1
+    print(f"@score 初始化：新增 {added}，已有 {len(mods) - added}/{len(mods)}")
+    return 0
+
+
 def cmd_report():
     mods = modules()
     declared_n = 0
@@ -182,6 +254,13 @@ def cmd_report():
     for p, d, c, st in rows:
         comp = f"{c['doc']} {c['fn']} {c['perf']} {c['test']} {c['avg']:.2f} {c['grade']}"
         print(f"{p:48} {d:30} {comp:30} {len(c['refs'])}")
+    grades = {}
+    for p, _, c, st in rows:
+        kv = parse_score(read(p)) if st == "ok" else None
+        g = kv["grade"] if kv else c["grade"]
+        grades[g] = grades.get(g, 0) + 1
+    dist = " / ".join(f"{g} {grades.get(g, 0)}" for g in ("S", "A", "B", "C", "D"))
+    print(f"\n分布：{dist}")
     print("\n未评分（按 C 处理，待办队列）：")
     for p, d, c, st in rows:
         if st == "unscored":
@@ -206,10 +285,12 @@ def cmd_check():
     mods = modules()
     errs = []
     declared = 0
+    unscored = []
     for p in mods:
         text = read(p)
         kv = parse_score(text)
         if not kv:
+            unscored.append(p)
             continue
         declared += 1
         try:
@@ -241,6 +322,10 @@ def cmd_check():
             errs.append(f"{p}: perf={perf} 但基准脚本里没有该模块")
         if fn >= 3 and TODO_RE.search(text):
             errs.append(f"{p}: fn={fn} 但文件里有 TODO/未实现/stub")
+    if unscored:
+        sample = ", ".join(unscored[:5])
+        more = f" …（另 {len(unscored) - 5} 个）" if len(unscored) > 5 else ""
+        errs.append(f"未评分模块 {len(unscored)} 个（基线 0）：{sample}{more}")
     print(f"已评分模块：{declared}")
     if errs:
         print("!! 评分校验失败：")
@@ -261,6 +346,8 @@ def main():
         return 0
     if args[0] == "--module" and len(args) >= 2:
         return cmd_module(args[1])
+    if args[0] == "--init":
+        return cmd_init()
     if args[0] == "--check":
         return cmd_check()
     print(f"未知参数: {args[0]}")
