@@ -5,7 +5,7 @@
 |---:|---|---|---:|---:|---|---|---:|---:|---:|---|---:|---|
 | 1 | `L1-base/hub_cell.bs` | L1-base | 101 | 10 | used | 8/8 | D4 F4 P2 T3 3.25 A | 7 | 10 | 0/2 | 7 | 零引用70% |
 | 2 | `L1-base/hub_crc32.bs` | L1-base | 52 | 1 | used | 8/8 | D4 F4 P2 T2 3.00 A | 0 | 1 | 0/0 | 25 |  |
-| 3 | `L1-base/hub_deflate.bs` | L1-base | 872 | 28 | used | 8/8 | D4 F4 P2 T2 3.00 A | 1 | 12 | 0/0 | 126 |  |
+| 3 | `L1-base/hub_deflate.bs` | L1-base | 872 | 28 | used | 8/8 | D4 F4 P3 T2 3.25 A | 1 | 12 | 0/0 | 126 |  |
 | 4 | `L1-base/hub_deflate_enc.bs` | L1-base | 1289 | 38 | used | 8/8 | D4 F4 P2 T2 3.00 A | 0 | 17 | 0/5 | 177 |  |
 | 5 | `L1-base/hub_fn.bs` | L1-base | 45 | 0 | used | 8/8 | D4 F4 P2 T2 3.00 A | 0 | 0 | 0/0 | 0 |  |
 | 6 | `L1-base/hub_handle.bs` | L1-base | 215 | 12 | test-only | 8/8 | D4 F3 P2 T0 2.25 B | 12 | 4 | 0/1 | 38 | 零引用100% |
@@ -16,7 +16,7 @@
 | 11 | `L1-base/hub_ptr.bs` | L1-base | 175 | 33 | used | 8/8 | D4 F4 P2 T2 3.00 A | 0 | 32 | 0/0 | 7 |  |
 | 12 | `L1-base/hub_ref.bs` | L1-base | 133 | 12 | used | 8/8 | D4 F3 P2 T0 2.25 B | 8 | 12 | 0/3 | 17 | 零引用67% |
 | 13 | `L1-base/hub_slot.bs` | L1-base | 39 | 6 | used | 8/8 | D4 F3 P2 T0 2.25 B | 6 | 6 | 0/4 | 3 | 零引用100% |
-| 14 | `L1-base/hub_text.bs` | L1-base | 1090 | 58 | used | 8/8 | D4 F4 P2 T3 3.25 A | 20 | 38 | 0/9 | 68 |  |
+| 14 | `L1-base/hub_text.bs` | L1-base | 1090 | 58 | used | 8/8 | D4 F4 P3 T3 3.50 A | 20 | 38 | 0/9 | 68 |  |
 | 15 | `L1-base/hub_value.bs` | L1-base | 221 | 19 | used | 8/8 | D4 F4 P2 T2 3.00 A | 15 | 3 | 0/0 | 22 | 零引用79% |
 | 16 | `L2-structure/hub_array.bs` | L2-structure | 178 | 16 | test-only | 8/8 | D4 F3 P2 T0 2.25 B | 12 | 2 | 0/0 | 15 | 零引用75% |
 | 17 | `L2-structure/hub_buffer.bs` | L2-structure | 106 | 8 | used | 8/8 | D4 F4 P2 T2 3.00 A | 4 | 3 | 0/1 | 15 | 零引用50% |
@@ -31,7 +31,7 @@
 | 26 | `L2-structure/hub_map.bs` | L2-structure | 330 | 20 | used | 8/8 | D4 F4 P2 T3 3.25 A | 3 | 19 | 0/1 | 29 | TODO1 |
 | 27 | `L2-structure/hub_path.bs` | L2-structure | 453 | 21 | used | 8/8 | D4 F4 P2 T3 3.25 A | 6 | 16 | 0/1 | 74 |  |
 | 28 | `L2-structure/hub_set.bs` | L2-structure | 114 | 14 | test-only | 8/8 | D4 F3 P2 T0 2.25 B | 7 | 4 | 0/1 | 13 | TODO1 零引用50% |
-| 29 | `L2-structure/hub_slice.bs` | L2-structure | 624 | 41 | used | 8/8 | D4 F4 P2 T2 3.00 A | 13 | 16 | 0/3 | 47 |  |
+| 29 | `L2-structure/hub_slice.bs` | L2-structure | 624 | 41 | used | 8/8 | D4 F4 P3 T2 3.25 A | 13 | 16 | 0/3 | 47 |  |
 | 30 | `L2-structure/hub_stack.bs` | L2-structure | 69 | 8 | test-only | 8/8 | D4 F3 P2 T0 2.25 B | 7 | 3 | 0/0 | 8 | 零引用88% |
 | 31 | `L2-structure/hub_table.bs` | L2-structure | 164 | 15 | used | 8/8 | D4 F4 P2 T2 3.00 A | 3 | 6 | 0/1 | 16 |  |
 | 32 | `L2-structure/hub_tree.bs` | L2-structure | 206 | 15 | test-only | 8/8 | D4 F4 P2 T2 3.00 A | 10 | 11 | 0/0 | 34 | 零引用67% |
@@ -125,8 +125,8 @@
 | 120 | `L4-domain/codec/image/bmp.bs` | L4-domain/codec | 268 | 7 | used | 8/8 | D4 F4 P2 T3 3.25 A | 1 | 4 | 0/1 | 73 |  |
 | 121 | `L4-domain/codec/image/gif.bs` | L4-domain/codec | 734 | 15 | used | 8/8 | D4 F4 P2 T3 3.25 A | 1 | 12 | 0/3 | 197 |  |
 | 122 | `L4-domain/codec/image/ico.bs` | L4-domain/codec | 220 | 6 | used | 8/8 | D4 F4 P2 T3 3.25 A | 1 | 4 | 0/1 | 55 |  |
-| 123 | `L4-domain/codec/image/jpeg.bs` | L4-domain/codec | 6995 | 117 | used | 8/8 | D4 F2 P2 T4 3.00 A | 5 | 91 | 0/7 | 753 | TODO1 大文件 长函数753 |
-| 124 | `L4-domain/codec/image/png.bs` | L4-domain/codec | 996 | 20 | used | 8/8 | D4 F4 P2 T4 3.50 A | 2 | 13 | 0/1 | 367 | TODO1 长函数367 |
+| 123 | `L4-domain/codec/image/jpeg.bs` | L4-domain/codec | 6995 | 117 | used | 8/8 | D4 F2 P3 T4 3.25 A | 5 | 91 | 0/7 | 753 | TODO1 大文件 长函数753 |
+| 124 | `L4-domain/codec/image/png.bs` | L4-domain/codec | 996 | 20 | used | 8/8 | D4 F4 P3 T4 3.75 S | 2 | 13 | 0/1 | 367 | TODO1 长函数367 |
 | 125 | `L4-domain/codec/image/pnm.bs` | L4-domain/codec | 315 | 10 | used | 8/8 | D4 F4 P2 T3 3.25 A | 1 | 6 | 0/0 | 61 |  |
 | 126 | `L4-domain/codec/image/tiff.bs` | L4-domain/codec | 765 | 20 | used | 8/8 | D4 F4 P2 T3 3.25 A | 1 | 16 | 0/3 | 198 |  |
 | 127 | `L4-domain/codec/video/anim_gif.bs` | L4-domain/codec | 614 | 9 | used | 8/8 | D4 F4 P2 T4 3.50 A | 1 | 7 | 0/1 | 162 |  |

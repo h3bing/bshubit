@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+# ================================================================
+# @title: hot_bench — 模块级性能基线（非 all_gates，机器相关）
+# @description:
+#   给 5 个热点模块各跑一条既有用例，记录耗时并与**宽松上限**比较。
+#   上限按 2026-12-30 本机读数 ~3–5 倍设置，避免机器波动误红；
+#   用途是抓“数量级回归”（例如 deflate 从 1.4s 变成 14s），不是微基准。
+#   `module_score.py` 把本脚本视为这些模块的基准证据（perf=3）。
+#   用法: bash tests/hot_bench.sh   （BSCC=bin/bscc 可切 C 引导器）
+# @related: docs/module_score.md, tests/sdf_bench.sh
+# @ai_keywords: perf, bench, deflate, png, jpeg, hub_text, hub_slice
+# @usage: bash tests/hot_bench.sh
+# @complexity: small
+# ================================================================
+set -u
+cd "$(dirname "$0")/.." || exit 1
+BSCC=${BSCC:-bin/bshost}
+
+run() {
+  module="$1"; case="$2"; ceiling_ms="$3"
+  start=$(date +%s%N)
+  timeout 120 "$BSCC" "tests/cases/${case}.bs" --run --quiet >/dev/null 2>&1
+  rc=$?
+  end=$(date +%s%N)
+  ms=$(( (end - start) / 1000000 ))
+  if [ "$rc" -ne 0 ]; then
+    echo "FAIL $module（用例 $case rc=$rc）"
+    return 1
+  fi
+  if [ "$ms" -gt "$ceiling_ms" ]; then
+    echo "FAIL $module ${ms}ms > ${ceiling_ms}ms（用例 $case）"
+    return 1
+  fi
+  echo "OK   $module ${ms}ms / ${ceiling_ms}ms（$case）"
+}
+
+fail=0
+# 5 个热点模块；路径同时是 module_score 的基准证据。
+run "L1-base/hub_text.bs"            hub_text          1000 || fail=1
+run "L2-structure/hub_slice.bs"      slice_min         1000 || fail=1
+run "L1-base/hub_deflate.bs"         deflate_roundtrip 5000 || fail=1
+run "L4-domain/codec/image/png.bs"   png_filter        3000 || fail=1
+run "L4-domain/codec/image/jpeg.bs"  jpeg              6000 || fail=1
+
+if [ "$fail" -ne 0 ]; then
+  echo "RESULT: FAIL"
+  exit 1
+fi
+echo "RESULT: PASS"
