@@ -254,16 +254,16 @@
 | 252 | `L4-domain/network/hub_ssh_kex.bs` | L4-domain/network | 144 | 6 | test-only | 6/8 | N | 4 | 6 | 0/0 | 29 | 头注-related,usage 无@score 零引用67% |
 | 253 | `L4-domain/network/hub_ssh_proto.bs` | L4-domain/network | 1034 | 27 | draft | 8/8 | N | 11 | 27 | 0/0 | 151 | 无@score TODO2 |
 | 254 | `L4-domain/network/hub_ssh_transport.bs` | L4-domain/network | 340 | 14 | used | 8/8 | N | 4 | 14 | 1/3 | 39 | 无@score |
-| 255 | `L4-domain/network/hub_tcp_socket.bs` | L4-domain/network | 146 | 11 | used | 8/8 | N | 6 | 6 | 3/3 | 29 | 无@score 零引用55% |
-| 256 | `L4-domain/network/hub_tls13_con.bs` | L4-domain/network | 859 | 23 | used | 8/8 | N | 1 | 22 | 1/3 | 334 | 无@score 长函数334 |
-| 257 | `L4-domain/network/hub_tls_con.bs` | L4-domain/network | 478 | 17 | used | 8/8 | N | 2 | 15 | 1/2 | 66 | 无@score |
+| 255 | `L4-domain/network/hub_tcp_socket.bs` | L4-domain/network | 151 | 12 | used | 8/8 | N | 6 | 7 | 2/2 | 29 | 无@score 零引用50% |
+| 256 | `L4-domain/network/hub_tls13_con.bs` | L4-domain/network | 848 | 22 | used | 8/8 | N | 1 | 21 | 0/2 | 334 | 无@score 长函数334 |
+| 257 | `L4-domain/network/hub_tls_con.bs` | L4-domain/network | 465 | 16 | used | 8/8 | N | 2 | 14 | 0/1 | 66 | 无@score |
 | 258 | `L4-domain/network/hub_tls_recv_http.bs` | L4-domain/network | 97 | 3 | used | 8/8 | N | 0 | 3 | 0/0 | 41 | 无@score |
 | 259 | `L4-domain/network/hub_url.bs` | L4-domain/network | 208 | 5 | used | 8/8 | N | 1 | 2 | 0/0 | 98 | 无@score |
 | 260 | `L4-domain/network/hub_web_socket.bs` | L4-domain/network | 279 | 9 | used | 8/8 | N | 3 | 9 | 0/3 | 83 | 无@score |
 | 261 | `L4-domain/network/hub_ws_server.bs` | L4-domain/network | 459 | 11 | used | 8/8 | N | 2 | 9 | 0/1 | 138 | 无@score |
 | 262 | `L4-domain/network/net_common.bs` | L4-domain/network | 199 | 9 | used | 8/8 | N | 0 | 4 | 0/0 | 28 | 无@score |
 | 263 | `L4-domain/network/ssh_crypto_adapt.bs` | L4-domain/network | 278 | 17 | used | 6/8 | N | 0 | 15 | 0/0 | 40 | 头注-usage,complexity 无@score |
-| 264 | `L4-domain/network/tls_session_ops.bs` | L4-domain/network | 108 | 15 | test-only | 8/8 | N | 15 | 9 | 3/3 | 21 | 无@score 零引用100% |
+| 264 | `L4-domain/network/tls_session_ops.bs` | L4-domain/network | 108 | 15 | test-only | 8/8 | N | 15 | 9 | 2/2 | 21 | 无@score 零引用100% |
 | 265 | `L4-domain/system/hub_cli.bs` | L4-domain/system | 243 | 8 | used | 8/8 | N | 0 | 8 | 0/0 | 59 | 无@score |
 | 266 | `L4-domain/system/hub_datetime.bs` | L4-domain/system | 69 | 10 | used | 8/8 | N | 9 | 2 | 0/0 | 9 | 无@score 零引用90% |
 | 267 | `L4-domain/system/hub_file.bs` | L4-domain/system | 235 | 15 | used | 8/8 | N | 6 | 12 | 0/1 | 35 | 无@score |
