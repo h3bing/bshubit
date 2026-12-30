@@ -21,7 +21,7 @@
 | H6 头注 8/8 | 381/381 = **100%** | ✅ |
 | H7 `@score` | **381/381 = 100%** | ✅ |
 | H8 规模 | 24 个模块 >2000 行；109 个函数 >150 行；最长 900 行 | ⚠️ |
-| H9 风格 | 67 个 `@layer` 非规范；2 个文件用 `//`；5 个模块前缀族 ≥6 | ⚠️ |
+| H9 风格 | 0 个 `@layer` 非规范；0 个文件用 `//`；5 个模块前缀族 ≥6 | ⚠️ |
 | H10 零引用 | L3 **79%**、L1 35%、L2 36%、L4 15%、L6 9% | ⚠️ |
 
 > 记分卡不是"总分"，是 10 条独立判据；✅ 2 条、❌ 1 条、⚠️ 7 条。
@@ -341,15 +341,11 @@ L4-domain/network/hub_ssh_proto.bs         1034 行
   - `text_formats.bs`：7 族（tf/txt/tsv/ndjson/jsonl/env...，多格式可解释）。
 - **L2 容器前缀不统一**：`hub_list_*` / `hub_set_*` / `hub_stack_*` / `hub_tree_*`，但 `deque_*`、`heap_*` 没有 `hub_`；`hub_heap.bs`（二叉堆）还与 `hub_heap_alloc/dup/free`（Tier-2 分配器）**同名不同物**，搜索时极易混淆。
 - **L4/system 前缀不统一**：`hub_thread.bs` 用 `cond_/mutex_/thread_`，`hub_process.bs` 用 `proc_/subproc_`，`hub_random.bs` 用 `random_*`，`hub_file.bs` 用 `hub_*`。
-- **`@layer` 有 6 种写法**（67 个模块非规范）：
-  - `L4-domain/<sub>`（规范）；
-  - `codec/document`、`codec/data`、`codec/video`、`codec/image`（58 个，省略层前缀）；
-  - `main-flow/L5-pipe`（5 个 L5 模块）；
-  - `agent`（2 个）、`root`（1 个，`codec_registry`）、`protocol`（1 个，`net_pipe`）。
+- **`@layer` 已统一**（2026-12-30）：84 个模块改为 `L4-domain/<sub>` / `L5-pipe` / `L6-app/<sub>`；非规范 0 个。
 
 ### 4.5 注释与格式
 
-- **`//` 注释**：2 个文件、35 行 —— `L4-domain/network/hub_ssh_auth.bs`（18）、`hub_ssh_cipher.bs`（17）。BS 规范是 `#`；编译器接受 `//` 是历史兼容，不应继续扩散。
+- **`//` 注释已清零**（2026-12-30）：`hub_ssh_auth.bs`（18 行）与 `hub_ssh_cipher.bs`（17 行）全部改为 `#`。
 - **TODO/未实现/占位**：99 处，分布在 40 个模块；最多的是 `gui_fontset.bs`(22)、`arrow_encode2.bs`(10)、`gui_surface.bs`(7)、`gui_widget.bs`(5)、`net_pipe.bs`(5)。
 - **长行 >120**：1,594 行，分布在 262 个文件（68% 的文件至少有一行）。规范没有硬上限，但和"一行一条表达式"的初衷有张力。
 - **制表符**：0（好）。
@@ -416,7 +412,7 @@ L4-domain/network/hub_ssh_proto.bs         1034 行
 **判定**：⚠️ 小而被广泛使用，但"裸指针 + 单文件大管道"。
 - 5/6 used；`net_pipe` test-only（1,226 行，74 函数）；
 - 240/267（90%）函数签名含裸 `Ptr`，hub 结构只有 16；
-- `renderdocpipe` 2,180 行、`doc_pipe` 56 格式表；`@layer` 全部写成 `main-flow/L5-pipe`；
+- `renderdocpipe` 2,180 行、`doc_pipe` 56 格式表；`@layer` 已统一为 `L5-pipe`；
 - 1 个头注缺 `ai_keywords`（`renderdocpipe`）。
 
 ### L6-app（104 / 62,638 / 2,430）
@@ -436,7 +432,7 @@ L4-domain/network/hub_ssh_proto.bs         1034 行
 
 1. ~~**断 L4 三环**~~：**已修**（`hub_imagedoc`/`hub_timeline_render`/`hub_font_color` → gui，`tls_session_ops` → network；全量/used-only SCC 均为空）。
 2. ~~**处置 4 个 orphan + 1 个 draft + 62 个 test-only**~~：**4 个真孤儿已归档**（880 行，2026-12-29）；剩余 62 个 test-only + 1 个 draft 按 [`docs/hub_reachability.md`](hub_reachability.md) 逐条处置（接线 / 降级 / 保留预览）。`hub_ssh_proto`(1,034) 保留草稿；`lexer/parser/sema/codegen` 是 `*_cross.sh` 的门禁入口，**不要归档**。
-3. **补 3 个无头注模块**：`hub_orc`、`hub_ssh_auth`、`hub_ssh_cipher`；再把 24 个缺字段的模块补齐（`usage`/`complexity` 是重灾区）。
+3. ~~**补 3 个无头注模块**~~：**已做（2026-12-30）**：`hub_orc`/`hub_ssh_auth`/`hub_ssh_cipher` 已补；19 个缺字段模块全部补齐，头注 381/381 = 100%。
 
 ### P1（通用化，收益大）
 
@@ -456,7 +452,7 @@ L4-domain/network/hub_ssh_proto.bs         1034 行
 
 ### P2（风格与账本）
 
-8. **风格统一**：`//`→`#`（2 文件 35 行）；`@layer` 统一为 `L4-domain/<sub>` / `L5-pipe` / `L6-app/<sub>`（67 个）；容器前缀统一（`deque_*`/`heap_*` 是否加 `hub_`）；`hub_heap` 改名或加头注说明"不是 allocator"。
+8. **风格统一**：~~`//`→`#`（2 文件 35 行）~~ 已做；~~`@layer` 统一（67 个）~~ 已做；剩余：容器前缀统一（`deque_*`/`heap_*` 是否加 `hub_`）、`hub_heap` 改名或加头注说明"不是 allocator"。
 9. **TODO 清理**：99 处 / 40 模块，至少把"未实现/占位"与"已知限制"分开标注；`gui_fontset`(22)、`arrow_encode2`(10) 优先。
 10. ~~**加 `hub_audit` 门禁**~~：**已加**（`tests/hub_audit_gate.sh`，2026-12-29）：子域 SCC 空、反向边 0、orphan 0、test-only ≤59、头注 ≥356、@score 100%、精确/结构重复 ≤92/292、近重复 ≤15、块 ≤200（line_has 与 L6 push/finish 合并后调用点同构 +2）；只许变好。
 
