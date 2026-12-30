@@ -84,6 +84,12 @@ run "L4-domain/ai-ml/hub_qwen.bs" qwen 3000 || fail=1
 run "L4-domain/ai-ml/hub_nn.bs" nn 800 || fail=1
 run "L4-domain/ai-ml/hub_bpe.bs" bpe 1800 || fail=1
 run "L2-structure/hub_map.bs" hub_map_sorted_flow 1200 || fail=1
+run "L4-domain/codec/data/table_csv.bs" fmt_table_csv 1000 || fail=1
+run "L6-app/agent/hub_plugin.bs" hub_plugin 1800 || fail=1
+run "L6-app/agent/tool_package.bs" tool_package 1800 || fail=1
+run "L4-domain/system/hub_file.bs" hub_file_io 1600 || fail=1
+run "L4-domain/binary/hub_binary.bs" binary_formats 1200 || fail=1
+# 同案覆盖（不重复跑）：L4-domain/binary/hub_elf.bs、hub_pe.bs、hub_binfmt.bs -> binary_formats
 # 同案覆盖（不重复跑）：L4-domain/media/hub_gpath.bs -> gfx_curves
 # 同案覆盖（不重复跑，只为 module_score 留下基准证据）：
 #   L1-base/hub_deflate_enc.bs  -> deflate_roundtrip

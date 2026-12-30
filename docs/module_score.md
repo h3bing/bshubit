@@ -99,7 +99,7 @@ bash tests/module_score_gate.sh
 - `tests/module_score_gate.sh` 已进 `tests/all_gates.sh`。
 - 试点名单：`tests/data/module_score_pilot.txt`（全量覆盖的子集，保留作回归样本）。
 - 覆盖基线：`--check` 要求未评分模块数为 0；`--report` 的 `unscored` 行是新增模块的待办队列。
-- `perf` 证据：`tests/hot_bench.sh` 目前覆盖 53 个热点模块（基础/结构 9 + 图像/容器 8 + 音视频 9 + 文档/数据 17 + ML/推理 6 + hub_sdf/hub_fmt），其余 329 个模块仍是 `perf=2`（只有 `@complexity`，没有按模块测量）。
+- `perf` 证据：`tests/hot_bench.sh` 目前覆盖 59 个热点模块（基础/结构 9 + 图像/容器 8 + 音视频 9 + 文档/数据 17 + ML/推理 6 + 其他 6 + hub_sdf/hub_fmt），其余 323 个模块仍是 `perf=2`（只有 `@complexity`，没有按模块测量）。
 - 专属案识别：测试文件名等于模块名、包含模块名，或 `hub_` 前缀模块的不带前缀同名案（`orc.bs` / `ssh_auth.bs`）都算专属案；`test>=4` 还要求该案含 `neg/reject/inject/mutate` 痕迹。
 - 试点 10 个保留人工评分，`--refresh` 不覆盖；其余模块是复算值，`--report` 会同时列声明值与复算值。
 

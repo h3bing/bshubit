@@ -62,9 +62,9 @@
 | 57 | `L4-domain/ai-ml/hub_sparse_tensor.bs` | L4-domain/ai-ml | 584 | 28 | used | 8/8 | D4 F4 P2 T2 3.00 A | 11 | 2 | 0/0 | 54 |  |
 | 58 | `L4-domain/ai-ml/hub_tensor.bs` | L4-domain/ai-ml | 312 | 28 | used | 8/8 | D4 F4 P2 T2 3.00 A | 14 | 9 | 0/0 | 29 | 零引用50% |
 | 59 | `L4-domain/ai-ml/hub_tensor_ops.bs` | L4-domain/ai-ml | 564 | 25 | used | 8/8 | D4 F4 P2 T2 3.00 A | 9 | 1 | 0/0 | 70 |  |
-| 60 | `L4-domain/binary/hub_binary.bs` | L4-domain/binary | 482 | 28 | used | 8/8 | D4 F4 P2 T2 3.00 A | 4 | 26 | 0/2 | 34 |  |
+| 60 | `L4-domain/binary/hub_binary.bs` | L4-domain/binary | 482 | 28 | used | 8/8 | D4 F4 P3 T2 3.25 A | 4 | 26 | 0/2 | 34 |  |
 | 61 | `L4-domain/binary/hub_binfmt.bs` | L4-domain/binary | 67 | 2 | test-only | 8/8 | D4 F4 P2 T2 3.00 A | 1 | 2 | 0/0 | 32 | 零引用50% |
-| 62 | `L4-domain/binary/hub_elf.bs` | L4-domain/binary | 668 | 18 | used | 8/8 | D4 F4 P2 T2 3.00 A | 0 | 13 | 0/0 | 393 | 长函数393 |
+| 62 | `L4-domain/binary/hub_elf.bs` | L4-domain/binary | 668 | 18 | used | 8/8 | D4 F4 P3 T2 3.25 A | 0 | 13 | 0/0 | 393 | 长函数393 |
 | 63 | `L4-domain/binary/hub_macho.bs` | L4-domain/binary | 384 | 4 | used | 8/8 | D4 F4 P2 T2 3.00 A | 0 | 2 | 0/0 | 309 | 长函数309 |
 | 64 | `L4-domain/binary/hub_pe.bs` | L4-domain/binary | 644 | 9 | used | 8/8 | D4 F4 P2 T2 3.00 A | 0 | 9 | 0/0 | 175 |  |
 | 65 | `L4-domain/codec/audio/aiff.bs` | L4-domain/codec | 373 | 11 | used | 8/8 | D4 F4 P3 T3 3.50 A | 1 | 8 | 0/2 | 149 |  |
@@ -89,7 +89,7 @@
 | 84 | `L4-domain/codec/data/parquet.bs` | L4-domain/codec | 132 | 5 | test-only | 8/8 | D4 F4 P2 T2 3.00 A | 1 | 3 | 0/1 | 43 |  |
 | 85 | `L4-domain/codec/data/proto_schema.bs` | L4-domain/codec | 1122 | 61 | test-only | 8/8 | D4 F4 P2 T4 3.50 A | 12 | 40 | 0/8 | 83 |  |
 | 86 | `L4-domain/codec/data/protobuf.bs` | L4-domain/codec | 344 | 17 | test-only | 8/8 | D4 F4 P2 T2 3.00 A | 1 | 12 | 0/6 | 45 |  |
-| 87 | `L4-domain/codec/data/table_csv.bs` | L4-domain/codec | 175 | 6 | test-only | 8/8 | D4 F4 P2 T3 3.25 A | 1 | 4 | 0/1 | 59 |  |
+| 87 | `L4-domain/codec/data/table_csv.bs` | L4-domain/codec | 175 | 6 | test-only | 8/8 | D4 F4 P3 T3 3.50 A | 1 | 4 | 0/1 | 59 |  |
 | 88 | `L4-domain/codec/document/calendar_vcard.bs` | L4-domain/codec | 471 | 22 | used | 8/8 | D4 F4 P3 T4 3.75 S | 2 | 19 | 0/4 | 99 |  |
 | 89 | `L4-domain/codec/document/csv.bs` | L4-domain/codec | 455 | 14 | used | 8/8 | D4 F4 P3 T3 3.50 A | 0 | 10 | 0/2 | 101 |  |
 | 90 | `L4-domain/codec/document/doc_json.bs` | L4-domain/codec | 281 | 6 | used | 8/8 | D4 F4 P2 T3 3.25 A | 0 | 6 | 0/0 | 63 |  |
@@ -269,7 +269,7 @@
 | 264 | `L4-domain/network/tls_session_ops.bs` | L4-domain/network | 109 | 15 | test-only | 8/8 | D4 F4 P2 T2 3.00 A | 15 | 9 | 2/2 | 21 | 零引用100% |
 | 265 | `L4-domain/system/hub_cli.bs` | L4-domain/system | 244 | 8 | used | 8/8 | D4 F3 P2 T0 2.25 B | 0 | 8 | 0/0 | 59 |  |
 | 266 | `L4-domain/system/hub_datetime.bs` | L4-domain/system | 70 | 10 | used | 8/8 | D4 F4 P2 T2 3.00 A | 9 | 2 | 0/0 | 9 | 零引用90% |
-| 267 | `L4-domain/system/hub_file.bs` | L4-domain/system | 236 | 15 | used | 8/8 | D4 F4 P2 T2 3.00 A | 6 | 12 | 0/1 | 35 |  |
+| 267 | `L4-domain/system/hub_file.bs` | L4-domain/system | 236 | 15 | used | 8/8 | D4 F4 P3 T2 3.25 A | 6 | 12 | 0/1 | 35 |  |
 | 268 | `L4-domain/system/hub_linebuf.bs` | L4-domain/system | 119 | 7 | used | 8/8 | D4 F3 P2 T0 2.25 B | 1 | 7 | 0/1 | 32 |  |
 | 269 | `L4-domain/system/hub_process.bs` | L4-domain/system | 535 | 19 | used | 8/8 | D4 F4 P2 T2 3.00 A | 7 | 14 | 0/0 | 91 |  |
 | 270 | `L4-domain/system/hub_thread.bs` | L4-domain/system | 103 | 13 | used | 8/8 | D4 F4 P2 T2 3.00 A | 2 | 13 | 0/0 | 21 |  |
@@ -296,7 +296,7 @@
 | 291 | `L6-app/agent/ckb/index.bs` | L6-app/agent | 2063 | 99 | used | 8/8 | D4 F4 P2 T3 3.25 A | 2 | 91 | 0/11 | 126 | 大文件 |
 | 292 | `L6-app/agent/fix_ledger.bs` | L6-app/agent | 245 | 10 | used | 8/8 | D4 F4 P2 T3 3.25 A | 2 | 10 | 0/5 | 40 |  |
 | 293 | `L6-app/agent/hub_agent.bs` | L6-app/agent | 177 | 9 | used | 8/8 | D4 F4 P2 T2 3.00 A | 6 | 6 | 0/0 | 22 | 零引用67% |
-| 294 | `L6-app/agent/hub_plugin.bs` | L6-app/agent | 165 | 6 | used | 8/8 | D4 F4 P2 T3 3.25 A | 1 | 6 | 0/0 | 32 |  |
+| 294 | `L6-app/agent/hub_plugin.bs` | L6-app/agent | 165 | 6 | used | 8/8 | D4 F4 P3 T3 3.50 A | 1 | 6 | 0/0 | 32 |  |
 | 295 | `L6-app/agent/hub_plugin_conformance.bs` | L6-app/agent | 79 | 2 | test-only | 8/8 | D4 F4 P2 T3 3.25 A | 1 | 2 | 0/0 | 32 | 零引用50% |
 | 296 | `L6-app/agent/hub_plugin_registry.bs` | L6-app/agent | 208 | 9 | test-only | 8/8 | D4 F4 P2 T3 3.25 A | 6 | 9 | 0/5 | 47 | 零引用67% |
 | 297 | `L6-app/agent/idle.bs` | L6-app/agent | 392 | 17 | used | 8/8 | D4 F4 P2 T3 3.25 A | 2 | 17 | 0/5 | 50 |  |
@@ -343,7 +343,7 @@
 | 338 | `L6-app/agent/tool_args.bs` | L6-app/agent | 142 | 7 | used | 8/8 | D4 F4 P2 T2 3.00 A | 1 | 7 | 0/1 | 27 |  |
 | 339 | `L6-app/agent/tool_ctx.bs` | L6-app/agent | 618 | 45 | used | 8/8 | D4 F4 P2 T2 3.00 A | 2 | 45 | 0/24 | 31 |  |
 | 340 | `L6-app/agent/tool_guard.bs` | L6-app/agent | 656 | 22 | used | 8/8 | D4 F4 P2 T2 3.00 A | 3 | 17 | 0/0 | 148 |  |
-| 341 | `L6-app/agent/tool_package.bs` | L6-app/agent | 153 | 8 | used | 8/8 | D4 F4 P2 T3 3.25 A | 2 | 8 | 0/4 | 42 |  |
+| 341 | `L6-app/agent/tool_package.bs` | L6-app/agent | 153 | 8 | used | 8/8 | D4 F4 P3 T3 3.50 A | 2 | 8 | 0/4 | 42 |  |
 | 342 | `L6-app/agent/tool_package_canary.bs` | L6-app/agent | 225 | 11 | test-only | 8/8 | D4 F4 P2 T3 3.25 A | 7 | 11 | 0/8 | 41 | 零引用64% |
 | 343 | `L6-app/agent/tool_package_check.bs` | L6-app/agent | 63 | 2 | test-only | 8/8 | D4 F4 P2 T3 3.25 A | 1 | 2 | 0/0 | 25 | 零引用50% |
 | 344 | `L6-app/agent/tool_package_registry.bs` | L6-app/agent | 150 | 6 | test-only | 8/8 | D4 F4 P2 T3 3.25 A | 4 | 6 | 0/5 | 42 | 零引用67% |
