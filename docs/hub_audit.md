@@ -189,6 +189,8 @@ L4-domain/network/hub_ssh_proto.bs         1034 行
 
 ## 3. 重复性审计
 
+> 结构重复的类别/Top 20/处置建议见 [`docs/hub_structural_dupes.md`](hub_structural_dupes.md)。
+
 ### 3.1 精确重复（归一化 token 全等）
 
 ```

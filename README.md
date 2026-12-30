@@ -304,6 +304,7 @@ powershell -File tests\run.ps1 -TempRedirect
 | **Hub 库分层与逐模块审计** | [`docs/hub_audit.md`](docs/hub_audit.md) |
 | **Hub 逐模块审计附录（381 模块）** | [`docs/hub_audit_modules.md`](docs/hub_audit_modules.md) |
 | **Hub 可达性台账（60 条处置建议）** | [`docs/hub_reachability.md`](docs/hub_reachability.md) |
+| **Hub 结构重复清单** | [`docs/hub_structural_dupes.md`](docs/hub_structural_dupes.md) |
 | agent 技能索引（审计/扩展/进化） | [`docs/agent_skills.md`](docs/agent_skills.md) |
 
 ---
