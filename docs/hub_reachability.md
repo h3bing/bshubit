@@ -8,7 +8,7 @@
 
 | 可达性 | 模块 | 行数 | 含义 |
 |---|---:|---:|---|
-| used | 303 | 206,955 | 至少被一个生产模块 import |
+| used | 303 | 206,920 | 至少被一个生产模块 import |
 | entry | 18 | 9,363 | Makefile/MCP 主件 + 门禁/文档入口 |
 | test-only | 59 | 18,671 | 只被 `tests/**/*.bs` import |
 | orphan | 0 | 0 | 生产、测试都不 import |

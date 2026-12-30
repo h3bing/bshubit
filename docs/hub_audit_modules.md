@@ -13,7 +13,7 @@
 | 11 | `L1-base/hub_ptr.bs` | L1-base | 143 | 28 | used | 8/8 | N | 0 | 27 | 0/0 | 7 | 无@score |
 | 12 | `L1-base/hub_ref.bs` | L1-base | 132 | 12 | used | 8/8 | N | 8 | 12 | 0/3 | 17 | 无@score 零引用67% |
 | 13 | `L1-base/hub_slot.bs` | L1-base | 38 | 6 | used | 8/8 | N | 6 | 6 | 0/4 | 3 | 无@score 零引用100% |
-| 14 | `L1-base/hub_text.bs` | L1-base | 930 | 47 | used | 8/8 | Y | 20 | 29 | 1/6 | 68 |  |
+| 14 | `L1-base/hub_text.bs` | L1-base | 930 | 47 | used | 8/8 | Y | 20 | 29 | 0/5 | 68 |  |
 | 15 | `L1-base/hub_value.bs` | L1-base | 220 | 19 | used | 8/8 | N | 15 | 3 | 0/0 | 22 | 无@score 零引用79% |
 | 16 | `L2-structure/hub_array.bs` | L2-structure | 177 | 16 | test-only | 8/8 | N | 12 | 2 | 0/0 | 15 | 无@score 零引用75% |
 | 17 | `L2-structure/hub_buffer.bs` | L2-structure | 105 | 8 | used | 8/8 | N | 4 | 3 | 0/1 | 15 | 无@score 零引用50% |
@@ -26,7 +26,7 @@
 | 24 | `L2-structure/hub_ir.bs` | L2-structure | 1205 | 82 | used | 8/8 | N | 7 | 79 | 0/4 | 58 | 无@score |
 | 25 | `L2-structure/hub_list.bs` | L2-structure | 290 | 23 | test-only | 8/8 | N | 18 | 17 | 0/4 | 24 | 无@score 零引用78% |
 | 26 | `L2-structure/hub_map.bs` | L2-structure | 329 | 20 | used | 8/8 | N | 3 | 19 | 0/1 | 29 | 无@score TODO1 |
-| 27 | `L2-structure/hub_path.bs` | L2-structure | 453 | 21 | used | 8/8 | Y | 6 | 16 | 1/2 | 74 |  |
+| 27 | `L2-structure/hub_path.bs` | L2-structure | 453 | 21 | used | 8/8 | Y | 6 | 16 | 0/1 | 74 |  |
 | 28 | `L2-structure/hub_set.bs` | L2-structure | 113 | 14 | test-only | 8/8 | N | 7 | 4 | 0/1 | 13 | 无@score TODO1 零引用50% |
 | 29 | `L2-structure/hub_slice.bs` | L2-structure | 591 | 37 | used | 8/8 | Y | 13 | 15 | 0/3 | 47 |  |
 | 30 | `L2-structure/hub_stack.bs` | L2-structure | 68 | 8 | test-only | 8/8 | N | 7 | 3 | 0/0 | 8 | 无@score 零引用88% |
@@ -143,7 +143,7 @@
 | 141 | `L4-domain/compiler/parser.bs` | L4-domain/compiler | 74 | 3 | entry | 7/8 | N | 1 | 2 | 0/0 | 34 | 头注-complexity 无@score |
 | 142 | `L4-domain/compiler/parsercore.bs` | L4-domain/compiler | 2272 | 112 | used | 7/8 | N | 4 | 55 | 0/2 | 122 | 头注-complexity 无@score TODO2 大文件 |
 | 143 | `L4-domain/compiler/sema.bs` | L4-domain/compiler | 14 | 1 | entry | 7/8 | N | 1 | 0 | 0/0 | 2 | 头注-complexity 无@score 零引用100% |
-| 144 | `L4-domain/compiler/semacore.bs` | L4-domain/compiler | 4449 | 126 | used | 6/8 | N | 8 | 76 | 0/7 | 900 | 头注-usage,complexity 无@score 大文件 长函数900 |
+| 144 | `L4-domain/compiler/semacore.bs` | L4-domain/compiler | 4436 | 125 | used | 6/8 | N | 8 | 76 | 0/6 | 900 | 头注-usage,complexity 无@score 大文件 长函数900 |
 | 145 | `L4-domain/compression/hub_bzip2.bs` | L4-domain/compression | 639 | 5 | used | 8/8 | N | 2 | 4 | 0/0 | 507 | 无@score 长函数507 |
 | 146 | `L4-domain/compression/hub_bzip2_enc.bs` | L4-domain/compression | 487 | 9 | used | 8/8 | N | 1 | 5 | 0/0 | 267 | 无@score |
 | 147 | `L4-domain/compression/hub_gzip.bs` | L4-domain/compression | 258 | 7 | test-only | 8/8 | N | 2 | 5 | 0/2 | 51 | 无@score |
@@ -167,7 +167,7 @@
 | 165 | `L4-domain/crypto/hub_sha2.bs` | L4-domain/crypto | 538 | 23 | used | 8/8 | N | 0 | 19 | 0/1 | 54 | 无@score |
 | 166 | `L4-domain/crypto/hub_tls_session.bs` | L4-domain/crypto | 62 | 2 | used | 8/8 | N | 2 | 1 | 0/0 | 13 | 无@score 零引用100% |
 | 167 | `L4-domain/crypto/hub_trust.bs` | L4-domain/crypto | 569 | 25 | used | 8/8 | N | 2 | 23 | 1/3 | 84 | 无@score |
-| 168 | `L4-domain/crypto/hub_x509.bs` | L4-domain/crypto | 603 | 11 | used | 8/8 | N | 1 | 10 | 1/1 | 207 | 无@score |
+| 168 | `L4-domain/crypto/hub_x509.bs` | L4-domain/crypto | 593 | 10 | used | 8/8 | N | 1 | 10 | 0/0 | 207 | 无@score |
 | 169 | `L4-domain/crypto/sha1.bs` | L4-domain/crypto | 133 | 1 | used | 8/8 | N | 0 | 1 | 0/0 | 120 | 无@score |
 | 170 | `L4-domain/crypto/tls13_certverify.bs` | L4-domain/crypto | 294 | 9 | used | 8/8 | N | 1 | 9 | 0/0 | 52 | 无@score |
 | 171 | `L4-domain/crypto/tls13_clientauth.bs` | L4-domain/crypto | 184 | 5 | test-only | 7/8 | N | 3 | 5 | 0/0 | 60 | 头注-usage 无@score 零引用60% |
@@ -268,7 +268,7 @@
 | 266 | `L4-domain/system/hub_datetime.bs` | L4-domain/system | 69 | 10 | used | 8/8 | N | 9 | 2 | 0/0 | 9 | 无@score 零引用90% |
 | 267 | `L4-domain/system/hub_file.bs` | L4-domain/system | 235 | 15 | used | 8/8 | N | 6 | 12 | 0/1 | 35 | 无@score |
 | 268 | `L4-domain/system/hub_linebuf.bs` | L4-domain/system | 118 | 7 | used | 8/8 | N | 1 | 7 | 0/1 | 32 | 无@score |
-| 269 | `L4-domain/system/hub_process.bs` | L4-domain/system | 546 | 20 | used | 8/8 | N | 7 | 15 | 1/1 | 91 | 无@score |
+| 269 | `L4-domain/system/hub_process.bs` | L4-domain/system | 534 | 19 | used | 8/8 | N | 7 | 14 | 0/0 | 91 | 无@score |
 | 270 | `L4-domain/system/hub_thread.bs` | L4-domain/system | 102 | 13 | used | 8/8 | N | 2 | 13 | 0/0 | 21 | 无@score |
 | 271 | `L5-pipe/compile_pipe.bs` | L5-pipe | 534 | 25 | used | 8/8 | N | 1 | 20 | 0/1 | 38 | 无@score |
 | 272 | `L5-pipe/doc_pipe.bs` | L5-pipe | 446 | 18 | used | 8/8 | Y | 9 | 12 | 0/1 | 52 | 零引用50% |
