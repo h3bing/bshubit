@@ -68,6 +68,16 @@ run "L4-domain/codec/document/html.bs" html_roundtrip 3500 || fail=1
 run "L4-domain/codec/document/markdown.bs" markdown_inline 2000 || fail=1
 run "L4-domain/codec/barcode/qr.bs" qr 8000 || fail=1
 run "L4-domain/font/hub_font_bake.bs" font_bake 3000 || fail=1
+run "L4-domain/codec/document/json.bs" json_kv_min 1800 || fail=1
+run "L4-domain/codec/document/csv.bs" fmt_csv 1500 || fail=1
+run "L4-domain/codec/document/ini.bs" fmt_ini 1500 || fail=1
+run "L2-structure/hub_flatbuf.bs" flatbuf 1200 || fail=1
+run "L4-domain/media/hub_gfx.bs" gfx_curves 1500 || fail=1
+run "L4-domain/gui/hub_font_color.bs" hub_font_color 2200 || fail=1
+run "L4-domain/media/hub_audio.bs" audio 1200 || fail=1
+run "L4-domain/media/hub_color.bs" color_pack_flow 800 || fail=1
+run "L2-structure/hub_fmt.bs" json_escape 8000 || fail=1
+# 同案覆盖（不重复跑）：L4-domain/media/hub_gpath.bs -> gfx_curves
 # 同案覆盖（不重复跑，只为 module_score 留下基准证据）：
 #   L1-base/hub_deflate_enc.bs  -> deflate_roundtrip
 #   L1-base/hub_lz4.bs -> lz4_bzip2_roundtrip
