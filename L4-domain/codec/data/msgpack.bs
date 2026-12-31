@@ -79,13 +79,24 @@ fn mp_bytes(n: I32) -> Ptr:
     MP_POS = MP_POS + n
     return buf
 
+# 读 n 字节为 TEXT，并把缓冲所有权移交 arena 文本池（旧 ir_text 不接管 → 每值泄漏）
+fn mp_text_owned(a: Ptr, n: I32) -> U64:
+    let p: Ptr = mp_bytes(n)
+    return ir_text_take(a, p)
+
 # ----------------------------------------------------------------
 # 一、值解码：直接产出 IR 句柄；游标失步或未知类型置 MP_FAIL
 # ----------------------------------------------------------------
 
-fn mp_dec_value(a: Ptr) -> U64:
+# 嵌套容器递归上限：旧实现 map/array/value 互递归无深度界，数万层即栈耗尽
+const MP_MAX_DEPTH: I32 = 256
+
+fn mp_dec_value(a: Ptr, depth: I32) -> U64:
     let b: I32 = mp_u8()
     when MP_FAIL == 1:
+        return 0 as U64
+    when depth > MP_MAX_DEPTH:
+        MP_FAIL = 1 as U8
         return 0 as U64
     # 正固定整数 0x00~0x7f / 负固定整数 0xe0~0xff
     when b >= 0 && b <= 127:
@@ -94,11 +105,11 @@ fn mp_dec_value(a: Ptr) -> U64:
         return ir_int(a, (b - 256) as I64)
     # fixmap 0x80~0x8f / fixarray 0x90~0x9f / fixstr 0xa0~0xbf
     when b >= 128 && b <= 143:
-        return mp_dec_map(a, b - 128)
+        return mp_dec_map(a, b - 128, depth)
     when b >= 144 && b <= 159:
-        return mp_dec_array(a, b - 144)
+        return mp_dec_array(a, b - 144, depth)
     when b >= 160 && b <= 191:
-        return ir_text(a, mp_bytes(b - 160))
+        return mp_text_owned(a, b - 160)
     when b == 0xc0:
         return ir_null(a)
     when b == 0xc2:
@@ -108,13 +119,13 @@ fn mp_dec_value(a: Ptr) -> U64:
     # bin8/bin16/bin32 → RAW（长度语义携带任意字节含 NUL）
     when b == 0xc4:
         let n8: I32 = mp_u8()
-        return ir_raw_bytes(a, mp_bytes(n8), n8 as U32)
+        return hub_ir_raw_owned(a, mp_bytes(n8), n8)
     when b == 0xc5:
         let n16: I32 = mp_u16()
-        return ir_raw_bytes(a, mp_bytes(n16), n16 as U32)
+        return hub_ir_raw_owned(a, mp_bytes(n16), n16)
     when b == 0xc6:
         let n32: I32 = mp_u32()
-        return ir_raw_bytes(a, mp_bytes(n32), n32 as U32)
+        return hub_ir_raw_owned(a, mp_bytes(n32), n32)
     # float32：位型转 F32 后数值拓宽（旧版经 I64 截断的缺陷由 IR FLOAT kind 结构性消除）
     when b == 0xca:
         let raw: U32 = mp_u32() as U32
@@ -157,27 +168,27 @@ fn mp_dec_value(a: Ptr) -> U64:
         return ir_int(a, mp_u64acc() as I64)
     # str8/str16/str32
     when b == 0xd9:
-        return ir_text(a, mp_bytes(mp_u8()))
+        return mp_text_owned(a, mp_u8())
     when b == 0xda:
-        return ir_text(a, mp_bytes(mp_u16()))
+        return mp_text_owned(a, mp_u16())
     when b == 0xdb:
-        return ir_text(a, mp_bytes(mp_u32()))
+        return mp_text_owned(a, mp_u32())
     # 数组 16/32 位长度头
     when b == 0xdc:
-        return mp_dec_array(a, mp_u16())
+        return mp_dec_array(a, mp_u16(), depth)
     when b == 0xdd:
-        return mp_dec_array(a, mp_u32())
+        return mp_dec_array(a, mp_u32(), depth)
     # 映射 16/32 位长度头
     when b == 0xde:
-        return mp_dec_map(a, mp_u16())
+        return mp_dec_map(a, mp_u16(), depth)
     when b == 0xdf:
-        return mp_dec_map(a, mp_u32())
+        return mp_dec_map(a, mp_u32(), depth)
     # ext 与其余未知类型：载荷宽度不识别，续读必失步——判失败
     MP_FAIL = 1 as U8
     return 0 as U64
 
 # 映射解码：n 为键值对数 → MAP 子链（PAIR 按到达序）
-fn mp_dec_map(a: Ptr, n: I32) -> U64:
+fn mp_dec_map(a: Ptr, n: I32, depth: I32) -> U64:
     # 负的**元素数**是「装不下」，不是「零个元素」—— 而 `i >= n` 在 n<0 时立刻成立，
     # 于是这一格若不判，一份声明 21 亿个元素的文档会解成一张**空表**且 rc=0
     when n < 0:
@@ -188,9 +199,9 @@ fn mp_dec_map(a: Ptr, n: I32) -> U64:
     loop:
         when i >= n:
             break
-        let kh: U64 = mp_dec_value(a)
-        let key: Ptr = hub_ir_key_text(a, kh)
-        let vh: U64 = mp_dec_value(a)
+        let kh: U64 = mp_dec_value(a, depth + 1)
+        let key: Ptr = hub_ir_key_ptr(a, kh)
+        let vh: U64 = mp_dec_value(a, depth + 1)
         when MP_FAIL == 1:
             return 0 as U64
         let pr: U64 = ir_pair(a, key, vh)
@@ -199,7 +210,7 @@ fn mp_dec_map(a: Ptr, n: I32) -> U64:
     return m
 
 # 数组解码：n 为元素数 → SEQ 子链
-fn mp_dec_array(a: Ptr, n: I32) -> U64:
+fn mp_dec_array(a: Ptr, n: I32, depth: I32) -> U64:
     # 与 `mp_dec_map` 同一格：负的元素数 = 装不下，不是零个元素
     when n < 0:
         MP_FAIL = 1 as U8
@@ -209,7 +220,7 @@ fn mp_dec_array(a: Ptr, n: I32) -> U64:
     loop:
         when i >= n:
             break
-        let vh: U64 = mp_dec_value(a)
+        let vh: U64 = mp_dec_value(a, depth + 1)
         when MP_FAIL == 1:
             return 0 as U64
         ir_append_child(a, s, vh)
@@ -226,7 +237,7 @@ fn msgpack_decode(data: Ptr, n: I32) -> Ptr:
     MP_LEN = n
     MP_FAIL = 0 as U8
     let a: Ptr = ir_arena_create(64)
-    let root: U64 = mp_dec_value(a)
+    let root: U64 = mp_dec_value(a, 0)
     when MP_FAIL == 1 || root == 0 as U64 || ir_kind(a, root) != IR_KIND_MAP:
         ir_arena_free(a)
         return 0 as Ptr

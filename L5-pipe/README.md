@@ -1,5 +1,7 @@
 # L5-pipe — 管道层
 
+> 最新逐模块读数见 [`docs/hub_audit_modules.md`](../docs/hub_audit_modules.md)（自动生成）。
+
 > 层级：L5（管道层）
 > 职责：为上层提供统一的支柱管道，把「格式 × 协议 × 渲染目标 × 编译阶段」收敛为注册表分派的单一接口
 > 当前载体：三支柱 `doc_pipe.bs`（文档）、`net_pipe.bs`（连接）、`render_pipe.bs`（渲染）+ 工具链两根 `compile_pipe.bs`（编译）、`lsp_pipe.bs`（语言服务）+ 文档出图 `renderdocpipe.bs`（2026-12-01 新增：文档 IR → 无限画布位图 → 图片字节；DOC 根走块级排版，mermaid 根走流程图布局，其余任意 IR 根按缩进树展开，2026-12-18）

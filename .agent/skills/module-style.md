@@ -16,7 +16,7 @@ allowed_tools: read,write,edit,compile,bash,api_lookup,api_detail
 # ================================================================
 ```
 头注是给模型读的：`@description` 写清「不做什么」，`@ai_keywords` 决定 `api_lookup` 能不能搜到。
-`@score` 是四维评分（文档/功能/性能/测试），rubric 与信任档见 [`docs/module_score.md`](../docs/module_score.md)；
+`@score` 是四维评分（文档/功能/性能/测试），rubric 与信任档见 [`docs/module_score.md`](../../docs/module_score.md)；
 未评分的模块按 C 处理，不进"可信任"名单。
 
 ## 一行一条表达式

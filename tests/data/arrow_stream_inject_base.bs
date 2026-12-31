@@ -122,6 +122,10 @@ fn arrow_read_schema(d: Ptr, fb_at: I32, mlen: I32, names: Ptr, types: Ptr, chil
         when npos <= 0: return -7
         let nm: Ptr = fb_string_dup(b, mlen, npos)
         when nm == 0 as Ptr: return -8
+        # 多 Schema 帧时释放旧列名副本，避免覆盖泄漏
+        let old_nm: Ptr = ptr_read_ptr(ptr_add(names, i * 8 as I32))
+        when old_nm != 0 as Ptr:
+            ptr_free(old_nm)
         ptr_write_ptr(ptr_add(names, i * 8 as I32), nm)
         let tpos: I32 = fb_field(b, mlen, fp, 2)        # Field.type_type（槽2）
         let tt: I32 = 0
@@ -207,8 +211,12 @@ fn arrow_read_schema(d: Ptr, fb_at: I32, mlen: I32, names: Ptr, types: Ptr, chil
 # ================================================================
 # validity bitmap 第 row 位；**按位取字节**，不能整字节比（尾部有填充）。
 fn arrow_valid_at(d: Ptr, n: I32, at: I32, row: I32) -> Bool:
-    when at < 0 || at >= n: return false
-    let byte: I32 = ptr_read_u8(ptr_add(d, at + row / 8)) as I32
+    when at < 0 || at >= n || row < 0: return false
+    let bi: I32 = row / 8
+    # 旧代码只验 at 基址：rows 被改大后 at+row/8 越过缓冲尾（valgrind 实锤
+    # 0 bytes after 329B block）。用减法验位图字节仍在输入缓冲内，防加法绕回。
+    when bi > n - 1 - at: return false
+    let byte: I32 = ptr_read_u8(ptr_add(d, at + bi)) as I32
     return (byte >> (row % 8) & 1) == 1
 
 # 单列定长元素宽度（字节）。bool 位宽按 Arrow 规范单独处理，这里返回字节宽。
@@ -262,11 +270,18 @@ fn arrow_absorb_batch(a: Ptr, d: Ptr, n: I32, body_at: I32, blen: I32, rows: I32
             dt_off = ptr_read_i32(ptr_add(bbuf, (bi * 8) as I32))
             dt_len = ptr_read_i32(ptr_add(bbuf, (bi * 8 + 4) as I32))
             bi = bi + 1
-        when vb_off < 0: return false
-        when is_varlen == false && dt_off < 0: return false
+        when vb_off < 0 || vb_len < 0: return false
+        when is_varlen == false && (dt_off < 0 || dt_len < 0): return false
+        # buffer 偏移/长度须落在 body 内（减法验界，替代可 I32 绕回的 vals+dt_len>end）
+        when vb_off > blen || vb_len > blen - vb_off: return false
+        when is_varlen == false && (dt_off > blen || dt_len > blen - dt_off): return false
+        # validity 位图位数须覆盖行数（vb_len=0 = 无位图）；旧代码不校验，
+        # rows 被改大后 arrow_valid_at 按 row/8 越界读。
+        when vb_len > 0 && vb_len * 8 < rows: return false
+        # BOOL 的 values 同样按位打包，位数须覆盖 rows
+        when tt == ARROW_T_BOOL && dt_len * 8 < rows: return false
         let vbm: I32 = body_at + vb_off
         let vals: I32 = body_at + dt_off
-        when is_varlen == false && vals + dt_len > end: return false
         let seq: I64 = ptr_read_i64(ptr_add(colseq, ci * 8 as I32))
         let acc: U64 = 0
         when seq == 0:
@@ -714,6 +729,15 @@ fn arrow_stream_decode(data: Ptr, n: I32) -> Ptr:
 
     when bad == true:
         ir_arena_free(a)
+        # Schema 中途失败时 names[0..i) 已写入堆副本：必须先逐个释放再放数组（P3-2）
+        let bi: I32 = 0
+        loop:
+            when bi >= AR_MAX_COL:
+                break
+            let np: Ptr = ptr_read_ptr(ptr_add(names, bi * 8 as I32))
+            when np != 0 as Ptr:
+                ptr_free(np)
+            bi = bi + 1
         ptr_free(names)
         ptr_free(types)
         ptr_free(child_types)

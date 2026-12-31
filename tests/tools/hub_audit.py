@@ -227,7 +227,7 @@ def entry_modules():
     mcp_dir = os.path.join(ROOT, "L6-app", "agent", "mcp")
     if os.path.isdir(mcp_dir):
         for fn in os.listdir(mcp_dir):
-            if re.match(r"^(sdf|audio|image|video|gui|gis|bin|doc)mcp\.bs$", fn):
+            if re.match(r"^(sdf|audio|image|video|gui|gis|bin|doc|cad)mcp\.bs$", fn):
                 out.add("L6-app/agent/mcp/" + fn)
     return out
 

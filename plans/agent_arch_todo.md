@@ -1201,4 +1201,3 @@ bash tests/all_gates.sh
 - `L6-app/agent/tools/tool_task.bs`（task 工具）
 - `plans/subagents.md`（子代理历史设计）
 - `plans/mcp_integration.md`（MCP 历史设计）
-- `plans/agent_superagent_todo.md`（T13/T14 路由与失败统计）

@@ -81,8 +81,11 @@ fn b_f64le() -> F64:
     hub_free(raw)
     return v
 
-# 键名长度上限：BSON 规范规定 cstring 键至多 255 字节（含结尾 0 → 至多 254 个字符）
+# BSON 键名长度上限：BSON 规范规定 cstring 键至多 255 字节（含结尾 0 → 至多 254 个字符）
 const B_KEY_MAX = 255
+
+# 嵌套文档/数组递归上限（旧 body↔container 互递归无界，数万层栈耗尽）
+const BSON_MAX_DEPTH: I32 = 256
 
 # 读 C 字符串（到 0 为止，含结尾 0 消耗）
 #
@@ -123,13 +126,16 @@ fn b_cstring() -> Ptr:
 
 fn b_emit(a: Ptr, parent: U64, name: Ptr, is_array: U8, v: U64):
     when is_array == 1:
+        # 数组元素的 cstring 键名不进 IR（数组按序号），缓冲立即释放，否则每元素漏一块
         ir_append_child(a, parent, v)
+        hub_free(name)
     else:
-        let pr: U64 = ir_pair(a, name, v)
+        # ir_pair_owned 接管 name（旧 ir_pair 不接管，256B 键缓冲每元素泄漏）
+        let pr: U64 = ir_pair_owned(a, name, v)
         ir_append_child(a, parent, pr)
     return
 
-fn b_parse_body(a: Ptr, parent: U64, is_array: U8):
+fn b_parse_body(a: Ptr, parent: U64, is_array: U8, depth: I32):
     loop:
         when B_FAIL == 1:
             return
@@ -143,12 +149,15 @@ fn b_parse_body(a: Ptr, parent: U64, is_array: U8):
             v = ir_float(a, b_f64le())
         else when t == BSON_TYPE_STRING:
             let n: I32 = b_i32le()
-            v = ir_text(a, b_raw(n))
+            # b_raw 缓冲所有权移交 arena（ir_text_take 登记文本池）
+            v = ir_text_take(a, b_raw(n))
         else when t == BSON_TYPE_DOC || t == BSON_TYPE_ARRAY:
-            v = b_parse_container(a, t)
+            v = b_parse_container(a, t, depth + 1)
         else when t == BSON_TYPE_BIN:
             let bn: I32 = b_i32le()
-            v = ir_raw_bytes(a, b_raw(bn), bn as U32)
+            let bp: Ptr = b_raw(bn)
+            ir_take_ownership(a, bp)
+            v = ir_raw_bytes(a, bp, bn as U32)
         else when t == BSON_TYPE_BOOL:
             v = ir_bool(a, b_u8() != 0)
         else when t == BSON_TYPE_NULL:
@@ -159,6 +168,7 @@ fn b_parse_body(a: Ptr, parent: U64, is_array: U8):
             v = ir_int(a, b_i64le())
         else:
             # 未知元素类型：值不可定位，续读必失步——判失败而非硬解
+            hub_free(name)
             B_FAIL = 1 as U8
             return
         b_emit(a, parent, name, is_array, v)
@@ -166,7 +176,10 @@ fn b_parse_body(a: Ptr, parent: U64, is_array: U8):
 
 # 解析容器（doc → MAP / array → SEQ）：先读总长度前缀，再解析元素体
 # （parse_body 消耗 0x00 终止符）
-fn b_parse_container(a: Ptr, t: I32) -> U64:
+fn b_parse_container(a: Ptr, t: I32, depth: I32) -> U64:
+    when depth > BSON_MAX_DEPTH:
+        B_FAIL = 1 as U8
+        return 0 as U64
     let total: I32 = b_i32le()
     # 与 `b_raw` **看起来**同形，实际**不是同一个病**（这一条改判过，记在这里）：
     # `B_POS + total - 5` **绕不回来** —— `total` 至多 2^31-1，减去 5 之后
@@ -187,7 +200,7 @@ fn b_parse_container(a: Ptr, t: I32) -> U64:
     else:
         sub = ir_seq(a)
         arr_mode = 1 as U8
-    b_parse_body(a, sub, arr_mode)
+    b_parse_body(a, sub, arr_mode, depth)
     when B_FAIL == 1:
         return 0 as U64
     return sub
@@ -202,7 +215,7 @@ fn bson_decode(data: Ptr, n: I32) -> Ptr:
     B_LEN = n
     B_FAIL = 0 as U8
     let a: Ptr = ir_arena_create(64)
-    let root: U64 = b_parse_container(a, BSON_TYPE_DOC)
+    let root: U64 = b_parse_container(a, BSON_TYPE_DOC, 0)
     when B_FAIL == 1 || root == 0 as U64:
         ir_arena_free(a)
         return 0 as Ptr

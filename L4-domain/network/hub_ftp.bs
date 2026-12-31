@@ -79,6 +79,21 @@ fn hub_ftp_send_line(conn: Ptr, cmd: string) -> Bool:
     ptr_free(line)
     return ok
 
+# 命令参数安全检查（NT：路径/用户名/密码/类型里的 CR/LF 会注入额外 FTP 命令）。
+# 允许任意可打印 UTF-8 字节，仅拒绝 CR、LF、NUL 这些行终止/截断字符。
+fn hub_ftp_arg_bad(s: Ptr) -> Bool:
+    when s == null: return true
+    let n: I32 = hub_bytes(s)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let c: U8 = ptr_read_u8(ptr_add(s, i))
+        when c == 13 || c == 10 || c == 0:
+            return true
+        i = i + 1
+    return false
+
 # 确保 control TLS 读缓冲有未消费字节
 fn hub_ftp_tls_fill(conn: Ptr) -> Bool:
     # 原实现与另四份**语义相同**，但有两处自己的形状：tls 由本函数自读
@@ -237,6 +252,7 @@ fn hub_ftp_send_cmd(conn: Ptr, cmd: string) -> Bool:
 # --------------------------------------------------------
 fn hub_ftp_user(conn: Ptr, user: string) -> Bool:
     when conn == null: return false
+    when hub_ftp_arg_bad(user): return false
     # 命令拼接复用 L1 文本模块；行发送复用网络公共层（自动追加 CRLF）
     let cmd: Ptr = hub_text_cat2("USER ", user)
     when cmd == null: return false
@@ -251,6 +267,7 @@ fn hub_ftp_user(conn: Ptr, user: string) -> Bool:
 # --------------------------------------------------------
 fn hub_ftp_pass(conn: Ptr, pass: string) -> Bool:
     when conn == null: return false
+    when hub_ftp_arg_bad(pass): return false
     # 命令拼接复用 L1 文本模块；行发送复用网络公共层（自动追加 CRLF）
     let cmd: Ptr = hub_text_cat2("PASS ", pass)
     when cmd == null: return false
@@ -310,6 +327,7 @@ fn hub_ftp_pwd(conn: Ptr) -> Ptr:
 fn hub_ftp_cwd(conn: Ptr, path: string) -> Bool:
     when conn == null: return false
     when ptr_read_bool(ptr_add(conn, 53 as I32)) == false: return false
+    when hub_ftp_arg_bad(path): return false
     let path_len: I32 = hub_bytes(path)
     let cmd: Ptr = ptr_alloc((path_len + 7) as U64)
     when cmd == null: return false
@@ -329,6 +347,7 @@ fn hub_ftp_cwd(conn: Ptr, path: string) -> Bool:
 fn hub_ftp_type(conn: Ptr, type_code: string) -> Bool:
     when conn == null: return false
     when ptr_read_bool(ptr_add(conn, 53 as I32)) == false: return false
+    when hub_ftp_arg_bad(type_code): return false
     let tc_len: I32 = hub_bytes(type_code)
     let cmd: Ptr = ptr_alloc((tc_len + 8) as U64)
     when cmd == null: return false
@@ -369,12 +388,11 @@ fn hub_ftp_pasv(conn: Ptr) -> Bool:
             break
         i = i + 1
     when start < 0 || end < 0 || end <= start: return false
-    # Parse comma-separated values
-    let addr_buf: Ptr = ptr_alloc(32 as U64)
-    when addr_buf == null: return false
-    let addr_pos: I32 = 0
+    # Parse comma-separated values. 严格校验每段是十进制 0..255：
+    # 旧实现 num 可 I32 溢出，且 host_str 仅 32B 会被超长数字写爆（NT P2-5）。
     let comma_count: I32 = 0
     let num: I32 = 0
+    let digits: I32 = 0
     let h1: I32 = 0
     let h2: I32 = 0
     let h3: I32 = 0
@@ -386,43 +404,82 @@ fn hub_ftp_pasv(conn: Ptr) -> Bool:
         when i >= end: break
         let c: U8 = ptr_read_u8(ptr_add(buf, i as I32))
         when c == 44:  # ','
+            when digits <= 0 || num > 255: return false
             when comma_count == 0: h1 = num
             else when comma_count == 1: h2 = num
             else when comma_count == 2: h3 = num
             else when comma_count == 3: h4 = num
             else when comma_count == 4: p1 = num
+            else: return false
             comma_count = comma_count + 1
             num = 0
+            digits = 0
         else when c >= 48 && c <= 57:
+            # 合法八位组最多 3 位；边读边拒超 255，杜绝 num 溢出。
+            digits = digits + 1
+            when digits > 3: return false
             num = num * 10 + (c - 48) as I32
+            when num > 255: return false
+        else:
+            return false
         i = i + 1
+    when comma_count != 5 || digits <= 0 || num > 255: return false
     p2 = num
-    # Store PASV info
-    ptr_write_i32(ptr_add(conn, 68 as I32), p1 * 256 + p2)
-    # Build host string
+    # Store PASV info（端口 1..65535）
+    let pasv_port: I32 = p1 * 256 + p2
+    when pasv_port <= 0 || pasv_port > 65535: return false
+    # Build host string：四段 0..255 的十进制最长 15 + NUL = 16B，32B 足够。
     let host_str: Ptr = ptr_alloc(32 as U64)
     when host_str == null:
-        ptr_free(addr_buf)
         return false
-    let h1s: Ptr = hub_string(h1 as I32)
-    let h2s: Ptr = hub_string(h2 as I32)
-    let h3s: Ptr = hub_string(h3 as I32)
-    let h4s: Ptr = hub_string(h4 as I32)
-    ptr_memcpy(host_str, h1s, hub_bytes(h1s) as U64)
-    ptr_write_u8(ptr_add(host_str, hub_bytes(h1s) as I32), 46)  # '.'
-    ptr_memcpy(ptr_add(host_str,  (hub_bytes(h1s) + 1) as I32), h2s, hub_bytes(h2s) as U64)
-    ptr_write_u8(ptr_add(host_str,  (hub_bytes(h1s) + 1 + hub_bytes(h2s)) as I32), 46)
-    ptr_memcpy(ptr_add(host_str,  (hub_bytes(h1s) + 1 + hub_bytes(h2s) + 1) as I32), h3s, hub_bytes(h3s) as U64)
-    ptr_write_u8(ptr_add(host_str,  (hub_bytes(h1s) + 1 + hub_bytes(h2s) + 1 + hub_bytes(h3s)) as I32), 46)
-    ptr_memcpy(ptr_add(host_str,  (hub_bytes(h1s) + 1 + hub_bytes(h2s) + 1 + hub_bytes(h3s) + 1) as I32), h4s, hub_bytes(h4s) as U64)
-    let total_len: I32 = hub_bytes(h1s) + 1 + hub_bytes(h2s) + 1 + hub_bytes(h3s) + 1 + hub_bytes(h4s)
-    ptr_write_u8(ptr_add(host_str, total_len as I32), 0)
+    let h1s: Ptr = hub_format("%d" as Ptr, h1) as Ptr
+    let h2s: Ptr = hub_format("%d" as Ptr, h2) as Ptr
+    let h3s: Ptr = hub_format("%d" as Ptr, h3) as Ptr
+    let h4s: Ptr = hub_format("%d" as Ptr, h4) as Ptr
+    when h1s == null || h2s == null || h3s == null || h4s == null:
+        when h1s != null: ptr_free(h1s)
+        when h2s != null: ptr_free(h2s)
+        when h3s != null: ptr_free(h3s)
+        when h4s != null: ptr_free(h4s)
+        ptr_free(host_str)
+        return false
+    let l1: I32 = hub_bytes(h1s)
+    let l2: I32 = hub_bytes(h2s)
+    let l3: I32 = hub_bytes(h3s)
+    let l4: I32 = hub_bytes(h4s)
+    let total_len: I32 = l1 + 1 + l2 + 1 + l3 + 1 + l4
+    when total_len > 31:
+        ptr_free(h1s)
+        ptr_free(h2s)
+        ptr_free(h3s)
+        ptr_free(h4s)
+        ptr_free(host_str)
+        return false
+    let hp: I32 = 0
+    ptr_memcpy(ptr_add(host_str, hp), h1s, l1 as U64)
+    hp = hp + l1
+    ptr_write_u8(ptr_add(host_str, hp), 46)
+    hp = hp + 1
+    ptr_memcpy(ptr_add(host_str, hp), h2s, l2 as U64)
+    hp = hp + l2
+    ptr_write_u8(ptr_add(host_str, hp), 46)
+    hp = hp + 1
+    ptr_memcpy(ptr_add(host_str, hp), h3s, l3 as U64)
+    hp = hp + l3
+    ptr_write_u8(ptr_add(host_str, hp), 46)
+    hp = hp + 1
+    ptr_memcpy(ptr_add(host_str, hp), h4s, l4 as U64)
+    hp = hp + l4
+    ptr_write_u8(ptr_add(host_str, hp), 0)
     ptr_free(h1s)
     ptr_free(h2s)
     ptr_free(h3s)
     ptr_free(h4s)
+    let old_host: Ptr = ptr_read_ptr(ptr_add(conn, 72 as I32))
+    when old_host != null:
+        ptr_free(old_host)
+    ptr_write_i32(ptr_add(conn, 68 as I32), pasv_port)
     ptr_write_ptr(ptr_add(conn, 72 as I32), host_str)
-    ptr_free(addr_buf)
     return true
 
 # --------------------------------------------------------
@@ -487,6 +544,9 @@ fn hub_ftp_close_data(conn: Ptr) -> Void:
 fn hub_ftp_list(conn: Ptr, path: string) -> Ptr:
     when conn == null: return null
     when ptr_read_bool(ptr_add(conn, 53 as I32)) == false: return null
+    # 先校验参数再进 PASV，避免拒绝输入时已消费一次数据连接
+    when path != null && hub_bytes(path) > 0:
+        when hub_ftp_arg_bad(path): return null
     # Enter passive mode
     when hub_ftp_pasv(conn) == false: return null
     # Send LIST command
@@ -529,6 +589,7 @@ fn hub_ftp_list(conn: Ptr, path: string) -> Ptr:
 fn hub_ftp_retr(conn: Ptr, path: string) -> Ptr:
     when conn == null: return null
     when ptr_read_bool(ptr_add(conn, 53 as I32)) == false: return null
+    when hub_ftp_arg_bad(path): return null
     # Set binary mode
     hub_ftp_type(conn, "I")
     # Enter passive mode
@@ -568,6 +629,7 @@ fn hub_ftp_retr(conn: Ptr, path: string) -> Ptr:
 fn hub_ftp_stor(conn: Ptr, path: string, data: Ptr, len: I32) -> Bool:
     when conn == null: return false
     when ptr_read_bool(ptr_add(conn, 53 as I32)) == false: return false
+    when hub_ftp_arg_bad(path): return false
     # Set binary mode
     hub_ftp_type(conn, "I")
     # Enter passive mode
@@ -600,6 +662,7 @@ fn hub_ftp_stor(conn: Ptr, path: string, data: Ptr, len: I32) -> Bool:
 fn hub_ftp_dele(conn: Ptr, path: string) -> Bool:
     when conn == null: return false
     when ptr_read_bool(ptr_add(conn, 53 as I32)) == false: return false
+    when hub_ftp_arg_bad(path): return false
     let path_len: I32 = hub_bytes(path)
     let cmd: Ptr = ptr_alloc((path_len + 8) as U64)
     when cmd == null: return false

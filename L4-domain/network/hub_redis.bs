@@ -196,7 +196,15 @@ fn hub_redis_read_line(c: Ptr, buf: Ptr, cap: I32) -> I32:
     let pos: I32 = 0
     loop:
         when pos >= cap - 1:
-            return -1
+            # 行超长：把本行剩余字节排空到 '\n'，避免残留污染连接上的下一条回复（NT P3-8）
+            let drained: I32 = 0
+            loop:
+                when drained >= 1048576:
+                    return -1
+                let db: I32 = hub_redis_getc(c)
+                when db < 0 || db == 10:
+                    return -1
+                drained = drained + 1
         let b: I32 = hub_redis_getc(c)
         when b < 0:
             when pos == 0:
@@ -293,9 +301,16 @@ fn hub_redis_reply_free(r: Ptr):
     ptr_free(r)
     return
 
-# 读一个完整回复（递归）。null = 对端断流或首字节不是合法 RESP 类型
-fn hub_redis_read_reply(c: Ptr) -> Ptr:
+# RESP 数组嵌套深度上限：线上数组可任意深，旧实现无界递归，实测 4 万层即
+# SIGSEGV（栈/每帧 4KiB 行缓冲）。超限按坏包回 null（调用方关闭连接）。
+const HUB_REDIS_MAX_DEPTH: I32 = 256
+
+# 读一个完整回复（递归）。null = 对端断流/首字节非法/嵌套超深。
+# depth 为当前数组嵌套深度（顶层 0）。
+fn hub_redis_read_reply_d(c: Ptr, depth: I32) -> Ptr:
     when c == null:
+        return null
+    when depth > HUB_REDIS_MAX_DEPTH:
         return null
     let t: I32 = hub_redis_getc(c)
     when t < 0:
@@ -382,10 +397,14 @@ fn hub_redis_read_reply(c: Ptr) -> Ptr:
                                 loop:
                                     when i >= cnt:
                                         break
-                                    let sub: Ptr = hub_redis_read_reply(c)
+                                    let sub: Ptr = hub_redis_read_reply_d(c, depth + 1)
                                     when sub == null:
+                                        # ★NT-06：旧代码直接 return null，r/items/已建
+                                        # 子回复全部泄漏（注释误以为“交回复释放”，但
+                                        # null 返回后调用方拿不到 r）。这里显式释放整棵。
+                                        hub_redis_reply_free(r)
                                         ptr_free(lbuf)
-                                        return null                # 已有 items 挂着，交回复释放
+                                        return null
                                     ptr_write_ptr(ptr_add(items, (i as I32) * 8), sub)
                                     i = i + 1
                     else:
@@ -394,6 +413,10 @@ fn hub_redis_read_reply(c: Ptr) -> Ptr:
                         return null
     ptr_free(lbuf)
     return r
+
+# 顶层入口：深度从 0 起。
+fn hub_redis_read_reply(c: Ptr) -> Ptr:
+    return hub_redis_read_reply_d(c, 0)
 
 # ---------------------------------------------------------------
 # 连接视图装配与连接
@@ -601,9 +624,12 @@ fn hub_redis_get(c: Ptr, key: Ptr, outbuf: Ptr, cap: I32) -> I32:
         return -2
     let bl: I32 = ptr_read_i32(ptr_add(r, 16))
     let txt: Ptr = ptr_read_ptr(ptr_add(r, 24))
-    when outbuf != null && cap > bl && txt != null:
+    when bl < 0 || outbuf == null || cap <= bl || (bl > 0 && txt == null):
+        hub_redis_reply_free(r)
+        return -1
+    when bl > 0:
         ptr_memcpy(outbuf, txt, bl as U64)
-        ptr_write_u8(ptr_add(outbuf, bl), 0 as U8)
+    ptr_write_u8(ptr_add(outbuf, bl), 0 as U8)
     hub_redis_reply_free(r)
     return bl
 
@@ -650,8 +676,11 @@ fn hub_redis_echo(c: Ptr, msg: Ptr, outbuf: Ptr, cap: I32) -> I32:
         return -2
     let bl: I32 = ptr_read_i32(ptr_add(r, 16))
     let txt: Ptr = ptr_read_ptr(ptr_add(r, 24))
-    when outbuf != null && cap > bl && txt != null:
+    when bl < 0 || outbuf == null || cap <= bl || (bl > 0 && txt == null):
+        hub_redis_reply_free(r)
+        return -1
+    when bl > 0:
         ptr_memcpy(outbuf, txt, bl as U64)
-        ptr_write_u8(ptr_add(outbuf, bl), 0 as U8)
+    ptr_write_u8(ptr_add(outbuf, bl), 0 as U8)
     hub_redis_reply_free(r)
     return bl

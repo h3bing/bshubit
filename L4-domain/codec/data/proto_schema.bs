@@ -54,6 +54,9 @@ const PW_64BIT  = 1
 const PW_LEN    = 2
 const PW_32BIT  = 5
 
+# schema 驱动消息解码的嵌套深度上限（防恶意深嵌套栈耗尽）
+const W_MAX_DEPTH: I32 = 256
+
 # ----------------------------------------------------------------
 # 二、描述符布局（切片元素视图，无头部；名字串为堆 C 串）
 # ----------------------------------------------------------------
@@ -878,7 +881,8 @@ fn w_read_f64() -> F64:
 
 # 读 n 字节成 RAW（无损，含 NUL）
 fn w_read_raw(a: Ptr, n: I32) -> U64:
-    when n < 0 || W_POS + n > W_LEN:
+    # 减法验界（旧 W_POS+n 可 I32 绕回）
+    when n < 0 || W_POS < 0 || W_POS > W_LEN || n > W_LEN - W_POS:
         W_FAIL = 1
         return 0 as U64
     let buf: Ptr = hub_calloc((n + 1) as U64, 1)
@@ -889,7 +893,7 @@ fn w_read_raw(a: Ptr, n: I32) -> U64:
 
 # 读 n 字节成 TEXT（C 串，供 UTF-8 文本）
 fn w_read_text(a: Ptr, n: I32) -> U64:
-    when n < 0 || W_POS + n > W_LEN:
+    when n < 0 || W_POS < 0 || W_POS > W_LEN || n > W_LEN - W_POS:
         W_FAIL = 1
         return 0 as U64
     let buf: Ptr = hub_calloc((n + 1) as U64, 1)
@@ -924,7 +928,7 @@ fn w_scalar_value(a: Ptr, f: Ptr) -> U64:
     return ir_int(a, w_varint())
 
 # 按实际线型读一个值；有描述符则按类型解释，否则字节保真兜底
-fn w_single(a: Ptr, f: Ptr, wt: I32) -> U64:
+fn w_single(a: Ptr, f: Ptr, wt: I32, depth: I32) -> U64:
     when wt == PW_VARINT:
         let u: I64 = w_varint()
         when f != 0:
@@ -951,8 +955,13 @@ fn w_single(a: Ptr, f: Ptr, wt: I32) -> U64:
                 return ir_int(a, w_le32())
         return w_read_raw(a, 4)
     when wt == PW_LEN:
-        let n: I32 = w_varint() as I32
-        when n < 0 || W_POS + n > W_LEN:
+        let n64: I64 = w_varint()
+        # 长度先在 I64 域验，再落 I32（旧代码直接 as I32，高 32 位被截断）
+        when n64 < 0 || n64 > 2147483647:
+            W_FAIL = 1
+            return 0 as U64
+        let n: I32 = n64 as I32
+        when W_POS < 0 || W_POS > W_LEN || n > W_LEN - W_POS:
             W_FAIL = 1
             return 0 as U64
         when f != 0:
@@ -967,7 +976,7 @@ fn w_single(a: Ptr, f: Ptr, wt: I32) -> U64:
                     when sub == 0:
                         return w_read_raw(a, n)
                     let sub_end: I32 = W_POS + n
-                    let sh: U64 = w_decode_msg(a, sub, sub_end)
+                    let sh: U64 = w_decode_msg(a, sub, sub_end, depth + 1)
                     when W_FAIL != 0:
                         return 0 as U64
                     return sh
@@ -1019,7 +1028,11 @@ fn w_seen_has(seen: HubSlice, field: I32) -> Bool:
 # 解码一个消息体：[start...end) 的 wire 字节 → MAP（键 = 字段名）
 # 两遍：先收集（字段号表 + 值句柄表，packed 展平为多条），再装配
 # 装配时 repeated 并成 SEQ、同号多次也并成 SEQ，未识别字段退化为号字符串
-fn w_decode_msg(a: Ptr, msg: Ptr, end: I32) -> U64:
+fn w_decode_msg(a: Ptr, msg: Ptr, end: I32, depth: I32) -> U64:
+    # 嵌套消息递归上限（旧 w_decode_msg↔w_single 互递归无界，深嵌套栈耗尽）
+    when depth > W_MAX_DEPTH:
+        W_FAIL = 1
+        return 0 as U64
     let flds: HubSlice = slice_create(4, 8)
     let vals: HubSlice = slice_create(8, 8)
     loop:
@@ -1034,8 +1047,12 @@ fn w_decode_msg(a: Ptr, msg: Ptr, end: I32) -> U64:
         when msg != 0:
             f = proto_schema_field_by_number(msg, field)
         when f != 0 && wt == PW_LEN && proto_field_packable(f):
-            let blen: I32 = w_varint() as I32
-            when blen < 0 || W_POS + blen > W_LEN:
+            let blen64: I64 = w_varint()
+            when blen64 < 0 || blen64 > 2147483647:
+                W_FAIL = 1
+                break
+            let blen: I32 = blen64 as I32
+            when W_POS < 0 || W_POS > W_LEN || blen > W_LEN - W_POS:
                 W_FAIL = 1
                 break
             let sub_end: I32 = W_POS + blen
@@ -1048,7 +1065,7 @@ fn w_decode_msg(a: Ptr, msg: Ptr, end: I32) -> U64:
                 flds = w_push_key(flds, field)
                 vals = w_push_val(vals, pv)
             continue
-        let vh: U64 = w_single(a, f, wt)
+        let vh: U64 = w_single(a, f, wt, depth)
         when W_FAIL != 0:
             break
         flds = w_push_key(flds, field)
@@ -1114,7 +1131,7 @@ fn protobuf_decode_with(schema: Ptr, msg_name: Ptr, data: Ptr, n: I32) -> Ptr:
     W_LEN = n
     W_FAIL = 0
     let a: Ptr = ir_arena_create(64)
-    let root: U64 = w_decode_msg(a, msg, n)
+    let root: U64 = w_decode_msg(a, msg, n, 0)
     when W_FAIL != 0 || root == 0 as U64:
         ir_arena_free(a)
         return 0 as Ptr

@@ -23,8 +23,8 @@ import "L1-base/hub_cell.bs"
 fn hub_h2_conn_create(sock: I32) -> Ptr:
     # ★conn 的字段偏移表（**加字段就必须同步加大这块**，否则是静默越界写）：
     #   0..31 保留 / 32 sock / 36 next_sid / 40 last_stream / 48 local_s /
-    #   56 remote_s / 64 rbuf / 72 rbuf_len / 76 preface_sent / 77 closed /
-    #   80 hpack 编码态 / 88 hpack 解码态 → 末字段止于 **96**。
+    #   56 remote_s / 64 rbuf / 72 rbuf_len / 76 connected / 77 h2preface_sent /
+    #   80 hpack 编码态 / 88 hpack 解码态 / 96 closed → 末字段止于 **104**。
     # ★2026-11-22：这里原本是 `ptr_alloc(64)`，而 `ptr_write_ptr(conn+64, rbuf)`
     #   就把 rbuf 指针写进了第 64..71 字节 —— **整整 32 字节的越界写**，
     #   80/88 两个 hpack 态更是写到第 96 字节之外。HEAPGUARD 探针在
@@ -32,7 +32,7 @@ fn hub_h2_conn_create(sock: I32) -> Ptr:
     #   （0xf8 正是那个 rbuf 指针的最低字节）才照出来；此前**没有任何症状**：
     #    arena 模式下越界写只是踩到下一块的头部，arena reset 整体回收，
     #    `http2_frames` 的 44 条判线全绿。把分配改成 96（= 末字段实止）。
-    let conn: Ptr = ptr_alloc(96 as U64)
+    let conn: Ptr = ptr_alloc(112 as U64)
     ptr_write_i32(ptr_add(conn, 32 as I32), sock)
     ptr_write_i32(ptr_add(conn, 36 as I32), 1)
     ptr_write_i32(ptr_add(conn, 40 as I32), 0)
@@ -302,18 +302,41 @@ fn http2_h2sendwindowupdate(conn: Ptr, stream_id: I32, increment: I32) -> I32:
     ptr_free(frame)
     return sent
 
+# NB-08：接收侧帧长上限。rbuf 固定 64KiB（见 hub_h2_conn_create）；RFC 9113
+# 默认 SETTINGS_MAX_FRAME_SIZE=16384（本实现 SETTINGS 不携带更大值，对端须守默认）；
+# 65535 是本实现的绝对长度硬顶。
+const H2_RECV_BUF_CAP: I32 = 65536
+const H2_DEFAULT_MAX_FRAME: I32 = 16384
+const H2_FRAME_HARD_MAX: I32 = 65535
+const H2_ERR_FRAME_TOO_LARGE: I32 = -401
+# 最近一次接收侧致命错误（0=无）；recv_frame 返回 null 时调用方可读它区分
+# 「半包还要等」与「帧过大/协议致命，必须关连接」。
+let hub_h2_last_error: I32 = 0
+fn hub_h2_last_err() -> I32:
+    return hub_h2_last_error
+
 fn hub_h2_recv_frame(conn: Ptr) -> Ptr:
     when conn == null: return null
     let sock: I32 = ptr_read_i32(ptr_add(conn, 32 as I32))
     let buf: Ptr = ptr_read_ptr(ptr_add(conn, 64 as I32))
     let buf_len: I32 = ptr_read_i32(ptr_add(conn, 72 as I32))
-    let space: I32 = 65536 - buf_len
+    let space: I32 = H2_RECV_BUF_CAP - buf_len
     when space > 0:
         let n: I32 = hub_recv(sock, ptr_add(buf, buf_len as I32), space as U64, 0)
         when n > 0:
             buf_len = buf_len + n
             ptr_write_i32(ptr_add(conn, 72 as I32), buf_len)
         when n == 0: return null
+    # NB-08：9B 帧头已齐就立刻按 length 判死。旧实现对声明 >64KiB 的帧永远等不到
+    # 完整载荷：parse_frame 恒 null、字节不压缩、缓冲填满后 space=0 仍反复 null，
+    # 调用方重试即永久卡死。这里在等待载荷之前返回明确错误并置 closed，调用方干净关闭。
+    when buf_len >= 9:
+        let flen: I32 = ((ptr_read_u8(buf) as I32) << 16) | ((ptr_read_u8(ptr_add(buf, 1)) as I32) << 8) | (ptr_read_u8(ptr_add(buf, 2)) as I32)
+        when flen > H2_DEFAULT_MAX_FRAME || flen > H2_FRAME_HARD_MAX || 9 + flen > H2_RECV_BUF_CAP:
+            hub_h2_last_error = H2_ERR_FRAME_TOO_LARGE
+            # closed @ 96（不是 77：77 是 h2preface_sent，误写会破坏握手状态）。
+            ptr_write_bool(ptr_add(conn, 96 as I32), true)
+            return null
     let frame: Ptr = hub_h2_parse_frame(buf, buf_len)
     when frame == null: return null
     let frm_len: I32 = ptr_read_i32(frame)
@@ -568,6 +591,7 @@ view HubH2Conn:
     h2preface_sent: Bool @ 77
     local_hpack: Ptr @ 80    # local HPACK encoder state
     remote_hpack: Ptr @ 88   # remote HPACK decoder state
+    closed: Bool @ 96        # NB-08 接收侧致命帧错误后置位，调用方据此关闭连接
 
 # ================================================================
 # HPACK Implementation (RFC 7541)

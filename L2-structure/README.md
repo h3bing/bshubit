@@ -1,5 +1,7 @@
 # L2 结构层
 
+> 最新逐模块读数见 [`docs/hub_audit_modules.md`](../docs/hub_audit_modules.md)（自动生成）。
+
 ## 定位
 
 L2 是 ByteStream 项目的数据结构层，提供所有上层模块共用的通用数据结构和算法。本层基于 L1 层的基础能力（HubHeader、HubPtr、HubValue 等）构建，禁止直接调用运行时裸指针函数，所有内存操作统一通过 `L1-base/hub_ptr.bs` 的 `ptr_*` 系列函数完成。

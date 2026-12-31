@@ -145,14 +145,24 @@ fn orc_rle_bits(d: Ptr, ctx: Ptr, nbit: I32, need: I32, out: Ptr) -> I32:
 fn orc_rle_read_vulong(d: Ptr, ctx: Ptr) -> I64:
     let v: I64 = 0
     let off: I32 = 0
+    let nb: I32 = 0
     loop:
         let i: I32 = ptr_read_i32(ctx)
         when i >= ptr_read_i32(ptr_add(ctx, 4 as I32)): return -1 as I64
         let b: I64 = ptr_read_u8(ptr_add(d, i)) as I64
         ptr_write_i32(ctx, i + 1)
-        v = v | ((b & 127) * (1 << off))
+        nb = nb + 1
+        # 与 orc_varint 同口径：最多 10 字节；第 10 字节只允许 1 位正值，
+        # 同时保证移位量 <=63（旧实现无上限，off 可到 70+ 属未定义行为，P3-3）。
+        when off > 63: return -1 as I64
+        when off == 63:
+            when (b & 127) > 1: return -1 as I64
+            v = v | ((b & 1) << 63)
+        else:
+            v = v | ((b & 127) << off)
         off = off + 7
         when b < 128: break
+        when nb >= 10: return -1 as I64
     return v
 
 fn orc_rle_read_vslong(d: Ptr, ctx: Ptr) -> I64:
@@ -269,7 +279,7 @@ fn orc_rle_read_byte_s(d: Ptr, ctx: Ptr) -> I32:
 
 fn orc_rle1_run(d: Ptr, ctx: Ptr, is_signed: I32, vals: Ptr, cap: I32) -> I32:
     let hdr: I32 = orc_rle_read_byte_s(d, ctx)
-    when hdr < -128 || hdr == -1 && false: return -1
+    when hdr < -128: return -1
     when hdr < 0:
         # literal
         let cnt: I32 = 0 - hdr
@@ -628,13 +638,15 @@ fn orc_stripe_data(d: Ptr, dlen: I32, sdata: Ptr, slen: I32, streams: Ptr, nstre
             loop:
                 when k4 >= gn: break
                 let sl: I32 = ptr_read_i64(ptr_add(lens, k4 * 8 as I32)) as I32
-                when off + sl > data_len || sl < 0:
+                # 减法验界（旧 `off + sl > data_len` 在 sl≈2^31 时加法绕回被绕过）
+                when sl < 0 || off < 0 || off > data_len || sl > data_len - off:
                     ptr_free(lens)
                     return ORC_ERR_STRIPE
                 let sp: Ptr = ptr_calloc((sl + 1) as U64, 1)
                 ptr_memcpy(sp, ptr_add(sdata, data_at + off), sl as U64)
                 ptr_write_u8(ptr_add(sp, sl), 0)
-                ir_append_child(a, vh, ir_text(a, sp))
+                # 所有权移交 arena 文本池（旧 ir_text 不接管，sp 每值泄漏一块）
+                ir_append_child(a, vh, ir_text_take(a, sp))
                 off = off + sl
                 k4 = k4 + 1
             ptr_free(lens)
@@ -668,11 +680,12 @@ fn orc_decode_ec(data: Ptr, n: I32, err: Ptr) -> Ptr:
     let comp: I32 = ptr_read_i32(ptr_add(ps, 4 as I32))
     let mlen: I32 = ptr_read_i32(ptr_add(ps, 8 as I32))
     let wver: I32 = ptr_read_i32(ptr_add(ps, 16 as I32))
+    # psl 必须在释放 ps 前取走（旧代码 free 后再读 ps+12 = UAF，--no-arena 实锤）
+    let psl: I32 = ptr_read_i32(ptr_add(ps, 12 as I32))
     ptr_free(ps)
 
     # footer 解压。布局：[magic][body][metadata][footer][ps][psLen]，
     # footer 紧贴 ps（ps 前）之前 —— f_at = n - 1 - psl - flen
-    let psl: I32 = ptr_read_i32(ptr_add(ps, 12 as I32))
     let f_at: I32 = n - 1 - psl - flen
     when f_at < 3: return 0 as Ptr
     let fbuf: Ptr = ptr_calloc(65536 as U64, 1)
@@ -734,6 +747,15 @@ fn orc_decode_ec(data: Ptr, n: I32, err: Ptr) -> Ptr:
                     # repeated string **非 packed**：每个 tag 一次，载荷即字节
                     let sp: I32 = ptr_read_i32(ptr_add(fld2, 8 as I32))
                     let sl2: I32 = ptr_read_i32(ptr_add(fld2, 4 as I32))
+                    # names 只有 ORC_MAX_COL 个槽（knames 从 1 起，最大下标 31）；
+                    # 旧代码不计数，一个 STRUCT 带 >31 个 fieldNames 即写穿 256B 块。
+                    when knames >= ORC_MAX_COL:
+                        bad = -9333
+                        break
+                    # 长度域必须落在解压后的 footer 内（减法验界，防 I32 绕回与负长度进分配器）
+                    when sl2 < 0 || sp < 0 || sp > fl2 || sl2 > fl2 - sp:
+                        bad = -9334
+                        break
                     let np: Ptr = ptr_calloc((sl2 + 1) as U64, 1)
                     ptr_memcpy(np, ptr_add(fbuf, sp), sl2 as U64)
                     ptr_write_u8(ptr_add(np, sl2), 0)
@@ -819,7 +841,10 @@ fn orc_decode_ec(data: Ptr, n: I32, err: Ptr) -> Ptr:
             let sil: I32 = ptr_read_i32(ptr_add(stripes, si2 * 20 + 4 as I32))
             let sdl: I32 = ptr_read_i32(ptr_add(stripes, si2 * 20 + 8 as I32))
             let sfl: I32 = ptr_read_i32(ptr_add(stripes, si2 * 20 + 12 as I32))
-            when sil < 0 || sdl < 0 || sfl <= 0 || so + sil + sdl + sfl > n:
+            # 四项和在 I32 里可绕回（so=0x7fffffff,sfl=1 → 和变负绕过旧检查）；
+            # 先在 I64 域求和，再与文件长度比。
+            let stripe_end: I64 = (so as I64) + (sil as I64) + (sdl as I64) + (sfl as I64)
+            when so < 0 || sil < 0 || sdl < 0 || sfl <= 0 || stripe_end > (n as I64):
                 bad = ORC_ERR_STRIPE
                 break
             # stripe footer 解压
@@ -862,20 +887,25 @@ fn orc_decode_ec(data: Ptr, n: I32, err: Ptr) -> Ptr:
             let cur_cof: I32 = 0
             let cur_u: I32 = 0
             let tbuf: Ptr = ptr_calloc(65536 as U64, 1)
+            let repack_bad: I32 = 0
             let si3: I32 = 0
             loop:
                 when si3 >= ns: break
                 let k3: I32 = ptr_read_i32(ptr_add(streams, si3 * 16 as I32))
                 let ln3: I32 = ptr_read_i32(ptr_add(streams, si3 * 16 + 12 as I32))
                 when k3 != 6:
+                    # 压缩域游标必须留在本 stripe 的 data 段 [0,sdl) 内（减法验界）
+                    when ln3 < 0 || cur_cof < 0 || cur_cof > sdl || ln3 > sdl - cur_cof:
+                        repack_bad = -9342
+                        break
                     let g3: I32 = orc_inflate(ptr_add(data, so + sil + cur_cof), ln3, comp, tbuf, 65536)
                     when g3 < 0:
-                        ptr_free(tbuf)
-                        ptr_free(sdata)
-                        ptr_free(sfbuf)
-                        ptr_free(streams)
-                        ptr_free(encs)
-                        bad = -9342
+                        repack_bad = -9342
+                        break
+                    # 未压缩累计坐标必须留在 64KB sdata 容量内：旧代码 cur_u 无界累加，
+                    # 多个流即可写穿 sdata（valgrind 实锤 0 bytes after 65536 block）。
+                    when cur_u < 0 || g3 > 65536 - cur_u:
+                        repack_bad = -9342
                         break
                     ptr_memcpy(ptr_add(sdata, cur_u), tbuf, g3 as U64)
                     ptr_write_i32(ptr_add(streams, si3 * 16 + 8 as I32), cur_u)
@@ -883,8 +913,15 @@ fn orc_decode_ec(data: Ptr, n: I32, err: Ptr) -> Ptr:
                     cur_u = cur_u + g3
                     cur_cof = cur_cof + ln3
                 si3 = si3 + 1
+            # tbuf 只在此处释放一次（旧 g3<0 分支先 free，循环外又 free = double-free）
             ptr_free(tbuf)
-            when bad != 0: break
+            when repack_bad != 0:
+                ptr_free(sdata)
+                ptr_free(sfbuf)
+                ptr_free(streams)
+                ptr_free(encs)
+                bad = repack_bad
+                break
             let got2: I32 = orc_stripe_data(data, n, sdata, sdl2, streams, ns, encs,
                 types, ncol - 1, a, colseqs, wver, ptr_read_i32(ptr_add(stripes, si2 * 20 + 16 as I32)))
             ptr_free(sdata)
@@ -898,20 +935,22 @@ fn orc_decode_ec(data: Ptr, n: I32, err: Ptr) -> Ptr:
 
     ptr_free(cur)
     ptr_free(fld)
-    ptr_free(types)
+    # types 不能在此释放：成功装配段 :957 还要读 types[ci3]（旧代码此处 free、
+    # 后面再读 = UAF，valgrind 实锤 128B 块释放后读）。改到两条返回路径各自释放。
     ptr_free(stripes)
     ptr_free(fbuf)
 
     when bad != 0:
         ptr_write_i32(err, bad)
-        # 清列名
+        # 清列名：遍历全部槽位（fieldNames 数可多于子列数，不能只清 ncol）
         let ck: I32 = 0
         loop:
-            when ck >= ncol: break
+            when ck >= ORC_MAX_COL: break
             let sp: Ptr = ptr_read_ptr(ptr_add(names, ck * 8 as I32))
             when sp != 0 as Ptr: ptr_free(sp)
             ck = ck + 1
         ptr_free(names)
+        ptr_free(types)
         ptr_free(colseqs)
         ir_arena_free(a)
         return 0 as Ptr
@@ -935,15 +974,16 @@ fn orc_decode_ec(data: Ptr, n: I32, err: Ptr) -> Ptr:
         ir_append_child(a, cs, cm)
         ci3 = ci3 + 1
     ir_append_child(a, root, ir_pair(a, "columns" as Ptr, cs))
-    # 列名字符串不释放（IR 文本节点直接持指针）？ir_text 拷贝与否需对齐 arrow_stream
-    # 语义：arrow_stream 里最后 free(names) ⇒ ir_text 拷贝。此处同样释放。
+    # 列名原件：装配时已 hub_strdup 出独立副本交给 IR（ir_text_take），
+    # 故 names 槽里的原件在此逐槽释放。遍历全部槽位，覆盖多于子列数的 fieldNames。
     let ck2: I32 = 0
     loop:
-        when ck2 >= ncol: break
+        when ck2 >= ORC_MAX_COL: break
         let sp2: Ptr = ptr_read_ptr(ptr_add(names, ck2 * 8 as I32))
         when sp2 != 0 as Ptr: ptr_free(sp2)
         ck2 = ck2 + 1
     ptr_free(names)
+    ptr_free(types)
     ptr_free(colseqs)
     return ir_model_create(a)
 

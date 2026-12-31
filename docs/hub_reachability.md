@@ -3,16 +3,17 @@
 > 数据来源：`python3 tests/tools/hub_audit.py --json`；口径见 [`docs/hub_audit.md`](hub_audit.md) §2.4。
 
 > 本表是**处置建议**；已执行的接线/归档在 §3 标注。
+> 顶部读数已按 2026-12-31 同步；下方逐模块明细是 2026-12-29 处置快照，最新逐模块见 [`docs/hub_audit_modules.md`](hub_audit_modules.md)。
 
 ## 0. 读数
 
 | 可达性 | 模块 | 行数 | 含义 |
 |---|---:|---:|---|
-| used | 304 | 206,865 | 至少被一个生产模块 import |
-| entry | 18 | 9,363 | Makefile/MCP 主件 + 门禁/文档入口 |
-| test-only | 59 | 18,771 | 只被 `tests/**/*.bs` import |
+| used | 315 | 213,271 | 至少被一个生产模块 import |
+| entry | 24 | 9,804 | Makefile/MCP 主件 + 门禁/文档入口 |
+| test-only | 58 | 18,668 | 只被 `tests/**/*.bs` import |
 | orphan | 0 | 0 | 生产、测试都不 import |
-| draft | 1 | 1,034 | 有测试/文档引用，无 import 者 |
+| draft | 1 | 1,035 | 有测试/文档引用，无 import 者 |
 
 ## 1. 处置口径
 
@@ -21,7 +22,7 @@
 - **接线候选**：有明确生产消费者路径，接线成本低；接线后从 test-only 转 used。
 - **保留预览**：完整、有测试，但当前产品没有需求；保留并在台账里记账，不删。
 
-## 2. 逐模块台账（60 条）
+## 2. 逐模块台账（59 条）
 
 | # | 模块 | 层/子域 | 行 | 函数 | 零引用 | 现状 | 建议 | 理由/下一步 |
 |---:|---|---|---:|---:|---:|---|---|---|
@@ -76,15 +77,14 @@
 | 49 | `L4-domain/ai-ml/hub_ml_convert.bs` | L4-domain/ai-ml | 104 | 2 | 2 | test-only | 保留预览 | ML 展示层；无生产消费者 |
 | 50 | `L4-domain/gui/gui_doc_view.bs` | L4-domain/gui | 86 | 4 | 1 | test-only | 接线候选 | 文档视图；当前 GUI 未接 |
 | 51 | `L4-domain/crypto/tls13_ticket.bs` | L4-domain/crypto | 79 | 3 | 3 | test-only | 保留预览 | 有测试、无生产消费者 |
-| 52 | `L4-domain/binary/hub_binfmt.bs` | L4-domain/binary | 66 | 2 | 1 | test-only | 接线候选 | 二进制格式统一入口；当前各格式直调 |
-| 53 | `L5-pipe/net_pipe.bs` | L5-pipe | 1226 | 74 | 7 | test-only | 保留预览 | net_pipe 预览；产线走 hub_http/ws |
-| 54 | `L6-app/agent/tool_package_canary.bs` | L6-app/agent | 235 | 12 | 7 | test-only | 保留预览 | 功能预览；接线前不删 |
-| 55 | `L6-app/agent/hub_plugin_registry.bs` | L6-app/agent | 218 | 10 | 6 | test-only | 保留预览 | 功能预览；接线前不删 |
-| 56 | `L6-app/agent/backup_enc.bs` | L6-app/agent | 166 | 4 | 2 | test-only | 保留预览 | 功能预览；接线前不删 |
-| 57 | `L6-app/agent/tool_package_registry.bs` | L6-app/agent | 160 | 7 | 4 | test-only | 保留预览 | 功能预览；接线前不删 |
-| 58 | `L6-app/agent/acp_peer.bs` | L6-app/agent | 125 | 5 | 5 | test-only | 保留预览 | 功能预览；接线前不删 |
-| 59 | `L6-app/agent/hub_plugin_conformance.bs` | L6-app/agent | 78 | 2 | 1 | test-only | 保留预览 | 功能预览；接线前不删 |
-| 60 | `L6-app/agent/tool_package_check.bs` | L6-app/agent | 62 | 2 | 1 | test-only | 保留预览 | 功能预览；接线前不删 |
+| 52 | `L5-pipe/net_pipe.bs` | L5-pipe | 1226 | 74 | 7 | test-only | 保留预览 | net_pipe 预览；产线走 hub_http/ws |
+| 53 | `L6-app/agent/tool_package_canary.bs` | L6-app/agent | 235 | 12 | 7 | test-only | 保留预览 | 功能预览；接线前不删 |
+| 54 | `L6-app/agent/hub_plugin_registry.bs` | L6-app/agent | 218 | 10 | 6 | test-only | 保留预览 | 功能预览；接线前不删 |
+| 55 | `L6-app/agent/backup_enc.bs` | L6-app/agent | 166 | 4 | 2 | test-only | 保留预览 | 功能预览；接线前不删 |
+| 56 | `L6-app/agent/tool_package_registry.bs` | L6-app/agent | 160 | 7 | 4 | test-only | 保留预览 | 功能预览；接线前不删 |
+| 57 | `L6-app/agent/acp_peer.bs` | L6-app/agent | 125 | 5 | 5 | test-only | 保留预览 | 功能预览；接线前不删 |
+| 58 | `L6-app/agent/hub_plugin_conformance.bs` | L6-app/agent | 78 | 2 | 1 | test-only | 保留预览 | 功能预览；接线前不删 |
+| 59 | `L6-app/agent/tool_package_check.bs` | L6-app/agent | 62 | 2 | 1 | test-only | 保留预览 | 功能预览；接线前不删 |
 
 ## 3. 已执行
 

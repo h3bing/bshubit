@@ -1,5 +1,7 @@
 # L3 交互层
 
+> 最新逐模块读数见 [`docs/hub_audit_modules.md`](../docs/hub_audit_modules.md)（自动生成）。
+
 ## 定位
 
 L3 是 ByteStream 项目的交互层，提供模块间通信和系统交互的基础设施。本层基于 L1 层的基础能力（HubHeader、HubPtr、HubMeta、HubText 等）和 L2 层的数据结构（HubSlice 等）构建，为 L4 领域层提供消息传递、事件驱动、命令分发、日志记录、配置管理等交互能力。

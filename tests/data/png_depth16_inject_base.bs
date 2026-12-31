@@ -260,9 +260,18 @@ fn png_adam7_cap(w: I32, h: I32, bpp: I32) -> I64:
             tot = tot + (ph as I64) * ((pw as I64) * (bpp as I64) + 1)
         p = p + 1
     hub_free(wh)
-    # 上界：七趟之和最多是「整图再乘几倍」，用「像素区上限 × 8 + 行标记」把住量级；
-    # 精确上界没有必要 —— 超过这个量级的图本机也装不下，且 hub_calloc 会失败。
-    when tot > (HUB_IMAGE_MAX as I64) * 8 + (h as I64) * 8:
+    # 七趟把每个像素恰好覆盖一次：Σ pw*ph = w*h，故像素字节 pix = w*h*bpp。
+    # 先加单边天花板：任一维 > 64MiB 时另一维 >=1 已使像素总量越政策，
+    # 且这保证下面 I64 乘法（w*h*bpp）不会因两个近 2^31 的维相乘而溢出绕回。
+    when (w as I64) > (HUB_IMAGE_MAX as I64) || (h as I64) > (HUB_IMAGE_MAX as I64):
+        return -1 as I64
+    let pix64: I64 = (w as I64) * (h as I64) * (bpp as I64)
+    when pix64 > (HUB_IMAGE_MAX as I64):
+        return -1 as I64
+    # 每趟每行 1 个滤波标记；每趟行数 <= h，七趟滤波字节 <= 7h（+7 取整余量）。
+    # 这是宽松但有界的一致性上界；真正分配用的是上面精确累加出的 tot。
+    # 旧上界 64M*8 + 8h 会放行 w=1、h=6e8 这类 GB 级裸缓冲（实测 1.2G/2.4G）。
+    when tot > pix64 + 7 * (h as I64) + 7:
         return -1 as I64
     return tot
 
@@ -436,6 +445,7 @@ fn png_decode(data: Ptr, n: I32) -> Ptr:
     let trns: Ptr = hub_calloc(PNG_TRNS_MAX as U64, 1)
     let trns_len: I32 = 0
     let interlace: I32 = 0
+    let crc_bad: Bool = false
     let pos: I32 = 8
     loop:
         when pos + 12 > n:
@@ -446,6 +456,13 @@ fn png_decode(data: Ptr, n: I32) -> Ptr:
         # 而 `clen` 来自文件本身 —— 不判它，一份截断的（或专门做的）PNG 就是一次越界读，
         # 且解出来的图照样非空（「解不出来」伪装成「解出来一张」）
         when clen < 0 || clen > n - pos - 12:
+            break
+        # CRC32 覆盖 type(4) + data(clen)，与块尾 4 字节比对。旧解码器从不调用
+        # png_crc32，损坏/篡改块只要 zlib/像素长度自洽就被静默接受（P3-1）。
+        let want_crc: U32 = png_u32be(data, pos + 8 + clen) as U32
+        let got_crc: U32 = png_crc32(ptr_add(data, pos + 4), clen + 4)
+        when got_crc != want_crc:
+            crc_bad = true
             break
         let cdata: Ptr = hub_ptr_add(data, pos + 8)
         when ctype == PNG_TYPE_IHDR:
@@ -523,6 +540,11 @@ fn png_decode(data: Ptr, n: I32) -> Ptr:
         when ctype == PNG_TYPE_IEND:
             break
         pos = pos + 12 + clen
+    when crc_bad:
+        hub_free(idat)
+        hub_free(pal)
+        hub_free(trns)
+        return 0 as Ptr
     # `w`/`h` 的合法性**不在这里判** —— 它与容量是同一格，收在 `png_raw_cap` 里（§62）。
     # 这里只判「流里根本没有 IDAT 数据」：那是**流**的事实，与尺寸无关
     when idat_len == 0:
@@ -629,12 +651,38 @@ fn png_decode(data: Ptr, n: I32) -> Ptr:
     #      那边早就写着 `when img.pixels.data == null`，同一件事不许两处两样。
     # 一个 `PNG_DIM_MAX` 单边上限是多余的：`w>=1 且 h>=1` 时 `raw_cap >= w + h - 1`，
     # 任何一边大到能绕 I32，字节上限一定先叫出声（2^30 已经 > 64Mi）。
+    # 最终图像容量**前置**：旧实现直到解压、（Adam7）散射之后建 HubImage 时才由
+    # hub_image_create 查 64MiB，GB 级 raw 缓冲已先分配（w=1/h=6e8 实测 abort）。
+    # 这里用与建图完全相同的 (w,h,fx,depth) 口径先拒；单边天花板同时保证 helper 的
+    # I64 乘法不被两个近 2^31 的维撑溢出。拒绝出口与下方 raw 失败一致，释放三块收集区。
+    when w <= 0 || h <= 0:
+        hub_free(idat)
+        hub_free(pal)
+        hub_free(trns)
+        return 0 as Ptr
+    when (w as I64) > (HUB_IMAGE_MAX as I64) || (h as I64) > (HUB_IMAGE_MAX as I64):
+        hub_free(idat)
+        hub_free(pal)
+        hub_free(trns)
+        return 0 as Ptr
+    when hub_image_pixel_bytes(w, h, fx, depth) <= 0:
+        hub_free(idat)
+        hub_free(pal)
+        hub_free(trns)
+        return 0 as Ptr
     # 容量：非交织 = h*(w*bpp+1)；交织 = 七趟之和（png_adam7_cap）。
     # 两路的**出口统一**：都回 -1 表示「整张不收」，理由同 png_raw_cap 那段注释。
     let raw64: I64 = png_raw_cap(w, h, bpp)
     when interlace == 1:
         raw64 = png_adam7_cap(w, h, bpp)
     when raw64 < 0:
+        hub_free(idat)
+        hub_free(pal)
+        hub_free(trns)
+        return 0 as Ptr
+    # 收窄成本机偏移前再挡一次：raw 是 I32 偏移/长度，超 I32_MAX 不能截断成负/小值。
+    let raw_i32_max: I64 = 2147483647
+    when raw64 > raw_i32_max:
         hub_free(idat)
         hub_free(pal)
         hub_free(trns)

@@ -222,11 +222,11 @@ wc -l bootcompiler/compiler.c bootcompiler/bscc_runtime.h
 # 5209 bootcompiler/bscc_runtime.h
 grep -c '^extern' bootcompiler/runtime.bs            # 214
 sed -n '/^GATES=(/,/^)/p' tests/all_gates.sh | grep -c '^  "'
-# 45（道数以数组现算为准；总纲里的 41 是旧读数）
+# 68（道数以数组现算为准）
 bash tests/run.sh                                    # 2026-12-21 首轮：SCOPE=404
                                                      # PASS=374 FAIL=1 SKIPPED=29
                                                      # 唯一红项 agent_anim 已修并单案复跑 PASS
 ```
 
-相关文档：`ARCH_REVIEW.md`、`AUDIT-2026-11-21.md`、`REVIEW_bshubit.md`、`DEBT.md`、
+相关文档：`ARCH_REVIEW.md`、`DEBT.md`、
 `bug-index.md`、`docs/总纲.md`。

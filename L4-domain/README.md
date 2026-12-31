@@ -1,5 +1,7 @@
 # L4 领域层 (Domain Hub)
 
+> 最新逐模块读数见 [`docs/hub_audit_modules.md`](../docs/hub_audit_modules.md)（自动生成）。
+
 ## 定位
 
 L4 是面向具体应用场景的高层 Hub 层，直接可用。所有领域结构以 L1 的统一 HubHeader 开头，通过 L2 的通用数据结构（切片/缓冲/映射）承载数据，收发路径复用网络公共层，禁止直接调用运行时裸函数（统一走 `L1-base/hub_ptr.bs` 的 `ptr_*` 系列）。
@@ -22,7 +24,7 @@ L4 是面向具体应用场景的高层 Hub 层，直接可用。所有领域结
 - **是** ⇒ 落 L4，并在本 README 的领域表里登记「消费者」一列。
 - **否**（只服务一个 agent / gui 用例）⇒ 落 L6 对应子系统，**不要**为它开 L4 域。
 
-理由：L4 已有 14 个子域 / 231 只 `.bs` / 15.6 万行；`ARCH_REVIEW.md` §3.3 已指出「L4 这个层名把多个不相关关注点放在一起」。这条准入规则是防止它继续膨胀成「什么都能挂」。挂载点的完整约定见 `hub.md` §2.2（依赖铁律）与 §6.1（codec 挂载）。
+理由：L4 现有 14 个非空子域（另有空目录 `database/`） / 233 只 `.bs` / 157,985 行（2026-12-31 审计）；`ARCH_REVIEW.md` §3.3 已指出「L4 这个层名把多个不相关关注点放在一起」。这条准入规则是防止它继续膨胀成「什么都能挂」。挂载点的完整约定见 `hub.md` §2.2（依赖铁律）与 §6.1（codec 挂载）。
 
 ## 类型常量表（core.bs 网络段 400 段）
 
@@ -45,7 +47,7 @@ L4 是面向具体应用场景的高层 Hub 层，直接可用。所有领域结
 | HUB_URL | 414 | URL | 80 字节 |
 | HUB_REDIS_CONN | 416 | Redis RESP 连接 | 80 字节 |
 
-其余领域常量：WEBSOCKET=420、FILE=500、PROCESS=510、TIME=520、RESULT_SET=600、ARCHIVE=700、HASH=800、KEY=801、CERT=802、TLS_SESSION=803、TENSOR=900、MODEL=901、SPARSE_TENSOR=902、OPTIMIZER=903、TRAIN_CTX=904、INFER_CTX=905、WIDGET=1000、GEO_POINT=1500、GEO_BBOX=1501、GEO_PATH=1502、GEO_GRAPH=1503 等，定义见 `core.bs`。
+其余领域常量：WEBSOCKET=420、FILE=500、PROCESS=510、TIME=520、RESULT_SET=600、ARCHIVE=700、HASH=800、KEY=801、CERT=802、TLS_SESSION=803、TENSOR=900、MODEL=901、SPARSE_TENSOR=902、OPTIMIZER=903、TRAIN_CTX=904、INFER_CTX=905、WIDGET=1000、BINARY=1400、BIN_SECTION=1401、BIN_SEGMENT=1402、BIN_SYMBOL=1403、BIN_IMPORT=1404、BIN_EXPORT=1405、BIN_DEP=1406、BIN_DIR=1407、BIN_NOTE=1408、GEO_POINT=1500、GEO_BBOX=1501、GEO_PATH=1502、GEO_GRAPH=1503 等，定义见 `core.bs`。
 
 ## 地理信息类 (gis/)
 

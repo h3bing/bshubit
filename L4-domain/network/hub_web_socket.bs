@@ -26,6 +26,12 @@ const WS_PING: U8 = 9
 const WS_PONG: U8 = 10
 const WS_FIN: U8 = 128
 const WS_MASK: U8 = 128
+# 客户端单帧载荷硬上限（与服务端 hub_ws_server.HUB_WS_MAX_PAYLOAD 同口径，16 MiB）：
+# 长度字段可声明到 2^63，不设上限会被恶意服务器拖进 GB 级分配/无限等帧。
+const HUB_WS_CLIENT_MAX_PAYLOAD: I32 = 16777216
+# NB-09：本客户端不做分片聚合。收到 FIN=0 的数据帧（首帧或续帧）时明确返回该码，
+# 而不是把每个分片当完整消息上交（那会产生语义错误的截断载荷）。调用方按负数错误关连接。
+const WS_ERR_FRAGMENTED: I32 = -2
 # ----------------------------------------------------------------
 # 二、布局（确定性：字段大小固定、偏移显式）
 # 记录连接的目标与底层套接字信息，BS 层管理生命周期
@@ -196,17 +202,27 @@ fn hub_ws_recv(ws: Ptr, out: Ptr, out_cap: I32) -> I32:
     let b0: U8 = ptr_read_u8(hdr)
     let b1: U8 = ptr_read_u8(ptr_add(hdr, 1))
     let masked: U8 = (b1 >> 7) as U8
-    let len: I32 = (b1 & 127) as I32
-    when len == 126:
+    # NB-09：FIN=0 表示分片消息（RFC 6455：控制帧也不许分片）。本层不实现
+    # continuation 聚合，明确拒绝；此时只读过 2B 帧头，连接按错误关闭即可。
+    when (b0 & 0x80) == 0:
+        ptr_free(hdr)
+        return WS_ERR_FRAGMENTED
+    # 长度先落 I64 验界、通过后才转 I32：旧实现把 64 位长度低 32 位按有符号
+    # I32 拼（0x7FFFFFFF 尚可，0x80000000+ 变负），随后 (len+1) as U64 符号扩展
+    # 成 ~2^64，分配器以「负长度当 size_t」abort（findings F3 / W1-NB-03）。
+    let len7: I32 = (b1 & 127) as I32
+    let flen: I64 = len7 as I64
+    when len7 == 126:
         let eb: Ptr = ptr_calloc(2, 1)
         when net_recv_all(fd, eb, 2) != 2:
             ptr_free(eb)
             ptr_free(hdr)
             return -1
-        len = hub_htons(ptr_read_u16(eb)) as I32
+        let v16: I32 = hub_htons(ptr_read_u16(eb)) as I32
+        flen = v16 as I64
         ptr_free(eb)
     else:
-        when len == 127:
+        when len7 == 127:
             let eb8: Ptr = ptr_calloc(8, 1)
             when net_recv_all(fd, eb8, 8) != 8:
                 ptr_free(eb8)
@@ -221,11 +237,18 @@ fn hub_ws_recv(ws: Ptr, out: Ptr, out_cap: I32) -> I32:
                 ptr_free(eb8)
                 ptr_free(hdr)
                 return -1
-            len = ((ptr_read_u8(ptr_add(eb8, 4)) as I32) << 24) | ((ptr_read_u8(ptr_add(eb8, 5)) as I32) << 16) | ((ptr_read_u8(ptr_add(eb8, 6)) as I32) << 8) | (ptr_read_u8(ptr_add(eb8, 7)) as I32)
+            # 低 32 位每字节先扩 I64 再移位：0..0xFFFFFFFF 在 I64 下恒非负，
+            # 不经过有符号 I32，避免最高位被当符号位。
+            let lo: I64 = ((ptr_read_u8(ptr_add(eb8, 4)) as I64) << 24) | ((ptr_read_u8(ptr_add(eb8, 5)) as I64) << 16) | ((ptr_read_u8(ptr_add(eb8, 6)) as I64) << 8) | (ptr_read_u8(ptr_add(eb8, 7)) as I64)
+            flen = lo
             ptr_free(eb8)
-    when len < 0:
+    # 硬上限必须在任何载荷分配/读满之前判定：超限不分配、不读体，干净 -1，
+    # 由调用方按连接错误收尾（与服务端 16 MiB 口径一致）。
+    let max_payload: I64 = HUB_WS_CLIENT_MAX_PAYLOAD as I64
+    when flen < 0 || flen > max_payload:
         ptr_free(hdr)
         return -1
+    let len: I32 = flen as I32
     # 读取掩码
     let mask_buf: Ptr = ptr_calloc(4, 1)
     when masked != 0:
@@ -233,8 +256,9 @@ fn hub_ws_recv(ws: Ptr, out: Ptr, out_cap: I32) -> I32:
             ptr_free(mask_buf)
             ptr_free(hdr)
             return -1
-    # 读取载荷：**整帧读满**（即使调用方缓冲更小），否则下一条帧的边界就错位
-    let payload: Ptr = ptr_calloc((len + 1) as U64, 1)
+    # 读取载荷：**整帧读满**（即使调用方缓冲更小），否则下一条帧的边界就错位。
+    # 分配尺寸直接用已验界的 I64 flen（+1 给结尾 NUL），杜绝 I32 回绕。
+    let payload: Ptr = ptr_calloc((flen + 1) as U64, 1)
     when payload == 0:
         ptr_free(mask_buf)
         ptr_free(hdr)

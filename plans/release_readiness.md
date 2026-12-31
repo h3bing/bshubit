@@ -27,7 +27,7 @@
 | S1.2 | 提交（用户明确授权后执行）✅ 2026-11-01（commit `9f6500d`：**920 files，+105493/−1080**，含 28 个 `.bs` 源码 + 全部发布就绪新件 + vendored `tcc/libtcc.dll`；提交前清扫 2 个一次性 tmp 审计件、`.gitignore` 补 `/libtcc.dll` 规则） | **P0** | 30 min | S1.1 |
 | S2.1 | 加 `LICENSE`（主项目）✅ 2026-11-01（MIT；D1 按默认假设执行，如需变更请告知） | **P0** | 20 min | 需决策 D1 |
 | S2.2 | TCC 的 LGPL-2.1 合规（COPYING + 源码获取途径）✅ 2026-11-01（`tcc/COPYING` LGPL-2.1 全文 + `tcc/THIRD_PARTY_LICENSES.md`） | **P0** | 20 min | — |
-| S2.3 | 版本号统一（0.5.0 单一真相）✅ 2026-11-01（4 处收敛到 0.5.0）★**2026-12-14 复核：现状已变** —— 现行单一真相是 **0.1.0**（`bootcompiler/compiler.h:22` / `Makefile:151`；12-14 版误记为 Makefile:127，2026-12-27 勘误），0.5.0 只是当时的规范版本号。★**2026-12-27 用户拍板：版本号统一使用 0.1.0**（本条按现状闭合；历史文档 AUDIT-2026-11-21.md 中的 v0.5.0 表述为当时快照，不回改） | **P0** | 30 min | — |
+| S2.3 | 版本号统一（0.5.0 单一真相）✅ 2026-11-01（4 处收敛到 0.5.0）★**2026-12-14 复核：现状已变** —— 现行单一真相是 **0.1.0**（`bootcompiler/compiler.h:22` / `Makefile:151`；12-14 版误记为 Makefile:127，2026-12-27 勘误），0.5.0 只是当时的规范版本号。★**2026-12-27 用户拍板：版本号统一使用 0.1.0**（本条按现状闭合；旧审查快照中的 v0.5.0 表述为当时记录，不回改） | **P0** | 30 min | — |
 | S2.4 | 建 `CHANGELOG.md` + 打第一个 tag ✅ 2026-11-01（附注 tag **v0.5.0** 指向 `9f6500d`）★**2026-12-14 复核：`git tag -l` 为空**，本仓库没有 v0.5.0 tag；`CHANGELOG.md` 现记 0.1.0 且明写「尚未打 tag」⇒ 本条未完成。★**2026-12-27 复核：tag 又出现了** —— `git tag -l` 现有 **v0.5.0**（指向 `9f6500d`，即 S1.2 那次提交；HEAD `49788dc` 之后 158 个提交）。★**2026-12-27 用户拍板：版本号统一 0.1.0** ⇒ 处置定为「**删本地 v0.5.0 旧 tag，待工作树 commit 后在 HEAD 打 v0.1.0**」（tag 删除与新建属发布动作，随 commit 授权一并执行，本轮未动） | P0 | 20 min | S2.3 |
 | S3.1 | Makefile 加 `bootstrap` / `dist` / `test` 目标 ✅ 2026-11-01（本机实测 `mingw32-make` / `bootstrap` / `dist` / `test`） | **P0** | 40 min | — |
 | S3.2 | README 加「Quick Start」（放最前，不放进 §一 之后）✅ 2026-11-01（§零，含排错表） | **P0** | 40 min | S3.1 |
@@ -329,7 +329,7 @@ S1.1 → S2.1 → S2.2 → S2.3 → S3.1 → S3.2 → S1.2（首次提交）
 | 一键门禁 | ✅ 15 道全 PASS | `tests/all_gates.sh` 收尾 `RESULT: PASS` |
 | 临时目录单一出处 | ✅ | `hub_path_tmpdir()`（TEMP→TMP→/tmp）；`proc_tmpdir` 委托之；案内 `/tmp` 硬编码属后续迁移批次 |
 | 测试夹具层 | ✅ 新增 `tests/helpers/gate_lib.bs` | yes/have/pjoin/slurp/has_s/winpath/runcode/runlog/gate_dir/exe_name 一个出处；已迁 `flag_unknown`/`noarena_flag`/`forwhile_nocrash`（金标逐字节不变）；E0003 重名 = 迁移进度量具 |
-| 账本索引 | ✅ 新增 `bug_index.md` + `tests/tools/bug_index_gen.py` | 主节 187 / §条目 89；`--check` 过期即红，反向验证（手改一字必红、再生回绿）已做 |
+| 账本索引 | ✅ 新增 `bug-index.md` + `tests/tools/bug-index_hyphen_gen.py` | 主节 187 / §条目 89；`--check` 过期即红，反向验证（手改一字必红、再生回绿）已做 |
 | **§292 双重释放** | ✅ 取证并修复 | `agent_budget`/`agent_cancel` 在 `host_mount` 后未 `host_unmount` 就 `session_free` → `host_free` 沿链二次释放；116 = 0xC0000374 低字节（STATUS_HEAP_CORRUPTION）；金丝雀分配器 + PageHeap + gdb 三件套定案；修复后 quiet×3 与独立 exe（金丝雀在环）全 `P=… F=0` |
 | 「PASS ≠ 内存安全」 | ⛔ 记账 | Windows CRT 对双重释放多数静默——金标只对 stdout；把内存安全钉进门禁需 PageHeap/哨兵分配器路径（§292 第七节） |
 
@@ -457,7 +457,7 @@ S1.1 → S2.1 → S2.2 → S2.3 → S3.1 → S3.2 → S1.2（首次提交）
 | 新门禁 | `tests/cases/gui_interact_graded.bs`（G1-G12：label→progress→button→input_line→input_multi→radio→check→collapse→list→table→image→resize，headless 注入走真窗口同一条路由腿） | 单案 run.sh `PASS=1 FAIL=0`；金标 `tests/expected/gui_interact_graded.out`（13 行）落册 |
 | 全量回归 | **SCOPE=273（PASS 225 + FAIL 0 + SKIPPED 48 = 273 ✓）**，欠金标 0（272+1 新案；后台作业日志在案） | run.sh 第七轮 |
 | 一键门禁 | **默认 15 道全 PASS**（本轮改 GUI 库不触编译栈，仍真跑复验） | `tests/all_gates.sh` |
-| 缺陷清账 | 分级门禁当场揪出**五处真缺陷**并全修：①三份 present 管线先布局后烘字（首帧 fit 量空缓存）②`gi_measure_wrap` 拿断行器错误码当行数（-251×22=-5520 → basis<0 → -207）③`gui_app_set_handler` 把 fn 当结构地址存（首次点击即崩 rc=5）④`GA_FOCUSED`/`GA_DOWN_HIT` 换帧不断（悬垂）⑤radio/check 选项序号拿 line_px 算术算 | bug.md §294（逐支根因/修法/取证）；bug_index 再生一致（§条目 91） |
+| 缺陷清账 | 分级门禁当场揪出**五处真缺陷**并全修：①三份 present 管线先布局后烘字（首帧 fit 量空缓存）②`gi_measure_wrap` 拿断行器错误码当行数（-251×22=-5520 → basis<0 → -207）③`gui_app_set_handler` 把 fn 当结构地址存（首次点击即崩 rc=5）④`GA_FOCUSED`/`GA_DOWN_HIT` 换帧不断（悬垂）⑤radio/check 选项序号拿 line_px 算术算 | bug.md §294（逐支根因/修法/取证）；bug-index 再生一致（§条目 91） |
 | 产物 | `mingw32-make bootstrap demo` 全成；demo 无头**页=4 渲染=4 出错=0**（tab1 视觉复核：蓝底白字页签、CJK 清晰无豆腐块）；真窗口 `--window --autoclose 2500` **rc=0 帧=1 present=2 丢=0** | 构建日志 + 截图 |
 | 遥测对账 | 分级门禁 `frames=11 presents=13 events=26 routed=14`——events=26 与注入数分毫不差，routed=14 与七类语义事件总和一致 | 门禁 stdout（金标在册） |
 
@@ -469,7 +469,7 @@ S1.1 → S2.1 → S2.2 → S2.3 → S3.1 → S3.2 → S1.2（首次提交）
 | vec 册 | `resource/icons.json` 顶层 `vec` 28 条（码 40-68，menu 与图集撞名已让位）；`gui_icon.bs` 加 vec 三函数、`GuiIconRect.src` 格（0=图集/1=矢量）、`GuiIconStore` 80→104 字节；`gui_surface.bs` `gui_image_draw` 接矢量腿 | `gui_icon` 门禁加案 10（正路 15 格 + 负路 16 格逐码点名 + 上限格），金标重录；STORE_SIZE 96→128 |
 | 渲染 | 渲染门禁加案 31（真帧 image icon:40 → 墨 40 像素、bbox (45,43)-(58,50)、墨不出 24×24 视口、单色 = 样式 fg），金标重录（前 341 行与旧金标逐字节同） | `tests/expected/gui_render_headless.out` |
 | 消费点 | demo B4 imrow 同行「图集一枚 + 矢量一枚」（im icon:25 / imv icon:40）；selfplay 加第 28 项 | `--window --selfplay` 28/28 ok=1 rc=0（fail=0） |
-| 撞名收口 | 与既有 `codec/document/svg.bs` 的 `SVG_ONE`/`svg_skip_ws` 撞名（agent_gui_roundtrip E0003，全量回归当裁判抓的）→ 改 `GSVG_ONE`/`gsvg_skip_ws`；三张门禁改名后与金标 diff=0 | bug.md §304（缺陷 11 条 + 判据四翻车）；bug_index 再生一致（主节 199 / §条目 101） |
+| 撞名收口 | 与既有 `codec/document/svg.bs` 的 `SVG_ONE`/`svg_skip_ws` 撞名（agent_gui_roundtrip E0003，全量回归当裁判抓的）→ 改 `GSVG_ONE`/`gsvg_skip_ws`；三张门禁改名后与金标 diff=0 | bug.md §304（缺陷 11 条 + 判据四翻车）；bug-index 再生一致（主节 199 / §条目 101） |
 | 全量回归 | 首轮后台被撞名假失败打断（编译错必然复现，停跑改名再重跑）；重跑收口 **SCOPE=274（PASS 226 + FAIL 0 + SKIPPED 48）零回归，任务退出码 0** —— gui_svg 新案入册（273→274） | 后台任务日志在案（~14 分钟，WSL 后台跑） |
 | 文档 | README §5.6 image 两腿、§十四 G9 修订注（矢量素材文档内运行期现描）、开放问题 5 落地注、「图标这一轮定下的两条」扩为三条、门禁表加 `gui_svg` 行；gui_render_headless/gui_icon 条目补案 31/案 10 | L6-app/gui/README.md |
 
@@ -481,7 +481,7 @@ S1.1 → S2.1 → S2.2 → S2.3 → S3.1 → S3.2 → S1.2（首次提交）
 | 统一尺 | `gui_scrollbar_geom` 抽取（命中带/拖拽映射/paint 三处同一把尺）；滚轮钳位 `content−盒高` → `content−可绘区高`（§303 遗留两把尺差 pads 一圈：滚到底滑块到不了底） | 渲染门禁案 30 复跑逐字节同（paint 重构零行为变化） |
 | select 头带悬停 | 命中件==select ⟺ 指针在头带（hover 件的盒 = 鼠标 y 的间接产地），铺 tint(26) 与行悬停同档 | 渲染门禁**案 32**：抓取视觉（tint(70) 复算 (113,113,120)）+ 头带 hover 上/摘两向精确 bg 一格不剩；金标重录（前 345 行逐字节同） |
 | 消费点 | demo selfplay 加第 29/30 项（真消息拖拽 + 轨道跳页，m_ls 页） | `--window --selfplay` **30/30 ok=1 rc=0**（fail=0；拖拽逐拍 sc: 0→26→40→53 实测） |
-| 教训入账 | PostMessage 异步（gate 是时间戳非同步点，gate 后必须 return 下拍读）；带位不能猜（geom 现算）；Makefile demo 规则不依赖 .bs 源（touch 5 源纪律的机理注脚）；拖拽注入 MOVE 必须带 wParam=MK_LBUTTON | bug.md §305（五条全带实测）；bug_index 再生一致（主节 200 / §条目 102） |
+| 教训入账 | PostMessage 异步（gate 是时间戳非同步点，gate 后必须 return 下拍读）；带位不能猜（geom 现算）；Makefile demo 规则不依赖 .bs 源（touch 5 源纪律的机理注脚）；拖拽注入 MOVE 必须带 wParam=MK_LBUTTON | bug.md §305（五条全带实测）；bug-index 再生一致（主节 200 / §条目 102） |
 | 全量回归 | **SCOPE=274（PASS 226 + FAIL 0 + SKIPPED 48）零失败，任务退出码 0**（本轮新案加在既有两门禁内：gui_interact_graded G15-G18、gui_render_headless 案 32 —— SCOPE 按文件计不变） | 后台任务日志在案（~5 分钟） |
 
 | 全量回归 | **SCOPE=274（PASS 226 + FAIL 0 + SKIPPED 48）零失败，任务退出码 0**（新案加在既有两门禁内：gui_interact_graded G19-G22、gui_render_headless 案 33 —— SCOPE 按文件计不变） | 后台任务日志在案（实跑约 6 分钟，19:49:03 启动 → 19:55:08 SCOPE 落盘） |
@@ -497,7 +497,7 @@ S1.1 → S2.1 → S2.2 → S2.3 → S3.1 → S3.2 → S1.2（首次提交）
 | 词表镜像 | 服务端 `ui_template` 的 G_UI_WIDGETS 补 modal、TPL_WIDGET_MAX 17→18；shape 案断言 18/19、表外探针 19；agent_ui_tpl 补 `ui_widget_known("modal")` 判据 | agent_gui_roundtrip 镜像判据当场揪出 m1=1（第三方在场才叫镜像）；五门禁 + uitpl 全绿、金标五张重录逐字节复核 |
 | §306 实现缺陷两处（门禁揪出） | 居中特判判错对象（判父 kind 应判孩子 cur，modal 落 (0,0)）；帧解码 closed modal ghost children（paint 不画自己但子照样走 + 解码默认可见 + 布局无求交，三格叠加） | 探针实测 mb=(0,0,200,46) vs 期望 (50,87,200,46)；G19/G20 转绿；案 33 ghost 判据（closed 三色全零 + 正名控制） |
 | 消费点 | demo B7 加「确认框」钮 + modal（正文 label + 知道了钮）；selfplay 扩 31/32（modal 开 / 遮罩关，真消息腿）；modal 两腿排在 resize 前（页签行 486 > 440 客户区，tab6 点不到——首轮实测败因） | `--window --selfplay` **32/32 rc=0**（events 68→72、routed 33→35 与设计逐项对上）；无头七页 PNG 冒烟 exit 0（七张哈希各异） |
-| 教训入账 | 新件入册 = 三处联动 + 帧层出生语义；特判判据写「谁在什么轴上」；closed 语义必须验帧路径；状态机注入顺序按几何可用性排；多编辑批次后逐处 grep 验证在位 | bug.md §306（七条全带实测）；bug_index 再生一致（主节 201 / §条目 103） |
+| 教训入账 | 新件入册 = 三处联动 + 帧层出生语义；特判判据写「谁在什么轴上」；closed 语义必须验帧路径；状态机注入顺序按几何可用性排；多编辑批次后逐处 grep 验证在位 | bug.md §306（七条全带实测）；bug-index 再生一致（主节 201 / §条目 103） |
 | routed +2 挂账 | graded 金标 21（§305 收口时点）→ §306 二进制 23，fail=0；逐腿探针实测 18 级吞值与现行代码语义自洽，KEY/Esc/focusable/拦截/主题/写口六候选均不可达 +2；代码注释「§305 补 KEY 腿」与金标时点错位嫌疑 | 按遥测如实重录（最终 24 = 23 + G20 遮罩 UP 恰 +1）；归因挂账 bug.md §306，待后续轮补证 |
 
 | 全量回归 | **SCOPE=274（PASS 226 + FAIL 0 + SKIPPED 48）零失败，任务退出码 0**（新案加在既有两门禁内：gui_interact_graded G19-G22、gui_render_headless 案 33 —— SCOPE 按文件计不变） | 后台任务日志在案（实跑约 6 分钟，19:49:03 启动 → 19:55:08 SCOPE 落盘） |
@@ -515,7 +515,7 @@ S1.1 → S2.1 → S2.2 → S2.3 → S3.1 → S3.2 → S1.2（首次提交）
 | 判据翻车三条 | ① input buf 懒初始化（`gi_input_ensure` 首次交互才出生并拷 v.text —— 无交互时 buf 槽是 0；且 insert 在 cursor=append 处，判 buf[0] 量的是 v 初始文本，**判长度**才有「没进字」区分度）；② 断言链 routed 两次读夹 Tab 事件（&& 求值在链尾，前读被顶掉 —— 事件前快照）；③ rev 单调协议（复用 rev 20 旧帧在 rev 22 之后 show 直接 fail，换 rev 23 新帧 F_MDLN） | G23/G26/G27 三案首跑红 → 修后全绿；bug.md §307 |
 | 金标 | graded 重录（28 行）并复跑逐字节 diff=0；shape/roundtrip/uitpl/render/frame_tree 五张 diff=0 未动（route 改动不进这些案输出） | 五张 diff 读数在案 |
 | 门禁读数 | 分级 **G1–G27 全绿**（frames 15→17、presents 20→25、events 48→58、routed 24→32，与逐案腿数逐项对上：G23 四计数（click UP/Tab/'A' 吞/'X' 圈禁）、G24/25 三、G26 一（Esc 不计）、G27 零）；gui 族 13/13；selfplay **32/32 rc=0**（routed 35 不变：enter 不计数、selfplay 无 Tab/Esc 注入 —— 设计使然）；无头七页 PNG 冒烟 exit 0（七哈希各异） | 全部实测 |
-| 教训入账 | 懒初始化副作用进判据设计；断言链两次读计数器画事件时间线；圈外件焦点环视觉残留诚实记账（浏览器口径不画 —— 修它要件 paint 感知浮层状态，分层代价记账缓做） | bug.md §307；README §3.4「§307 modal 焦点圈禁」、§5.6/§15.3 modal 行、门禁表 G1–G27；bug_index 再生一致（主节 202 / §条目 104） |
+| 教训入账 | 懒初始化副作用进判据设计；断言链两次读计数器画事件时间线；圈外件焦点环视觉残留诚实记账（浏览器口径不画 —— 修它要件 paint 感知浮层状态，分层代价记账缓做） | bug.md §307；README §3.4「§307 modal 焦点圈禁」、§5.6/§15.3 modal 行、门禁表 G1–G27；bug-index 再生一致（主节 202 / §条目 104） |
 | 全量回归 | **SCOPE=274（PASS 226 + FAIL 0 + SKIPPED 48）零失败，任务退出码 0**（G23–G27 并入既有 gui_interact_graded 一案 —— SCOPE 按文件计与 §306 逐格相同） | 后台任务日志在案（实跑约 15 分钟，19:13 启动 → 19:29 SCOPE 落盘） |
 
 > AI生成
@@ -599,7 +599,7 @@ S1.1 → S2.1 → S2.2 → S2.3 → S3.1 → S3.2 → S1.2（首次提交）
 | 门禁（程序内素材） | `tests/cases/hub_font_color.bs` 一案 17 格：mini TTF 九张表程序内构造（head/maxp/hhea/hmtx/cmap fmt4/loca/glyf/CBLC/CBDT；TP=0x2764→gid 1）+ png_encode 现产 8×8 RGBA 图案素材（pat 是像素判据的独立锚）；正路度量 110–123 + 像素逐格=pat 130/131 + ppem 140 + 白名单负路七条 150–156 + free 幂等 | EXIT=0 全绿；金标 `1/0/0` 三行，复跑逐字节同（MD5 复核）、CR=0 |
 | 首跑红四格真缺陷 | indexSubTable 的 additionalOffset 锚错：实现 `sub = cblc + …`（相对 CBLC 头），规范是**相对 indexSubTableArray 起点**（`sub = arr + …`）—— sub 落 cb+12 读到 sfnt 表目录字节 → indexFormat≠1 白名单把正路误吞；「负路全绿 + 正路全红」的不对称形状就是定位线索；一处改动全绿，抓在金标录制之前 | bug.md §313 二 |
 | 新案进网 | `./tests/run.sh hub_font_color` → PASS=1 FAIL=0 SKIPPED=0（run.sh 扫 tests/cases/*.bs 自动发现）；hub_font_color.bs 不在 bootstrap 导入树（挂链下一刀），本轮改腿无需重建 | 前缀过滤实跑读数在案 |
-| 文档落账 | README 门禁表新增 hub_font_color 行 + §15.4 符号纪律更新（CBDT 数据腿已落地 / 挂链下一刀 / COLR 记账）；bug.md §313；bug_index 再生 **207/109 --check OK**；突变靶登记与挂链记入未做 | 全部落盘 |
+| 文档落账 | README 门禁表新增 hub_font_color 行 + §15.4 符号纪律更新（CBDT 数据腿已落地 / 挂链下一刀 / COLR 记账）；bug.md §313；bug-index 再生 **207/109 --check OK**；突变靶登记与挂链记入未做 | 全部落盘 |
 | 全量回归 | **SCOPE=275（PASS 227 + FAIL 0 + SKIPPED 48）零失败、任务退出码 0**（新案进网：SCOPE 274→275、PASS 226→227，SKIP 档不变 —— §306-§312 基线逐格外恰好多一案） | 后台任务日志在案（14:28 启动，14:34 SCOPE 落盘、退出码 0） |
 
 > AI生成
@@ -612,7 +612,7 @@ S1.1 → S2.1 → S2.2 → S2.3 → S3.1 → S3.2 → S1.2（首次提交）
 | 四读口集成 | pick（col_hit 只由它记）/ slot / glyph（彩腿在占位前：真像素优先于兜底）/ advance、measure 走既有补量腿零改动（A❤中 = 8+12+16 = 36）；settle 彩腿记自己的格（SR_R2/R3）并入 -252 不记账；color_image 所有权随图交出 | 案 17 判点 1700–1749（遥测分工 col_hit=3 逐格对上） |
 | 首跑红一格 | chk 1725：settle 回 0 不是 -252 —— multiedit 部分应用第二次咬人（报告写格落地、回码条件被同批后续编辑覆盖）；单发修复全绿，抓在金标录制之前 | bug.md §314 二 |
 | 金标 | gui_fontset 65→83 行：diff 先核后录（案 15 SIZE 72→88 一格 + 案 17 十八行），复跑 MD5 逐字节一致、CR=0 | diff 读数在案 |
-| 文档落账 | README gui_fontset 行补 §314 段 + §15.4 更新（链层挂链已落地/生产排版未接链/单色符号仍是现状）；bug.md §314；bug_index 再生 **208/110 --check OK**；突变靶登记与管线接链接入未做 | 全部落盘 |
+| 文档落账 | README gui_fontset 行补 §314 段 + §15.4 更新（链层挂链已落地/生产排版未接链/单色符号仍是现状）；bug.md §314；bug-index 再生 **208/110 --check OK**；突变靶登记与管线接链接入未做 | 全部落盘 |
 | 全量回归 | **SCOPE=275（PASS 227 + FAIL 0 + SKIPPED 48）零失败、任务退出码 0**（与 §313 逐格相同——本轮金标更新在 gui_fontset 既有案内，无新案文件） | 后台任务日志在案（16:38 启动，16:44 SCOPE 落盘、退出码 0） |
 
 > AI生成
@@ -625,7 +625,7 @@ S1.1 → S2.1 → S2.2 → S2.3 → S3.1 → S3.2 → S1.2（首次提交）
 | 链落墨腿 | gui_fontset_draw_text：灰度档出那只档自己的图集（hub_font_draw_cp）、彩腿出 RGBA 位图逐像素过 hub_font_mix（不写第二条乘加公式）；彩腿基线按 CBDT 约定（顶沿 = baseline - bearing_y，档号分辨口径）；surface 挂链 gui_surface_set_fontset + gui_glyph_text 链分支（同尺度对判，链未挂旧路径逐字节不变） | 新门禁 gui_fontset_draw 一案 27 格首跑一次全绿 |
 | 像素级端到端 | 灰度 A 左半/B 上半覆盖着前景色、另半格必底色；彩腿 8×8 图案逐格 = pat；裁剪腿（彩腿最下一行被裁剪盒吃掉必底色）；draw_text 回值 = 8+12+8 = 28（量与画同格）；遥测 col_hit=3/missed=1 逐次对上 | 金标 11 行重录复跑逐字节一致、CR=0 |
 | 重建与进网 | touch 5 源重建 bootstrap + gui_demo_tabs 过；gui 族 **14/14**（新案进网 + 旧 13 案链未挂行为不变自证） | run.sh 前缀过滤实跑在案 |
-| 文档落账 | README gui_fontset 行补 §315 段 + 新门禁行 + §15.4（管线已接链/emoji 真上屏的条件=链挂上且彩腿字体同尺度；demo 现状仍单色）；bug.md §315；bug_index 再生 **209/111 --check OK** | 全部落盘 |
+| 文档落账 | README gui_fontset 行补 §315 段 + 新门禁行 + §15.4（管线已接链/emoji 真上屏的条件=链挂上且彩腿字体同尺度；demo 现状仍单色）；bug.md §315；bug-index 再生 **209/111 --check OK** | 全部落盘 |
 | 全量回归 | **SCOPE=276（PASS 228 + FAIL 0 + SKIPPED 48）零失败、任务退出码 0**（新案进网：SCOPE 275→276、PASS 227→228，SKIP 档不变） | 后台任务日志在案（17:38 启动，17:43 SCOPE 落盘、退出码 0） |
 
 > AI生成
@@ -641,7 +641,7 @@ S1.1 → S2.1 → S2.2 → S2.3 → S3.1 → S3.2 → S1.2（首次提交）
 | 门禁扩展 | gui_fontset_draw 扩两案 47 格：素材扩四段 cmap（65→gid2/66→gid3/TP→gid1/哨兵）+ hmtx 4 项 + numGlyphs 4 + loca 短格式 + glyf gid2 真轮廓方块 + CBLC 覆盖 gid0..3（gid0 与 gid2/3 平台→彩腿如实回空）；案 2 懒烘证人 + 心形像素同案 1；回退期望修正（chk 134）——**首跑一次全绿** | EXIT=0、G_BAD=0 |
 | 事故与教训 | multiedit 第三次部分应用：两份同形 mini-TTF 构造锚点撞车，案 1 目标编辑落到 demo 文件（imports 丢失、素材以扩版写旧长度）；案 2 又插成独立函数（引用不存在符号）后改 main 内延续段。教训：跨文件批量编辑前 grep 锚点唯一性、编辑后验证语义改动而非函数名；门禁 + 冒烟是运行期证人 | bug.md §316 二（全带现场读数） |
 | 金标 | gui_fontset_draw 11→14 行重录（回码格 -254→-251 两格 + 案 2 三行），diff 先核后录、复跑逐字节一致、CR=0 | diff 读数在案 |
-| 重建与文档 | touch 5 源重建过；gui 族 **14/14**；README gui_fontset_draw 行 + §15.4；bug.md §316；bug_index 再生 **210/112 --check OK** | 全部落盘 |
+| 重建与文档 | touch 5 源重建过；gui 族 **14/14**；README gui_fontset_draw 行 + §15.4；bug.md §316；bug-index 再生 **210/112 --check OK** | 全部落盘 |
 | 全量回归 | **SCOPE=276（PASS 228 + FAIL 0 + SKIPPED 48）零失败、任务退出码 0**（本轮金标在既有案内扩展、无新案文件，账与 §315 逐格相同） | 后台任务日志在案（18:18 启动，18:24 SCOPE 落盘、退出码 0） |
 
 > AI生成
@@ -656,7 +656,7 @@ S1.1 → S2.1 → S2.2 → S2.3 → S3.1 → S3.2 → S1.2（首次提交）
 | sret 雷区实爆 | 案 18 首版 c18_png 同文件回 HubSlice：编译过、运行 0xC0000005；二分定位（摘调用即过→运行期；c1–17 含克隆路径全绿→案 18 特有）后改「PNG 字节直写缓冲、只回 I32」绕开；png_encode 的 import 值回照旧能用——sret 真修仍在遗留清单 | bug.md §317 二（含取证教训：PS 重定向 UTF-16 让 diff 当二进制） |
 | 编辑工具第四次部分应用 | 5 条 multiedit 一条静默未应用（报告成功、新串找不到、旧串原样），E1005 当场抓回手动补删；另 diff 短路乌龙一条（cd 失败 && diff 短路、wc 照跑的假象） | bug.md §317 二 |
 | 金标 | gui_fontset.out 83→84 行（c15 SIZE 行 96→112 + 案号 18），先 diff 后录、复跑逐字节一致、CR=0 | diff 读数在案 |
-| 文档落账 | README gui_fontset 行补 §317 段（顺带修正行尾 §315 旧表述「尺度不合 -254」为 §316 回退口径）+ §15.4；bug.md §317；bug_index 再生 **211/113 --check OK** | 全部落盘 |
+| 文档落账 | README gui_fontset 行补 §317 段（顺带修正行尾 §315 旧表述「尺度不合 -254」为 §316 回退口径）+ §15.4；bug.md §317；bug-index 再生 **211/113 --check OK** | 全部落盘 |
 | 全量回归 | **SCOPE=276（PASS 228 + FAIL 0 + SKIPPED 48）零失败、任务退出码 0**（无新案文件，账与 §315/§316 逐格相同） | 后台任务日志在案（18:52 启动，18:58 SCOPE 落盘、退出码 0） |
 
 > AI生成
@@ -670,7 +670,7 @@ S1.1 → S2.1 → S2.2 → S2.3 → S3.1 → S3.2 → S1.2（首次提交）
 | 两条首跑翻案 | A4 坏 ttf（预期 CAUGHT）→ **被 ppem<=0 二道闸兜住**，回码仍 -254——纵深防御入账等价；K7 clone 交借用（预期 CAUGHT）→ **hub_free 不复用不擦除**，悬垂读回旧值——运行时语义边界入账等价，不补假证人 | bug.md §318 三 |
 | 证人补课 | K9（探测口计数缺）既有考卷无证人 → 案 17 补 chk 1750/1751（col_decodes 首问=1、克隆不涨），**金标逐字节不变**（chk 只在失败时打印）——HT6 教训沿用：MISSED 补证人不降级等价 | 门禁复跑 GOLD_UNCHANGED |
 | 崩的口径 | A1/K4 的崩计 CAUGHT 不计 ABORT：崩点即突变点（null 解引用 / 槽区越界写在被改判据直线上），icon_path P4 同句 | bug.md §318 三.4 |
-| 树与文档 | 突变后三考卷复绿、金标逐字节同（树干净）；README 三行落账（hub_font_color 行换掉「未登记欠账」+ gui_fontset 行 A/K 族 + gui_fontset_draw 行 B 族）；bug.md §318；bug_index 再生 **212/114 --check OK** | 全部落盘 |
+| 树与文档 | 突变后三考卷复绿、金标逐字节同（树干净）；README 三行落账（hub_font_color 行换掉「未登记欠账」+ gui_fontset 行 A/K 族 + gui_fontset_draw 行 B 族）；bug.md §318；bug-index 再生 **212/114 --check OK** | 全部落盘 |
 | 全量回归 | **SCOPE=276（PASS 228 + FAIL 0 + SKIPPED 48）零失败、任务退出码 0**（无新案文件，账与 §315–§317 逐格相同） | 后台任务日志在案（19:30 启动，19:36 SCOPE 落盘、退出码 0） |
 
 > AI生成
@@ -683,7 +683,7 @@ S1.1 → S2.1 → S2.2 → S2.3 → S3.1 → S3.2 → S1.2（首次提交）
 | 考卷 | `tests/cases/hub_font_colr.bs` 40 格：素材程序内构造（mini TTF 九张表，COLR/CPAL 换 CBDT/CBLC 同款配方；cmap 4 段 + numGlyphs 7；CPAL 色四向不同防 BGRA 错格）；正路 3 层逐格 + 白名单负路十条（就地改缓冲一格一词改完还原）+ 三条零突变负路 + 坏 ttf + present/free 幂等 | EXIT=0；金标 `1/0/0` 复跑逐字节一致、CR=0 |
 | 进网 | run.sh 扫 cases 自动发现：SCOPE **276→277**；hub_font 族 2/2；模块不入 bootstrap 树无需重建 | run.sh 实跑在案 |
 | 教训 | ① BS 不支持换行续 `&&`（六条语法错并回单行）；② **multiedit 第五次部分应用：失败批次同样留半套改动**（报告失败但第一条已落盘不回滚 → 第二批重发造成成对重复）——编辑失败后先查现场再重发 | bug.md §319 二 |
-| 文档落账 | README 模块清单两行 + 门禁表新行 + §15.4；bug.md §319；bug_index 再生 **213/115 --check OK** | 全部落盘 |
+| 文档落账 | README 模块清单两行 + 门禁表新行 + §15.4；bug.md §319；bug-index 再生 **213/115 --check OK** | 全部落盘 |
 | 全量回归 | **SCOPE=277（PASS 229 + FAIL 0 + SKIPPED 48）零失败、任务退出码 0**（新案进网：276→277、PASS 228→229） | 后台任务日志在案（20:01 启动，20:07 SCOPE 落盘、退出码 0） |
 
 ### 2026-11-21 快照（十四）：COLR 层栅格化（§320）
@@ -695,7 +695,7 @@ S1.1 → S2.1 → S2.2 → S2.3 → S3.1 → S3.2 → S1.2（首次提交）
 | 考卷 | `tests/cases/hub_font_colr_render.bs` 28 格：素材九张表 glyf 带**真轮廓**（三个全 on-curve 四点方块 400 单位边长，px=20 恰 8px）；三块各 8×8=64 格逐色 + advance 16/32 + 两遍逐字节同 + 裁剪腿（cx1=15 各剩 40 格）+ 负路五条 | EXIT=0；金标 12 行复跑逐字节一致、CR=0 |
 | 首跑教训 | **红四格抓出考卷素材自己的 bug**：`wsquare` 把「闭合回起点」编进第 4 点增量（X `0-x1` 应 `x0-x1`、Y `0-y1` 应 `0`）→ 方块解成三角形/四边形/蝴蝶结；色图 + 轮廓点探针两件定位器当场分账——栅格化器三腿全活着，素材错；右块意外绿 = gid3 四边形鞋带面积恰 64 格（纸算 + 色图吻合）。教训：**红格先查考卷素材自己，两笔账不许猜** | bug.md §320 二 |
 | 进网 | run.sh 扫 cases 自动发现：SCOPE **277→278**；hub_font 族 3/3；hub_font_colr 新模块不入树，**但 truetype 重构在树内（gui_fontset 挂链）——初判「无需重建」漏了它**：touch 五顶层源重建（20:42 全家桶刷新）后两族复跑全绿 | run.sh 实跑在案；二进制时间戳 20:42 vs 源 20:15 |
-| 文档落账 | README 模块清单 hub_font_colr 行（§319/§320）+ 门禁表新行 + §15.4；bug.md §320；bug_index 再生 **214/116 --check OK** | 全部落盘 |
+| 文档落账 | README 模块清单 hub_font_colr 行（§319/§320）+ 门禁表新行 + §15.4；bug.md §320；bug-index 再生 **214/116 --check OK** | 全部落盘 |
 | 全量回归 | 三轮演进全记录：① 20:32 旧二进制（18:47 产物，信任哈希）**SCOPE=278（PASS 230 + FAIL 0）**；② 20:42 重建新哈希 + WSL/E: → **PASS 220 + FAIL 10**（E:\tmp 真盘写 + spawn 全拦）；③ 21:47 subst Y: + Git Bash + TEMP 重定向（先双反斜杠被 MSYS 环境转换折成 `Y:\Y:tmp` 三案连坐，改正斜杠无损传递后）→ **PASS 229 + FAIL 1**——**唯一剩红 crypto_trust（exit 3，sys 腿三格）**：`hub_win_root_pem_write` 直探两路径全 -1（probe10），`CertOpenSystemStoreA("ROOT")` 读本用户证书库被按哈希信誉拦，**路径绕行无解，放行是唯一解**。绕行配方（入账待复用）：`subst Y: E:\bshubit` + Git Bash 在 Y:\ 跑 run.sh（"/tmp" 落 Y:\tmp=仓库内放行区）+ `export TEMP="Y:/tmp" TMP="Y:/tmp"`（正斜杠防 MSYS 转换） | job-20261121-140024-1c0b557a 日志在案；probe9/probe10 输出在案；SecurityCenter2 AV=腾讯电脑管家系统防护 |
 
 > AI生成

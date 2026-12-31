@@ -183,12 +183,15 @@ fn hub_smtp_connect_tls(host: string, port: I32, trust: Ptr) -> Ptr:
 fn hub_smtp_ehlo(conn: Ptr, hostname: string) -> Bool:
     when conn == null: return false
     when ptr_read_bool(ptr_add(conn, 52 as I32)) == false: return false
-    let cmd: Ptr = ptr_alloc(512 as U64)
-    when cmd == null: return false
-    ptr_memcpy(cmd, "EHLO ", 5 as U64)
     let hlen: I32 = 0
     when hostname != null: hlen = hub_bytes(hostname)
-    ptr_memcpy(ptr_add(cmd, 5 as I32), hostname, hlen as U64)
+    # 按实际 hostname 长度分配（旧版固定 512B，公共 API 传入超长 host 即溢出）
+    when hlen < 0 || hlen > 1048576: return false
+    let cmd: Ptr = ptr_alloc((hlen + 8) as U64)
+    when cmd == null: return false
+    ptr_memcpy(cmd, "EHLO ", 5 as U64)
+    when hlen > 0:
+        ptr_memcpy(ptr_add(cmd, 5 as I32), hostname, hlen as U64)
     ptr_write_u8(ptr_add(cmd, 5 + hlen as I32), 13)
     ptr_write_u8(ptr_add(cmd, 5 + hlen + 1 as I32), 10)
     let len: I32 = 5 + hlen + 2
@@ -311,20 +314,90 @@ fn hub_smtp_auth_plain(conn: Ptr, user: string, pass: string) -> Bool:
     return resp == SMTP_AUTH_OK
 
 # --------------------------------------------------------
+# 注入防护助手（★NT-05）
+# --------------------------------------------------------
+# 去掉字符串里所有 CR/LF，返回新分配串。用于信封地址与邮件头字段：
+# 这些位置不允许出现裸换行，否则外部输入可注入额外 SMTP 命令或邮件头。
+fn hub_smtp_strip_crlf(s: Ptr) -> Ptr:
+    let n: I32 = hub_bytes(s)
+    let out: Ptr = ptr_alloc((n + 1) as U64)
+    when out == null:
+        return 0 as Ptr
+    let w: I32 = 0
+    let i: I32 = 0
+    loop:
+        when i >= n: break
+        let c: U8 = ptr_read_u8(ptr_add(s, i as I32))
+        when c != 13 && c != 10:
+            ptr_write_u8(ptr_add(out, w as I32), c)
+            w = w + 1
+        i = i + 1
+    ptr_write_u8(ptr_add(out, w as I32), 0 as U8)
+    return out
+
+# RFC 5321 dot-stuffing：每个行首 '.'（缓冲首字节，或 '\n' 之后；CRLF/裸 LF 都覆盖）
+# 前再加一个 '.'。返回新分配串；调用方负责 ptr_free。
+fn hub_smtp_dot_stuff(content: Ptr) -> Ptr:
+    let n: I32 = hub_bytes(content)
+    let extra: I32 = 0
+    let i0: I32 = 0
+    loop:
+        when i0 >= n: break
+        when ptr_read_u8(ptr_add(content, i0 as I32)) == 46:
+            let at_start: I32 = 0
+            when i0 == 0:
+                at_start = 1
+            when i0 > 0:
+                when ptr_read_u8(ptr_add(content, (i0 - 1) as I32)) == 10:
+                    at_start = 1
+            when at_start == 1:
+                extra = extra + 1
+        i0 = i0 + 1
+    let out: Ptr = ptr_alloc((n + extra + 1) as U64)
+    when out == null:
+        return 0 as Ptr
+    let w: I32 = 0
+    let j: I32 = 0
+    loop:
+        when j >= n: break
+        let c: U8 = ptr_read_u8(ptr_add(content, j as I32))
+        when c == 46:
+            let at_start2: I32 = 0
+            when j == 0:
+                at_start2 = 1
+            when j > 0:
+                when ptr_read_u8(ptr_add(content, (j - 1) as I32)) == 10:
+                    at_start2 = 1
+            when at_start2 == 1:
+                ptr_write_u8(ptr_add(out, w as I32), 46 as U8)
+                w = w + 1
+        ptr_write_u8(ptr_add(out, w as I32), c)
+        w = w + 1
+        j = j + 1
+    ptr_write_u8(ptr_add(out, w as I32), 0 as U8)
+    return out
+
+# --------------------------------------------------------
 # 发送 MAIL FROM command
 # --------------------------------------------------------
 fn hub_smtp_mail_from(conn: Ptr, from: string) -> Bool:
     when conn == null: return false
     when ptr_read_bool(ptr_add(conn, 53 as I32)) == false: return false
-    let from_len: I32 = hub_bytes(from)
+    # ★NT-05：信封地址去 CR/LF，防命令注入
+    let clean: Ptr = hub_smtp_strip_crlf(from)
+    when clean == 0 as Ptr: return false
+    let from_len: I32 = hub_bytes(clean)
     let cmd: Ptr = ptr_alloc((from_len + 16) as U64)
-    when cmd == null: return false
+    when cmd == null:
+        ptr_free(clean)
+        return false
     ptr_memcpy(cmd, "MAIL FROM:<", 11 as U64)
-    ptr_memcpy(ptr_add(cmd, 11 as I32), from, from_len as U64)
+    ptr_memcpy(ptr_add(cmd, 11 as I32), clean, from_len as U64)
     ptr_memcpy(ptr_add(cmd, 11 + from_len as I32), ">\r\n", 4 as U64)
     let len: I32 = 11 + from_len + 3
     let sent: I32 = hub_smtp_send_data(conn, cmd, len)
     ptr_free(cmd)
+    ptr_free(clean)
     when sent <= 0: return false
     let resp: I32 = hub_smtp_recv_response(conn)
     return resp == SMTP_MAIL_OK
@@ -335,15 +408,21 @@ fn hub_smtp_mail_from(conn: Ptr, from: string) -> Bool:
 fn hub_smtp_rcpt_to(conn: Ptr, to: string) -> Bool:
     when conn == null: return false
     when ptr_read_bool(ptr_add(conn, 53 as I32)) == false: return false
-    let to_len: I32 = hub_bytes(to)
+    # ★NT-05：收件人地址去 CR/LF，防 RCPT 命令注入
+    let clean: Ptr = hub_smtp_strip_crlf(to)
+    when clean == 0 as Ptr: return false
+    let to_len: I32 = hub_bytes(clean)
     let cmd: Ptr = ptr_alloc((to_len + 14) as U64)
-    when cmd == null: return false
+    when cmd == null:
+        ptr_free(clean)
+        return false
     ptr_memcpy(cmd, "RCPT TO:<", 9 as U64)
-    ptr_memcpy(ptr_add(cmd, 9 as I32), to, to_len as U64)
+    ptr_memcpy(ptr_add(cmd, 9 as I32), clean, to_len as U64)
     ptr_memcpy(ptr_add(cmd, 9 + to_len as I32), ">\r\n", 4 as U64)
     let len: I32 = 9 + to_len + 3
     let sent: I32 = hub_smtp_send_data(conn, cmd, len)
     ptr_free(cmd)
+    ptr_free(clean)
     when sent <= 0: return false
     let resp: I32 = hub_smtp_recv_response(conn)
     return resp == SMTP_RCPT_OK
@@ -370,22 +449,30 @@ fn hub_smtp_data(conn: Ptr, content: string) -> Bool:
         hub_smtp_send_data(conn, term, 3)
         ptr_free(term)
     else:
+        # ★NT-05：发送前做 RFC 5321 dot-stuffing，否则正文里独立的 ".\r\n"
+        # 会提前结束 DATA，其后的正文被服务器当成 SMTP 命令解析（命令注入）。
+        let stuffed: Ptr = hub_smtp_dot_stuff(content)
+        when stuffed == 0 as Ptr: return false
+        let stuffed_len: I32 = hub_bytes(stuffed)
         # RFC 5321: 报文须以 CRLF 结束, 再紧跟独立的 .CRLF 行
         let needs_crlf: I32 = 1
-        when content_len >= 2:
-            let b1: U8 = ptr_read_u8(ptr_add(content, (content_len - 2) as I32))
-            let b2: U8 = ptr_read_u8(ptr_add(content, (content_len - 1) as I32))
+        when stuffed_len >= 2:
+            let b1: U8 = ptr_read_u8(ptr_add(stuffed, (stuffed_len - 2) as I32))
+            let b2: U8 = ptr_read_u8(ptr_add(stuffed, (stuffed_len - 1) as I32))
             when b1 == 13 && b2 == 10:
                 needs_crlf = 0
-        let total_len: I32 = content_len + 3 + (needs_crlf * 2)
+        let total_len: I32 = stuffed_len + 3 + (needs_crlf * 2)
         let buf: Ptr = ptr_alloc((total_len + 1) as U64)
-        when buf == null: return false
-        ptr_memcpy(buf, content, content_len as U64)
+        when buf == null:
+            ptr_free(stuffed)
+            return false
+        ptr_memcpy(buf, stuffed, stuffed_len as U64)
         when needs_crlf != 0:
-            ptr_memcpy(ptr_add(buf, content_len as I32), "\r\n", 2 as U64)
+            ptr_memcpy(ptr_add(buf, stuffed_len as I32), "\r\n", 2 as U64)
         ptr_memcpy(ptr_add(buf, (total_len - 3) as I32), ".\r\n", 3 as U64)
         hub_smtp_send_data(conn, buf, total_len)
         ptr_free(buf)
+        ptr_free(stuffed)
     let final_resp: I32 = hub_smtp_recv_response(conn)
     return final_resp == SMTP_OK
 
@@ -429,21 +516,39 @@ fn hub_smtp_recv_response(conn: Ptr) -> I32:
     let buf: Ptr = ptr_read_ptr(ptr_add(conn, 56 as I32))
     let buf_len: I32 = ptr_read_i32(ptr_add(conn, 64 as I32))
     when buf == null: return -1
-    let pos: I32 = 0
+    let code: I32 = -1
+    let lines: I32 = 0
+    # 多行响应（250-... 续行以 '-'，最终行第 4 字节为空格）在这里统一排空，
+    # 避免 MAIL/RCPT/DATA/AUTH 的续行残留成下一条命令的响应（NT P3-2）。
     loop:
-        when pos >= buf_len - 1: break
-        let byte_val: I32 = hub_smtp_recv_byte(conn)
-        when byte_val < 0: break
-        ptr_write_u8(ptr_add(buf, pos as I32), byte_val as U8)
-        when byte_val == 10:
-            break
-        pos = pos + 1
-    ptr_write_u8(ptr_add(buf, pos as I32), 0)
-    when pos < 3: return -1
-    let d1: I32 = ptr_read_u8(buf) - 48
-    let d2: I32 = ptr_read_u8(ptr_add(buf, 1 as I32)) - 48
-    let d3: I32 = ptr_read_u8(ptr_add(buf, 2 as I32)) - 48
-    return d1 * 100 + d2 * 10 + d3
+        lines = lines + 1
+        when lines > 4096: return -1
+        let pos: I32 = 0
+        let eof: Bool = false
+        loop:
+            when pos >= buf_len - 1:
+                return -1
+            let byte_val: I32 = hub_smtp_recv_byte(conn)
+            when byte_val < 0:
+                when pos == 0:
+                    return -1
+                eof = true
+                break
+            ptr_write_u8(ptr_add(buf, pos as I32), byte_val as U8)
+            when byte_val == 10:
+                break
+            pos = pos + 1
+        ptr_write_u8(ptr_add(buf, pos as I32), 0)
+        when pos < 3: return -1
+        let d1: I32 = ptr_read_u8(buf) as I32 - 48
+        let d2: I32 = ptr_read_u8(ptr_add(buf, 1 as I32)) as I32 - 48
+        let d3: I32 = ptr_read_u8(ptr_add(buf, 2 as I32)) as I32 - 48
+        when d1 < 0 || d1 > 9 || d2 < 0 || d2 > 9 || d3 < 0 || d3 > 9:
+            return -1
+        code = d1 * 100 + d2 * 10 + d3
+        when eof || pos < 4: break
+        when ptr_read_u8(ptr_add(buf, 3 as I32)) != 45: break
+    return code
 
 # --------------------------------------------------------
 # High-level: send email via SMTP (with auth + TLS)
@@ -562,21 +667,44 @@ fn hub_smtp_build_content(msg: HubMessage) -> Ptr:
 fn hub_smtp_build_message(from: string, to: string, subject: string, body: string) -> HubMessage:
     # 头部与正文拼成 RFC 5322 全文存入载荷；收发件人存入 target/source
     let m: HubMessage = hub_message_create(0 as U16, null)
-    m.target = hub_text_cat2(to, "")
-    m.source = hub_text_cat2(from, "")
-    let content: Ptr = hub_text_cat2("From: ", from)
-    when content == null: return m
+    # ★NT-05：From/To/Subject 是邮件头字段，去掉 CR/LF 防头注入；
+    # 正文 body 不过滤换行（合法），其 DATA 注入面由 hub_smtp_dot_stuff 收口。
+    let cf: Ptr = hub_smtp_strip_crlf(from)
+    let ct: Ptr = hub_smtp_strip_crlf(to)
+    let cs: Ptr = hub_smtp_strip_crlf(subject)
+    when cf == 0 as Ptr || ct == 0 as Ptr || cs == 0 as Ptr:
+        when cf != 0 as Ptr: ptr_free(cf)
+        when ct != 0 as Ptr: ptr_free(ct)
+        when cs != 0 as Ptr: ptr_free(cs)
+        return m
+    m.target = hub_text_cat2(ct, "")
+    m.source = hub_text_cat2(cf, "")
+    let content: Ptr = hub_text_cat2("From: ", cf)
+    ptr_free(cf)
+    when content == null:
+        ptr_free(ct)
+        ptr_free(cs)
+        return m
     let l2: Ptr = hub_text_cat2(content, "\r\nTo: ")
     ptr_free(content)
-    when l2 == null: return m
-    let l3: Ptr = hub_text_cat2(l2, to)
+    when l2 == null:
+        ptr_free(ct)
+        ptr_free(cs)
+        return m
+    let l3: Ptr = hub_text_cat2(l2, ct)
     ptr_free(l2)
-    when l3 == null: return m
+    ptr_free(ct)
+    when l3 == null:
+        ptr_free(cs)
+        return m
     let l4: Ptr = hub_text_cat2(l3, "\r\nSubject: ")
     ptr_free(l3)
-    when l4 == null: return m
-    let l5: Ptr = hub_text_cat2(l4, subject)
+    when l4 == null:
+        ptr_free(cs)
+        return m
+    let l5: Ptr = hub_text_cat2(l4, cs)
     ptr_free(l4)
+    ptr_free(cs)
     when l5 == null: return m
     let l6: Ptr = hub_text_cat2(l5, "\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n")
     ptr_free(l5)

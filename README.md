@@ -30,9 +30,9 @@ git push github master && git push gitee master    # 同步两端
 
 | 主体 | 产物 | 职责 | 代码规模（实测） |
 |---|---|---|---|
-| **bsAgentClient** | `bin/bsclient` | 真窗口/无头统一客户端：只做「解树 → 算布局 → 画 → 回事件」四件事；`--window` 开真窗口，缺省无头出 PNG | `L6-app/gui` 8 只 / 7,965 行 |
+| **bsAgentClient** | `bin/bsclient` | 真窗口/无头统一客户端：只做「解树 → 算布局 → 画 → 回事件」四件事；`--window` 开真窗口，缺省无头出 PNG | `L6-app/gui` 8 只 / 8,456 行 |
 | **bsAgentClient（旧无头）** | `bin/bsclientgui` | 旧的无头 stdin 帧渲染工具，不开真窗口；保留给既有脚本 | `L6-app/gui` 1 只 |
-| **bsAgent** | `bin/bsagent` | 体系核心：系统提示、会话、工具调用、记忆、任务树、审批、LLM 端点 | `L6-app/agent` 44 只 / 18,977 行 |
+| **bsAgent** | `bin/bsagent` | 体系核心：系统提示、会话、工具调用、记忆、任务树、审批、LLM 端点 | `L6-app/agent` 103 只 / 56,923 行 |
 | **bs CLI** | `bin/bs` | 命令行门面：`ask` / `sessions` / `show` / `project` / `config` / `serve` / `rpc`（直调任意 agent JSON-RPC 方法）/ `-- <agent 参数>`（原样转交）/ `--approve all\|run,bash`（非交互审批白名单）/ `--ask`（本机交互审批），复用 ACP 客户端，退出码固定 | `L6-app/agent` 1 只 |
 
 三条不可协商的接缝：
@@ -83,7 +83,7 @@ sudo apt install libtcc-dev tcc
 ```bash
 make            # ① 编译引导器 → bin/bscc（默认用 tcc；实测约 3 秒）
 make bootstrap  # ② 自举出七个交付件：bshost / bslsp / bsagent / bs / bsclientgui / bsagentgui / bsclient（实测约 4.5 秒）
-make mcp        # ③ 可选：MCP 交付件 bin/sdfmcp + bin/imagemcp + bin/audiomcp + bin/videomcp + bin/guimcp + bin/gismcp + bin/binmcp + bin/docmcp（同 make sdfmcp / imagemcp / audiomcp / videomcp / guimcp / gismcp / binmcp / docmcp）
+make mcp        # ③ 可选：MCP 交付件 bin/sdfmcp + bin/imagemcp + bin/audiomcp + bin/videomcp + bin/guimcp + bin/gismcp + bin/binmcp + bin/docmcp + bin/cadmcp（同 make sdfmcp / imagemcp / audiomcp / videomcp / guimcp / gismcp / binmcp / docmcp / cadmcp）
 make sfx        # ④ 可选：自解压工具链 bin/sfxstub + bin/sfxpack（程序 + 资源打成一个单文件）
 ```
 
@@ -166,6 +166,16 @@ op 目录、回执读法与边界见 [`docs/gismcp.md`](docs/gismcp.md)。
 ```
 
 格式清单、回执读法与边界见 [`docs/docmcp.md`](docs/docmcp.md)。
+
+`cadmcp` 是 STEP (ISO 10303-21) 只读查看器：读取 `.step` 文件，报告实体/头部计数、
+常见实体类型计数、产品名、单位提示与原始点包围盒。Phase 0 只做解析，不做几何内核：
+
+```json
+{ "mcpServers": { "cadmcp": { "command": "<repo>/bin/cadmcp" } } }
+```
+
+用法、回执示例与边界见 [`docs/cadmcp.md`](docs/cadmcp.md)；内核路线图见
+[`plans/step_cad_kernel.md`](plans/step_cad_kernel.md)。
 
 `sfx` 是「自解压可执行文件」工具链：`bin/sfxstub` 是原生外壳，`bin/sfxpack` 把一棵目录
 （内层程序 + 资源）打成 ZIP 追加到外壳后面。运行产物时，外壳解包到临时目录、`chdir`
@@ -251,23 +261,23 @@ sudo supervisorctl reread && sudo supervisorctl update
 产品之下是三层地基，也是全仓代码量最大的部分：
 
 - **BS 语言**：为「生成成功率」而非「程序员体验」设计——语法唯一、特性最少、无隐式转换。**有浮点**（`F32` / `F64`，IEEE 754，见 `bootcompiler/lang_spec.md:164-165,182`），但浮点与整数/布尔之间**必须显式 `as`**，且浮点→整数溢出是 UB —— 收窄的是「隐式」，不是「浮点本身」。规范见 `bootcompiler/lang_spec.md`。
-- **编译器**：把自己定位成模型产出的**校验器与执行器**。两套实现互相差分验证：C 引导器 `bootcompiler/`（`compiler.c` 7,769 行 + `bscc_runtime.h` 5,599 行，2026-12-29 现算）+ BS 自举版（`L4-domain/compiler/` 10,515 行）——产物**逐字节一致**，这是「真自举」的判据，不是口号。
+- **编译器**：把自己定位成模型产出的**校验器与执行器**。两套实现互相差分验证：C 引导器 `bootcompiler/`（`compiler.c` 7,769 行 + `bscc_runtime.h` 5,634 行，2026-12-31 现算）+ BS 自举版（`L4-domain/compiler/` 10,516 行）——产物**逐字节一致**，这是「真自举」的判据，不是口号。
 - **hub 六层**：`L1-base` → `L6-app` 的支持库，统一 IR，格式即插件。
 
 ---
 
 ## 六、项目结构
 
-| 层 | 目录 | 职责 | 规模（2026-12-14 实测） |
+| 层 | 目录 | 职责 | 规模（2026-12-31 审计实测） |
 |---|---|---|---|
-| L1 基础 | `L1-base/` | cell / ptr / ref / slot / text / value | 14 只 · 4,544 行 |
-| L2 结构 | `L2-structure/` | array / map / tree / table / buffer + 统一 IR | 16 · 4,615 |
-| L3 交互 | `L3-interaction/` | message / event / command / rpc / 状态机 / 调度 | 11 · 1,972 |
-| L4 领域 | `L4-domain/` | codec / network / crypto / media / font / gui / ai-ml … | 204 · 116,706 |
-| L5 管道 | `L5-pipe/` | compile / doc / lsp / net / render 五条管道 | 6 · 4,867 |
-| L6 应用 | `L6-app/` | **agent / compiler / gui** 三个子系统 | 54 · 27,552 |
+| L1 基础 | `L1-base/` | cell / ptr / ref / slot / text / value | 15 只 · 4,932 行 |
+| L2 结构 | `L2-structure/` | array / map / tree / table / buffer + 统一 IR | 17 · 5,091 |
+| L3 交互 | `L3-interaction/` | message / event / command / rpc / 状态机 / 调度 | 10 · 1,885 |
+| L4 领域 | `L4-domain/` | codec / network / crypto / media / font / gui / ai-ml … | 233 · 157,985 |
+| L5 管道 | `L5-pipe/` | compile / doc / lsp / net / render 五条管道 | 6 · 5,843 |
+| L6 应用 | `L6-app/` | **agent / compiler / gui / sfx** 四个子系统 | 113 · 66,042 |
 
-六层共 **305 只 / 160,256 行**；加 `core.bs`、两套编译器与测试，全树 `.bs` 共 **930 只 / 303,062 行**（2026-12-14 实测，`git ls-files '*.bs'` 口径，不含未入库的临时目录）。
+六层 + `core.bs` 共 **400 只 / 254,989 行 / 9,451 个顶层 `fn`**（审计口径，逐模块见 [`docs/hub_audit_modules.md`](docs/hub_audit_modules.md)）；全树 `.bs`（含测试与夹具）以 `git ls-files '*.bs'` 现算为准。
 
 ---
 
@@ -275,15 +285,15 @@ sudo supervisorctl reread && sudo supervisorctl update
 
 ```bash
 make test   # 卫生扫描 + 静态扫描 + 金标回归 + 健壮性（含全量金标，长跑）
-make gates  # 一键门禁 67 道（bash tests/all_gates.sh，道数以 GATES 数组现算；历史读数：2026-12-14 41 道 66 分 59.1 秒、2026-12-20 D-37 起 42 道；2026-12-28 现算 61 道、2026-12-29 现算 67 道）
+make gates  # 一键门禁 69 道（bash tests/all_gates.sh，道数以 GATES 数组现算）
 make ci     # CI 入口，默认快档约 1 分钟；CI_MODE=--full 切全量
 # Windows 原生驱动器（GitHub 的 windows job 同一条）：
 powershell -File tests\run.ps1 -TempRedirect
 ```
 
-- **金标回归**（`tests/run.sh`）：**351 个用例**（`tests/cases/*.bs` 现有 351 支；另有 25 件 L1–L3 单元件与 1 份计划档，范围共 377 件）逐字节比对，收尾用 `SCOPE=` 守恒行自检「跑过的 + 通过的 + 跳过的 = 发现的」。★2026-12-14 最终全量实测：**PASS=348 FAIL=0 SKIPPED=29（欠金标 0）**，守恒行 `SCOPE=377 ✓`，`real 27 分 40.6 秒`（日志 `/tmp/final_chain11.log`，在重建后的 `bin/` 上取）。
+- **金标回归**（`tests/run.sh`）：**468 支用例**（`tests/cases/*.bs`；另有 25 件 L1–L3 单元件与 1 份计划档，范围共 494 件）逐字节比对，收尾用 `SCOPE=` 守恒行自检「跑过的 + 通过的 + 跳过的 = 发现的」；当前 `tests/expected/` 共 488 份金标。全量 PASS/SKIPPED 读数随树变化，以当次 `run.sh` 收尾的 `SCOPE=` 行为准。
 - **差分自举**：C 引导器与 BS 自复刻的产物**逐字节一致**——这是「我们真自举了」的判据。
-- **反向注入**：`tests/tools/inject_*.py` 42 支 + `tests/mutate_*.py` 16 支脚本主动改坏实现，验证门禁**真能变红**（改不红 = 门没在管事）。
+- **反向注入**：`tests/tools/inject_*.py` 48 支脚本主动改坏实现，验证门禁**真能变红**（改不红 = 门没在管事；早期独立的 `tests/mutate_*.py` 已并入 `inject_*`）。
 - **外部裁判**：图像 / 字幕 / 压缩等域另用 `Pillow` / `pysrt` / 系统 `gzip` 等外部实现逐字节对表，防止「自己验自己」。
 
 ### 大模型代码生成评测（2026-12-21 试点）
@@ -326,11 +336,11 @@ powershell -File tests\run.ps1 -TempRedirect
 ## 八、当前状态与边界
 
 - **版本 0.1.0，预发布**：语言与 API 仍会变，暂不建议用于生产。
-- **平台**：Linux x86-64 是主开发环境；Windows（MinGW-w64）构建链已闭合，2026-12-20 原生全量实测 `tests/run.ps1 -TempRedirect` **PASS=351 FAIL=1 SKIPPED=44（SCOPE=396，唯一红为缺 `lz4` 外部包）**，`mingw32-make` / `deps_preflight` / 门禁子集均已修通；macOS / Android 未验证。
+- **平台**：Linux x86-64 是主开发环境；Windows（MinGW-w64）构建链已闭合（原生回归入口 `tests/run.ps1 -TempRedirect`，读数随树变化）；macOS / Android 未验证。
 - **距最终交付的差距**：
   - 客户端 GUI：21 件控件、手风琴/选页/滚动/裁剪/光标形状/布局复用已落地；`GuiSurface` 之外的离屏面与 `present` 已裁决不做（`L6-app/gui/README.md` §十四 G11）；事件队列/帧循环未单独成模块（路由在 `gui_app_route` / `gui_interact.bs`，帧循环在 `gui_app_run()`，见 `L6-app/gui/README.md` §12.1）；中文 IME 的平台桥仍缺（UI 与事件链已就绪）。
   - 智能体三线：文档解析已注册 **58 支格式**（含 PDF / DOCX / XLSX / PPTX 文本子集，2026-12-30 实测 `G_DOC_OPS`）；SSH 加密族已闭环（X25519，2026-11-19）；机器学习已能在真实 GGUF 权重上推理（0.5B Qwen2 实测）并在图上训练/导出，真实规模任务仍待补。
-- **内部材料**：`bug.md`（3.7 MB / 38,219 行的缺陷账）、`DEBT.md`（36 条已知欠账）、`ARCH_REVIEW.md`（架构自审）、`plans/`（就绪计划与缺口表）是作者的过程记录，不是入门读物。
+- **内部材料**：`bug.md`（3.7 MB / 38,307 行的缺陷账）、`DEBT.md`（68 条已知欠账）、`ARCH_REVIEW.md`（架构自审）、`plans/release_readiness.md` 与 `plans/gap_todo.bs` 是作者的过程记录，不是入门读物。
 
 ---
 
@@ -356,8 +366,9 @@ powershell -File tests\run.ps1 -TempRedirect
 | 运行时全量审计 | [`docs/runtime_audit.md`](docs/runtime_audit.md) |
 | 跨平台桩清单（Windows） | [`docs/platform_stubs.md`](docs/platform_stubs.md) |
 | **Hub 库分层与逐模块审计** | [`docs/hub_audit.md`](docs/hub_audit.md) |
-| **Hub 逐模块审计附录（387 模块）** | [`docs/hub_audit_modules.md`](docs/hub_audit_modules.md) |
-| **Hub 可达性台账（60 条处置建议）** | [`docs/hub_reachability.md`](docs/hub_reachability.md) |
+| **STEP CAD 内核计划（Phase 0 解析器）** | [`plans/step_cad_kernel.md`](plans/step_cad_kernel.md) · [`docs/step_cad.md`](docs/step_cad.md) |
+| **Hub 逐模块审计附录（400 模块）** | [`docs/hub_audit_modules.md`](docs/hub_audit_modules.md) |
+| **Hub 可达性台账（处置建议）** | [`docs/hub_reachability.md`](docs/hub_reachability.md) |
 | **Hub 结构重复清单** | [`docs/hub_structural_dupes.md`](docs/hub_structural_dupes.md) |
 | agent 技能索引（审计/扩展/进化） | [`docs/agent_skills.md`](docs/agent_skills.md) |
 

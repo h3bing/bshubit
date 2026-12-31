@@ -380,11 +380,26 @@ fn hub_imap_select(c: Ptr, folder: string) -> Bool:
         ptr_free(cmd)
         return false
     ptr_free(cmd)
-    let response: Ptr = hub_imap_recv_line(c)
-    when response == null: return false
-    let status: I32 = hub_imap_parse_status(response)
-    ptr_free(response)
-    when status == IMAP_OK:
+    # ★NT-02：SELECT 成功前服务器必发多条 untagged（* N EXISTS / * FLAGS / * OK…），
+    # 旧实现只读一行就 parse_status，首行 "* 3 EXISTS" 在第一个空格后看到数字 → BAD，
+    # 选箱恒失败且残留行污染后续 SEARCH/FETCH。改成与 NOOP 同形：吞掉 '*'/'+' 行，
+    # 直到 tagged 终态 OK/NO/BAD。
+    let selected_ok: Bool = false
+    loop:
+        let response: Ptr = hub_imap_recv_line(c)
+        when response == null: break
+        let first: U8 = ptr_read_u8(response)
+        when first == 42 || first == 43:
+            ptr_free(response)
+            continue
+        let status: I32 = hub_imap_parse_status(response)
+        ptr_free(response)
+        when status == IMAP_OK:
+            selected_ok = true
+            break
+        when status == IMAP_NO || status == IMAP_BAD:
+            break
+    when selected_ok:
         # 存一份自有的邮箱名：close 会释放 conn+56，不能直接把调用方的指针塞进去
         let sel_old: Ptr = ptr_read_ptr(ptr_add(c, 56 as I32))
         when sel_old != null: ptr_free(sel_old)
@@ -393,8 +408,7 @@ fn hub_imap_select(c: Ptr, folder: string) -> Bool:
             ptr_memcpy(sel, folder, folder_len as U64)
             ptr_write_u8(ptr_add(sel, folder_len as I32), 0)
         ptr_write_ptr(ptr_add(c, 56 as I32), sel)
-        return true
-    return false
+    return selected_ok
 
 # --------------------------------------------------------
 # EXAMINE command (read-only select)
@@ -412,11 +426,23 @@ fn hub_imap_examine(c: Ptr, folder: string) -> Bool:
         ptr_free(cmd)
         return false
     ptr_free(cmd)
-    let response: Ptr = hub_imap_recv_line(c)
-    when response == null: return false
-    let status: I32 = hub_imap_parse_status(response)
-    ptr_free(response)
-    return status == IMAP_OK
+    # ★NT-02：与 SELECT/NOOP 同形，排空 untagged/continuation，只认 tagged 终态。
+    let examine_ok: Bool = false
+    loop:
+        let response: Ptr = hub_imap_recv_line(c)
+        when response == null: break
+        let first: U8 = ptr_read_u8(response)
+        when first == 42 || first == 43:
+            ptr_free(response)
+            continue
+        let status: I32 = hub_imap_parse_status(response)
+        ptr_free(response)
+        when status == IMAP_OK:
+            examine_ok = true
+            break
+        when status == IMAP_NO || status == IMAP_BAD:
+            break
+    return examine_ok
 
 # --------------------------------------------------------
 # SEARCH command
@@ -436,26 +462,44 @@ fn hub_imap_search(c: Ptr, query: string) -> I32:
         return -1
     ptr_free(cmd)
     # Read response
+    # ★NT-02：旧实现在第一条 untagged（* SEARCH 本身 parse 为 BAD）上就 break，
+    #  tagged OK 残留到 FETCH 被当成正文。改为：untagged/continuation 只参与计数并
+    #  继续读，直到 tagged 终态；且只在 "* SEARCH" 结果行上数 ID，避免把
+    #  "* 3 EXISTS" 的 3 误计为搜索结果。
     let count: I32 = 0
     loop:
         let line: Ptr = hub_imap_recv_line(c)
         when line == null: break
-        let status: I32 = hub_imap_parse_status(line)
+        let first: U8 = ptr_read_u8(line)
         let line_len: I32 = hub_bytes(line)
-        when ptr_read_u8(line) == 42:  # '*'
-            # Parse SEARCH results
-            let i: I32 = 0
-            loop:
-                when i >= line_len: break
-                when ptr_read_u8(ptr_add(line, i as I32)) >= 48 && ptr_read_u8(ptr_add(line, i as I32)) <= 57:
-                    count = count + 1
-                    # Skip number
-                    loop:
-                        when i >= line_len: break
-                        when ptr_read_u8(ptr_add(line, i as I32)) < 48 || ptr_read_u8(ptr_add(line, i as I32)) > 57:
-                            break
-                        i = i + 1
-                i = i + 1
+        when first == 42:  # '*'
+            let is_search: I32 = 0
+            when line_len >= 8:
+                when ptr_read_u8(line) == 42 && ptr_read_u8(ptr_add(line, 1 as I32)) == 32:
+                    when ptr_read_u8(ptr_add(line, 2 as I32)) == 83 && ptr_read_u8(ptr_add(line, 3 as I32)) == 69:
+                        when ptr_read_u8(ptr_add(line, 4 as I32)) == 65 && ptr_read_u8(ptr_add(line, 5 as I32)) == 82:
+                            when ptr_read_u8(ptr_add(line, 6 as I32)) == 67 && ptr_read_u8(ptr_add(line, 7 as I32)) == 72:
+                                is_search = 1
+            when is_search == 1:
+                # Parse SEARCH results：每个数字段计一条
+                let i: I32 = 0
+                loop:
+                    when i >= line_len: break
+                    when ptr_read_u8(ptr_add(line, i as I32)) >= 48 && ptr_read_u8(ptr_add(line, i as I32)) <= 57:
+                        count = count + 1
+                        # Skip number
+                        loop:
+                            when i >= line_len: break
+                            when ptr_read_u8(ptr_add(line, i as I32)) < 48 || ptr_read_u8(ptr_add(line, i as I32)) > 57:
+                                break
+                            i = i + 1
+                    i = i + 1
+            ptr_free(line)
+            continue
+        when first == 43:  # '+' continuation
+            ptr_free(line)
+            continue
+        let status: I32 = hub_imap_parse_status(line)
         ptr_free(line)
         when status == IMAP_OK || status == IMAP_NO || status == IMAP_BAD:
             break
@@ -484,15 +528,41 @@ fn hub_imap_fetch(c: Ptr, msg_id: I32) -> HubMessage:
         return m
     ptr_free(cmd)
     # Read response
-    let data_buf: Ptr = ptr_alloc(65536 as U64)
+    # ★NT-07：多分配 1 字节。拷贝条件允许 pos+line_len 到 65535、换行写到 65535，
+    # 随后结尾 NUL 可能落在偏移 65536；旧实现恰好分配 65536 → 1 字节越界写
+    # （HEAPGUARD hits=1）。65537 让结尾 NUL 恒在界内。
+    let data_buf: Ptr = ptr_alloc(65537 as U64)
     when data_buf == null: return m
     let pos: I32 = 0
     let data_cap: I32 = 65536
+    # ★NT-02/03：FETCH 正文是任意文本，可能以 '*'/'+' 开头、也可能含 "OK" 等词，
+    # 旧实现对每行 parse_status 并在首个 OK/NO/BAD（实际是首行 untagged FETCH 信封
+    # 被判 BAD）即 break，正文根本没读。改为只在「本命令 tag + 空格 + 终态码」的
+    # tagged 完成行结束；其余行（含 untagged 信封与正文）照旧拷入 data_buf。
+    let used_tag: I32 = ptr_read_i32(ptr_add(c, 64 as I32)) - 1
+    let tagp: Ptr = hub_string(used_tag)
+    let tagl: I32 = hub_bytes(tagp)
     loop:
         let line: Ptr = hub_imap_recv_line(c)
         when line == null: break
-        let status: I32 = hub_imap_parse_status(line)
         let line_len: I32 = hub_bytes(line)
+        let is_done: I32 = 0
+        when line_len > tagl:
+            let tmatch: I32 = 1
+            let ti: I32 = 0
+            loop:
+                when ti >= tagl: break
+                when ptr_read_u8(ptr_add(line, ti)) != ptr_read_u8(ptr_add(tagp, ti)):
+                    tmatch = 0
+                    break
+                ti = ti + 1
+            when tmatch == 1 && ptr_read_u8(ptr_add(line, tagl as I32)) == 32:
+                let tstatus: I32 = hub_imap_parse_status(line)
+                when tstatus == IMAP_OK || tstatus == IMAP_NO || tstatus == IMAP_BAD:
+                    is_done = 1
+        when is_done == 1:
+            ptr_free(line)
+            break
         # Copy data
         when pos + line_len < data_cap:
             ptr_memcpy(ptr_add(data_buf, pos as I32), line, line_len as U64)
@@ -500,12 +570,12 @@ fn hub_imap_fetch(c: Ptr, msg_id: I32) -> HubMessage:
             ptr_write_u8(ptr_add(data_buf, pos as I32), 10)
             pos = pos + 1
         ptr_free(line)
-        when status == IMAP_OK || status == IMAP_NO || status == IMAP_BAD:
-            break
+    ptr_free(tagp)
     ptr_write_u8(ptr_add(data_buf, pos as I32), 0)
-    # Set message body
-    let msg_body: Ptr = data_buf
-    m.payload = hub_text_create(msg_body) as Ptr
+    # ★NT-03：data_buf 本身就是拥有的正文缓冲（ptr_alloc，随 m.payload 移交）。
+    # 旧代码 hub_text_create(msg_body) as Ptr 把 48 字节 HubText 值视图当指针 ——
+    # 数据指针在视图 +40，读到的是视图头部字节，payload 恒为 1 字节垃圾。
+    m.payload = data_buf
     return m
 
 # --------------------------------------------------------

@@ -79,6 +79,14 @@ fn c_bytes(n: I32) -> Ptr:
     C_POS = C_POS + n
     return buf
 
+# 定长 TEXT/RAW：缓冲所有权移交 arena 文本池（旧 ir_text/ir_raw_bytes 不接管 → 泄漏）
+fn c_text_owned(a: Ptr, n: I32) -> U64:
+    return ir_text_take(a, c_bytes(n))
+
+# 不定长串的最终拼接缓冲移交 arena（中间 seg/旧 acc 由 c_indef_string 自行释放）
+fn c_take_text(a: Ptr, p: Ptr) -> U64:
+    return ir_text_take(a, p)
+
 # 读头部：返回 主类型*32 + 附加信息
 fn c_head() -> I32:
     let b: I32 = c_u8()
@@ -101,10 +109,16 @@ fn c_arg(ai: I32) -> I32:
 # 一、值解码：直接产出 IR 句柄
 # ----------------------------------------------------------------
 
-fn c_dec_value(a: Ptr) -> U64:
+# 嵌套容器递归上限（旧 map/array/value 互递归无界，数万层栈耗尽）
+const CBOR_MAX_DEPTH: I32 = 256
+
+fn c_dec_value(a: Ptr, depth: I32) -> U64:
     let h: I32 = c_head()
     let mt: I32 = h / 32
     let ai: I32 = h - mt * 32
+    when depth > CBOR_MAX_DEPTH:
+        C_FAIL = 1 as U8
+        return 0 as U64
     # 简单值/浮点（主类型 7）
     when mt == 7:
         when ai == 20:
@@ -147,34 +161,34 @@ fn c_dec_value(a: Ptr) -> U64:
             let ib: Ptr = c_indef_string(CBOR_MT_BYTES)
             when C_FAIL == 1:
                 return 0 as U64
-            return ir_raw_bytes(a, ib, C_INDL_LEN as U32)
+            return hub_ir_raw_owned(a, ib, C_INDL_LEN)
         let bn: I32 = c_arg(ai)
-        return ir_raw_bytes(a, c_bytes(bn), bn as U32)
+        return hub_ir_raw_owned(a, c_bytes(bn), bn)
     when mt == CBOR_MT_TEXT:
         when ai == 31:
             let it: Ptr = c_indef_string(CBOR_MT_TEXT)
             when C_FAIL == 1:
                 return 0 as U64
-            let th: U64 = ir_text(a, it)
+            let th: U64 = c_take_text(a, it)
             # 显式写长度（拼接缓冲按 C_INDL_LEN 分配，与 strlen 一致但直接落格更稳）
             let tn: Ptr = ir_get(a, th)
             when tn != 0:
                 *(ptr_add(tn, 48) as *U32) = C_INDL_LEN as U32
             return th
-        return ir_text(a, c_bytes(c_arg(ai)))
+        return c_text_owned(a, c_arg(ai))
     when mt == CBOR_MT_ARRAY:
         when ai == 31:
-            return c_dec_array(a, -1)
-        return c_dec_array(a, c_arg(ai))
+            return c_dec_array(a, -1, depth)
+        return c_dec_array(a, c_arg(ai), depth)
     when mt == CBOR_MT_MAP:
         when ai == 31:
-            return c_dec_map(a, -1)
-        return c_dec_map(a, c_arg(ai))
+            return c_dec_map(a, -1, depth)
+        return c_dec_map(a, c_arg(ai), depth)
     C_FAIL = 1 as U8
     return 0 as U64
 
 # 映射解码：n 为键值对数（n<0 = 不定长，读到 0xff 断路器）→ MAP 子链（PAIR 按到达序）
-fn c_dec_map(a: Ptr, n: I32) -> U64:
+fn c_dec_map(a: Ptr, n: I32, depth: I32) -> U64:
     let m: U64 = ir_map(a)
     let i: I32 = 0
     loop:
@@ -185,9 +199,9 @@ fn c_dec_map(a: Ptr, n: I32) -> U64:
             when h == 0xff:
                 break
             C_POS = C_POS - 1
-            let kh: U64 = c_dec_value(a)
-            let key: Ptr = hub_ir_key_text(a, kh)
-            let vh: U64 = c_dec_value(a)
+            let kh: U64 = c_dec_value(a, depth + 1)
+            let key: Ptr = hub_ir_key_ptr(a, kh)
+            let vh: U64 = c_dec_value(a, depth + 1)
             when C_FAIL == 1:
                 break
             let pr: U64 = ir_pair(a, key, vh)
@@ -195,9 +209,9 @@ fn c_dec_map(a: Ptr, n: I32) -> U64:
         else:
             when i >= n:
                 break
-            let kh2: U64 = c_dec_value(a)
-            let key2: Ptr = hub_ir_key_text(a, kh2)
-            let vh2: U64 = c_dec_value(a)
+            let kh2: U64 = c_dec_value(a, depth + 1)
+            let key2: Ptr = hub_ir_key_ptr(a, kh2)
+            let vh2: U64 = c_dec_value(a, depth + 1)
             when C_FAIL == 1:
                 break
             let pr2: U64 = ir_pair(a, key2, vh2)
@@ -216,32 +230,41 @@ fn c_indef_string(mt: I32) -> Ptr:
     let acc: Ptr = hub_calloc(1, 1)
     loop:
         when C_FAIL == 1:
-            return acc
+            # 失败时调用方不会接管返回指针，就地释放已累积缓冲，避免错误路径泄漏
+            hub_free(acc)
+            return 0 as Ptr
         let h: I32 = c_head()
         when h == 0xff:
             break
         # 每个分块必须是同主类型的定长串
         when h / 32 != mt:
             C_FAIL = 1 as U8
-            return acc
+            hub_free(acc)
+            return 0 as Ptr
         let ai: I32 = h - mt * 32
         # 分块串 ai 0..27 全合法（0..23 短长度、24..27 长度域）；28..30 保留、31 禁止嵌套
         when ai > 27:
             C_FAIL = 1 as U8
-            return acc
+            hub_free(acc)
+            return 0 as Ptr
         let n: I32 = c_arg(ai)
         let seg: Ptr = c_bytes(n)
         when C_FAIL == 1:
-            return acc
+            hub_free(seg)
+            hub_free(acc)
+            return 0 as Ptr
         let merged: Ptr = hub_calloc((C_INDL_LEN + n + 1) as U64, 1)
         hub_memcpy(merged, acc, C_INDL_LEN as U64)
         hub_memcpy(hub_ptr_add(merged, C_INDL_LEN), seg, n as U64)
+        # 旧 acc 与分块 seg 都已拷入 merged，立即释放（旧代码两块都泄漏）
+        hub_free(acc)
+        hub_free(seg)
         C_INDL_LEN = C_INDL_LEN + n
         acc = merged
     return acc
 
 # 不定长数组/映射：读到断路器为止，元素数不限
-fn c_dec_array(a: Ptr, n: I32) -> U64:
+fn c_dec_array(a: Ptr, n: I32, depth: I32) -> U64:
     let s: U64 = ir_seq(a)
     let i: I32 = 0
     loop:
@@ -253,14 +276,14 @@ fn c_dec_array(a: Ptr, n: I32) -> U64:
             when h == 0xff:
                 break
             C_POS = C_POS - 1
-            let vh: U64 = c_dec_value(a)
+            let vh: U64 = c_dec_value(a, depth + 1)
             when C_FAIL == 1:
                 break
             ir_append_child(a, s, vh)
         else:
             when i >= n:
                 break
-            let vh2: U64 = c_dec_value(a)
+            let vh2: U64 = c_dec_value(a, depth + 1)
             ir_append_child(a, s, vh2)
             i = i + 1
     when C_FAIL == 1:
@@ -274,7 +297,7 @@ fn cbor_decode(data: Ptr, n: I32) -> Ptr:
     C_LEN = n
     C_FAIL = 0 as U8
     let a: Ptr = ir_arena_create(64)
-    let root: U64 = c_dec_value(a)
+    let root: U64 = c_dec_value(a, 0)
     when C_FAIL == 1 || root == 0 as U64 || ir_kind(a, root) != IR_KIND_MAP:
         ir_arena_free(a)
         return 0 as Ptr

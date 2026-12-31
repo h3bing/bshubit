@@ -85,22 +85,22 @@
 | ID | 指标 | 目标 | 现状 | 状态 | 复算命令 |
 |---|---|---|---|---|---|
 | D1 | 依赖违规 | 0 | **0**（`scan.sh` 380/380 干净） | ✅ | `bash tests/scan.sh` |
-| D2 | 头注 8/8 完整率 | ≥ 95% | **394/394 = 100%** | ✅ | 见 §7 片段 |
-| D3 | `@score` 覆盖率 | 100% | **394/394 = 100%** | ✅ | `python3 tests/tools/module_score.py --report` |
+| D2 | 头注 8/8 完整率 | ≥ 95% | **395/395 = 100%** | ✅ | 见 §7 片段 |
+| D3 | `@score` 覆盖率 | 100% | **395/395 = 100%** | ✅ | `python3 tests/tools/module_score.py --report` |
 | D4 | 零引用函数 | ≤ 基线 372（不增长） | **343 / 基线 372** | ✅ | `python3 tests/tools/l46_idle.py --report` |
 | D5 | N 变体分派注册表 | 全部走表，不写级联 | **7 个 Ops 视图 / 7 个 `find_ops`**（Backend/CompileStage/DocFormat/LlmTransport/NetProtocol/RenderTarget/Widget） | ✅ | `grep -rhoE 'view [A-Za-z]+Ops' L4-domain L5-pipe L6-app --include='*.bs' \| sort -u` |
 | D6 | 占位段位（有常量无承载者） | 0 或显式标注 | **1 个显式标注**：`HUB_GUI_EVENTQ=1303` 标"未落地"；`HUB_SSH_CRYPTO=412` 由 `hub_ssh_proto` 草稿承载 | ✅ | `grep -n 'HUB_GUI_EVENTQ\|HUB_SSH_CRYPTO' core.bs` |
-| D7 | 已评分模块的 S/A 比例 | ≥ 80% | **351/394 = 89.1%**（S 15 + A 336 + B 43） | ✅ | `python3 tests/tools/module_score.py --report` |
+| D7 | 已评分模块的 S/A 比例 | ≥ 80% | **352/395 = 89.1%**（S 15 + A 337 + B 43） | ✅ | `python3 tests/tools/module_score.py --report` |
 | D8 | `@score` 证据一致性 | PASS | **PASS** | ✅ | `bash tests/module_score_gate.sh` |
 
 **结论**：D 面 8/8，占位段位已显式标注：
 - `D1=0` 说明六层依赖铁律是机器检查的，不是约定；
-- `D2=100%` 已达标（394/394，0 个模块缺字段）；
-- `D3=100%` 已清零（394 个模块全部有 `@score`）；
+- `D2=100%` 已达标（395/395，0 个模块缺字段）；
+- `D3=100%` 已清零（395 个模块全部有 `@score`）；
 - `D6`：`HUB_GUI_EVENTQ` 显式标"未落地"，`HUB_SSH_CRYPTO` 由 `hub_ssh_proto` 承载。
 
 > **2026-12-29 逐层/逐模块复核**：上述 8 条是高层指标，未覆盖"L4 子域环 / 62 个 test-only 模块 / 精确重复 / 风格方言"。
-> 展开见 [`docs/hub_audit.md`](hub_audit.md)（H1–H10 + 394 模块附录）。**H2 已于 2026-12-29 修复**（`hub_imagedoc`/`hub_timeline_render`/`hub_font_color` → gui，`tls_session_ops` → network；全量/used-only 子域 SCC 均为空），当前 **H7（@score 100%）已 ✅**，H3/H4/H5/H6/H8/H9/H10 为 ⚠️。
+> 展开见 [`docs/hub_audit.md`](hub_audit.md)（H1–H10 + 395 模块附录）。**H2 已于 2026-12-29 修复**（`hub_imagedoc`/`hub_timeline_render`/`hub_font_color` → gui，`tls_session_ops` → network；全量/used-only 子域 SCC 均为空），当前 **H7（@score 100%）已 ✅**，H3/H4/H5/H6/H8/H9/H10 为 ⚠️。
 
 ### D 面细化：裸 `Ptr` vs hub 规范结构（2026-12-29）
 
@@ -137,7 +137,7 @@ grep -rhoE 'fn [a-z_0-9]+\([^)]*\bHub(Slice|Map|Text|Array|Table|IrModel|Buffer|
 | ~~**P1**~~ | ~~按模块性能基准只覆盖 59 个热点~~ | **59 个 perf=3、328 个 perf=2** | 已按“热点有实测+上限，非热点不伪造基准”收口；详见 `docs/module_score.md` 五·一 |
 | ~~**P2**~~ | ~~错误码表 3 个"登记位未实现"~~ | **已做（2026-12-30）**：活动表只留会发射的码；4 个登记位/历史码移到 §18.3 | 无 |
 | ~~**P2**~~ | ~~2 个占位段位~~ | **已做（2026-12-30）**：`HUB_GUI_EVENTQ` 显式标"未落地"，`HUB_SSH_CRYPTO` 由 `hub_ssh_proto` 承载 | 无 |
-| ~~**P3**~~ | ~~头注 8/8 率 94.0%（23 个模块缺字段）~~ | **已做（2026-12-30）**：19 个缺字段模块全部补齐；**394/394 = 100%** | 无 |
+| ~~**P3**~~ | ~~头注 8/8 率 94.0%（23 个模块缺字段）~~ | **已做（2026-12-30）**：19 个缺字段模块全部补齐；**395/395 = 100%** | 无 |
 | **P3** | 22 个"可 BS 化"运行时候选已处置，但 **0 个可安全迁移** | `docs/RUNTIME_DEPS.md` 两节；`runtime_audit.py` | 若再减：改 codegen 并重 bootstrap / 给 BS 加受控状态原语 / 升级 `hub_stat` 为 wide |
 
 ---
@@ -167,7 +167,7 @@ python3 tests/tools/l46_idle.py --report
 bash tests/module_score_gate.sh
 ```
 
-> 硬门禁（`scan.sh` / `syntax_surface.sh` / `runtime_*` / `module_score_gate.sh`）已在 `tests/all_gates.sh` 的 67 道里；
+> 硬门禁（`scan.sh` / `syntax_surface.sh` / `runtime_*` / `module_score_gate.sh`）已在 `tests/all_gates.sh` 的 69 道里；
 > 本文件的 A/B/C/D 指标是**目标层**，硬门禁是**判据层**，两者不重复。
 
 ---

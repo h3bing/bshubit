@@ -342,6 +342,20 @@ fn hub_pop3_list(conn: Ptr, msg_id: I32) -> Ptr:
     let buf: Ptr = ptr_read_ptr(ptr_add(conn, 56 as I32))
     when buf == null: return null
     when hub_pop3_read_line(conn, buf, 4096) < 0: return null
+    when msg_id > 0: return buf
+    # LIST 全量是多行响应：+OK 行之后还有列表行与单独的 "." 终止行。
+    # 旧实现只读第一行，剩余行会污染后续命令（NT P3-3）。这里用临时缓冲排空到 "."，
+    # 保留 buf 中第一行返回给调用方。
+    let tmp: Ptr = ptr_alloc(4096 as U64)
+    when tmp == null: return buf
+    let guard: I32 = 0
+    loop:
+        guard = guard + 1
+        when guard > 100000: break
+        let n: I32 = hub_pop3_read_line(conn, tmp, 4096)
+        when n < 0: break
+        when n == 1 && ptr_read_u8(tmp) == 46: break
+    ptr_free(tmp)
     return buf
 
 # --------------------------------------------------------
@@ -366,39 +380,77 @@ fn hub_pop3_retr(conn: Ptr, msg_id: I32) -> HubMessage:
     let pos: I32 = hub_pop3_read_line(conn, buf, 4096)
     when pos < 3: return m
     when ptr_read_u8(buf) != 43: return m  # not '+'
-    # Read multiline data until .\r\n（复用 L2 缓冲结构，自动扩容避免截断）
+    # Read multiline data until 终止行 "." CRLF（HubBuffer 自动扩容）。
+    # ★NT-04：旧实现用「末三字节 == \r\n.」判终止，会把点填充行 "..x" 的第一个点
+    # 误判成终止（RFC 1939：行首 '.' 在线上双写为 '..'，接收侧去填充；只有单独
+    # 一行的 '.' 才是终止）。改为行首状态机：行首遇 '.' 后看下一字节裁决
+    # （'.' → 输出一个点；CR/LF → 终止；其它 → 丢弃前导点保留该字节）。
     let data_buf: HubBuffer = buffer_create(65536)
-    let byte_tmp: Ptr = ptr_alloc(1 as U64)
-    when byte_tmp == null:
-        buffer_free(data_buf)
-        return m
+    let wp: I32 = 0
+    let at_line_start: I32 = 1
+    let dot_pending: I32 = 0
+    let retr_done: Bool = false
     loop:
+        when retr_done: break
         let b: I32 = hub_pop3_read_byte(conn)
         when b < 0: break
-        ptr_write_u8(byte_tmp, b as U8)
-        buffer_write(data_buf, byte_tmp, 1 as U32)
-        # Check for .\r\n termination
-        let wp: I32 = data_buf.write_pos as I32
-        when wp >= 3:
-            let b0: U8 = ptr_read_u8(ptr_add(data_buf.data, (wp - 3) as I32))
-            let b1: U8 = ptr_read_u8(ptr_add(data_buf.data, (wp - 2) as I32))
-            let b2: U8 = ptr_read_u8(ptr_add(data_buf.data, (wp - 1) as I32))
-            when b0 == 13 && b1 == 10 && b2 == 46:
-                # Remove the leading .\r\n (was actually \n.\r\n)
-                data_buf.write_pos = (wp - 2) as U32
-                # 终止行是 ".CRLF"：上一步断在 "."，还要吃掉终止的 CRLF，
-                # 否则后续命令会先把残留的空行读成回应而错位（TLS/明文同此）。
-                loop:
-                    let t: I32 = hub_pop3_read_byte(conn)
-                    when t < 0: break
-                    when t == 10: break
-                break
-    let data_pos: I32 = data_buf.write_pos as I32
+        when dot_pending == 1:
+            dot_pending = 0
+            when b == 46:
+                # ".." 是点填充：还原为一个 '.'
+                buffer_ensure(data_buf, 1 as U32)
+                ptr_write_u8(ptr_add(data_buf.data, wp as I32), 46 as U8)
+                wp = wp + 1
+                data_buf.write_pos = wp as U32
+                at_line_start = 0
+            else when b == 13:
+                # 可能是终止 ".\r\n"：再吃一个字节，期望 '\n'
+                let b2: I32 = hub_pop3_read_byte(conn)
+                when b2 == 10:
+                    retr_done = true
+                else:
+                    # 畸形序列：把 '.'、CR 与后续字节当普通内容保留
+                    buffer_ensure(data_buf, 3 as U32)
+                    ptr_write_u8(ptr_add(data_buf.data, wp as I32), 46 as U8)
+                    wp = wp + 1
+                    ptr_write_u8(ptr_add(data_buf.data, wp as I32), 13 as U8)
+                    wp = wp + 1
+                    when b2 >= 0:
+                        ptr_write_u8(ptr_add(data_buf.data, wp as I32), b2 as U8)
+                        wp = wp + 1
+                    data_buf.write_pos = wp as U32
+                    at_line_start = 0
+            else when b == 10:
+                # 容忍裸 LF 形式的终止
+                retr_done = true
+            else:
+                # 行首单点后随普通字符：按去填充规则丢弃前导 '.'，保留 b
+                buffer_ensure(data_buf, 1 as U32)
+                ptr_write_u8(ptr_add(data_buf.data, wp as I32), b as U8)
+                wp = wp + 1
+                data_buf.write_pos = wp as U32
+                at_line_start = 0
+            continue
+        # 普通态：行首的 '.' 先挂起，由下一字节裁决（不立即写入）
+        when at_line_start == 1 && b == 46:
+            dot_pending = 1
+            continue
+        buffer_ensure(data_buf, 1 as U32)
+        ptr_write_u8(ptr_add(data_buf.data, wp as I32), b as U8)
+        wp = wp + 1
+        data_buf.write_pos = wp as U32
+        when b == 10:
+            at_line_start = 1
+        else:
+            at_line_start = 0
     buffer_ensure(data_buf, 1 as U32)
-    ptr_write_u8(ptr_add(data_buf.data, data_pos), 0)
-    ptr_free(byte_tmp)
-    # Set message body
-    let msg_body: Ptr = data_buf.data
+    ptr_write_u8(ptr_add(data_buf.data, wp as I32), 0 as U8)
+    data_buf.write_pos = wp as U32
+    # ★NT-04：旧代码算出 msg_body 却没回填，RETR 恒返回空消息。data_buf.data
+    # 是 buffer_create 分配、buffer_ensure 可能扩容过的正文缓冲，这里随
+    # m.payload 移交所有权（调用方/arena 回收，与 hub_imap_fetch 同形）；
+    # 不能再 buffer_free(data_buf)，否则会释放 payload。
+    m.payload = data_buf.data
     return m
 
 # --------------------------------------------------------

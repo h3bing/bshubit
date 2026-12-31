@@ -314,3 +314,24 @@ bash tests/run.sh =docmcp
 ```
 
 边界：不执行宏/不联网；入参解码后 32 MiB、二进制直回 8 MiB；解析失败回 `isError:true`。
+
+---
+
+## 十四、cadmcp：STEP（ISO 10303-21）查看 MCP
+
+Phase 0 的 STEP 只读查看器：解析 STEP 物理文件，返回实体计数、常见实体类型计数、产品名、
+单位提示与原始 `CARTESIAN_POINT` 包围盒。不做几何内核/三角化/布尔（Phase 1/2+ 再接）。
+
+| 工具 | 参数 | 作用 |
+|---|---|---|
+| `help` | 无 | 手册 |
+| `inspect` | `path` | 实体/头部计数、点/顶点/边/面/壳/实体/产品数、产品名、单位提示、原始点 bbox |
+
+```bash
+make cadmcp
+bin/bshost L6-app/agent/mcp/cadmcp.bs --run < requests.jsonl
+bash tests/run.sh =cadmcp
+```
+
+边界：Phase 0 仅解析语法与引用结构；不做 EXPRESS 语义校验、NURBS/B-rep、三角化、布尔、
+STEP 写回；`bbox` 不含装配变换/单位换算。路线图见 `plans/step_cad_kernel.md`。

@@ -95,6 +95,7 @@
 #   bslsp_features.sh        bslsp 能力（2026-12-10 加）：definition 使用点→声明点行列逐格、空白处必须 null；completion 顶层声明带 kind（fn=3 / let|const=6）、空文档必须空 items 〔上限 60 秒〕
 #   tls13_con_gate.sh        TLS 1.3 端到端（2026-12-11 加）：对 openssl s_server -tls1_3 真握手 + 应用数据；空信任锚 / 错主机名两负路必须 -9 〔上限 120 秒〕
 #   sfx_gate.sh              SFX 自解压往返（2026-12-30 加）：bshost 编内层程序→sfxpack 目录打 ZIP 追加 32B trailer→运行产物；必须解包/chdir/exec 内层、stdout/argv/退出码对上、资源落盘，裸 stub 必须拒（magic 不符）；机制见 docs/sfx.md 〔上限 120 秒〕
+#   cad_gate.sh              CAD/STEP 门禁（2026-12-31 加）：step21 / step_mesh / step_view / cadmcp 四案金标比对 〔上限 120 秒〕
 #
 # ★这两道**共用**夹具单 `tests/diag_utf8_cases.sh`（档数由夹具单现算，全在临时目录里造、不入库）：
 #   `diag_utf8` 判**形状**（诊断文本自己可严格解码），`diag_bytesync` 判**差分**
@@ -362,6 +363,7 @@ GATES=(
   "bslsp_features.sh:LSP 能力:60"
   "tls13_con_gate.sh:TLS 1.3 端到端:120"
   "sfx_gate.sh:SFX 自解压往返:120"
+  "cad_gate.sh:CAD STEP 门禁:120"
 )
 # ★默认集的条数（§302）：**在这里**取，不是在 `--full` 追加之后 —— 下面那道逐道比对
 #   靠它区分「该在头部表里有一行」与「全语料那三道、本来不进表」。

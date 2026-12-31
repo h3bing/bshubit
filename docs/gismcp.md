@@ -14,7 +14,7 @@
 ## 一、怎么跑
 
 ```bash
-# ① 构建交付件（make mcp 一次建八个 MCP）
+# ① 构建交付件（make mcp 一次建九个 MCP）
 make gismcp            # → bin/gismcp
 
 # ② 直接起服务（stdio，一行一条 JSON-RPC）

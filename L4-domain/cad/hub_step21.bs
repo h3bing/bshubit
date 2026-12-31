@@ -1,0 +1,918 @@
+# ================================================================
+# @title: HubStep21 — STEP Part 21 物理文件解析器
+# @layer: L4-domain
+# @category: cad
+# @description: ISO 10303-21（STEP 物理文件）解析：ISO-10303-21 魔数、可选 HEADER、
+#   一个或多个 DATA 段、END-ISO-10303-21 收尾；实体 `#id = TYPE(...)` 落 HubIrModel：
+#   根 MAP{ "header": SEQ, "data": SEQ }，实体 MAP{ "#name": 类型名, "id": INT, "args": SEQ }；
+#   参数支持字符串（'' 转义）、整数/实数、`.ENUM.`/`.T.`/`.F.`、`#ref`、`$`、`*`、
+#   列表 `( ... )`/`[ ... ]`、类型化参数 `TYPE(value)`、复杂实体 `(TYPE(...) ...)`。
+#   只解析语法与引用结构，不做 EXPRESS 语义校验（Phase 1 再接 schema）。
+# @related: L2-structure/hub_ir.bs, docs/step_cad.md, plans/step_cad_kernel.md
+# @ai_keywords: step, ISO-10303-21, Part 21, cad, parser, EXPRESS, L4
+# @usage: m = hub_step21_parse(data, n)；n = hub_step21_entity_count(m)；rc = hub_step21_bbox(m, out)
+# @complexity: medium
+# @score: doc=4 fn=4 perf=2 test=4 avg=3.50 grade=A trust=yes
+# ================================================================
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_text.bs"
+import "L2-structure/hub_ir.bs"
+
+# 错误码（hub_step21_error 返回；0 = 成功）
+const STEP21_OK: I32 = 0
+const STEP21_ERR_ARG: I32 = -1
+const STEP21_ERR_MAGIC: I32 = -2
+const STEP21_ERR_SYNTAX: I32 = -3
+const STEP21_ERR_EOF: I32 = -4
+const STEP21_ERR_STRING: I32 = -5
+const STEP21_ERR_DEPTH: I32 = -6
+const STEP21_ERR_MEM: I32 = -7
+
+const STEP21_MAX_DEPTH: I32 = 64
+
+view HubStepBBox:
+    min_x: F64 @ 0
+    min_y: F64 @ 8
+    min_z: F64 @ 16
+    max_x: F64 @ 24
+    max_y: F64 @ 32
+    max_z: F64 @ 40
+    count: I32 @ 48
+
+const HUB_STEP_BBOX_SIZE = 56
+
+# 解析游标（单线程顺序调用；每次 hub_step21_parse 重置）
+let G_STEP_SRC: Ptr = 0 as Ptr
+let G_STEP_LEN: I32 = 0
+let G_STEP_POS: I32 = 0
+let G_STEP_ERR: I32 = 0
+
+fn hub_step21_error() -> I32:
+    return G_STEP_ERR
+
+fn hub_step21_pos() -> I32:
+    return G_STEP_POS
+
+# ----------------------------------------------------------------
+# 一、字符游标
+# ----------------------------------------------------------------
+
+fn sp_ch() -> I32:
+    when G_STEP_POS >= G_STEP_LEN:
+        return 0
+    return ptr_read_u8(ptr_add(G_STEP_SRC, G_STEP_POS)) as I32
+
+fn sp_at(off: I32) -> I32:
+    let p: I32 = G_STEP_POS + off
+    when p < 0 || p >= G_STEP_LEN:
+        return 0
+    return ptr_read_u8(ptr_add(G_STEP_SRC, p)) as I32
+
+fn sp_adv() -> Void:
+    G_STEP_POS = G_STEP_POS + 1
+    return
+
+fn sp_is_alpha(c: I32) -> Bool:
+    when (c >= 65 && c <= 90) || (c >= 97 && c <= 122):
+        return true
+    return c == 95
+
+fn sp_is_digit(c: I32) -> Bool:
+    return c >= 48 && c <= 57
+
+fn sp_is_ident(c: I32) -> Bool:
+    when (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95:
+        return true
+    return false
+
+# 跳过空白与 /* ... */ 注释（支持嵌套）；未闭合把 G_STEP_ERR 置为 UNCLOSED。
+fn sp_skip_ws() -> Void:
+    loop:
+        when G_STEP_ERR != 0:
+            return
+        let c: I32 = sp_ch()
+        when c == 32 || c == 9 || c == 10 || c == 13:
+            sp_adv()
+        else when c == 47 && sp_at(1) == 42:
+            sp_adv()
+            sp_adv()
+            let depth: I32 = 1
+            loop:
+                when depth <= 0 || G_STEP_POS >= G_STEP_LEN:
+                    break
+                let cc: I32 = sp_ch()
+                when cc == 47 && sp_at(1) == 42:
+                    depth = depth + 1
+                    sp_adv()
+                    sp_adv()
+                else when cc == 42 && sp_at(1) == 47:
+                    depth = depth - 1
+                    sp_adv()
+                    sp_adv()
+                else:
+                    sp_adv()
+            when depth > 0:
+                G_STEP_ERR = STEP21_ERR_STRING
+                return
+        else:
+            return
+    return
+
+fn sp_word_is(lit: Ptr) -> Bool:
+    let l: I32 = hub_strlen(lit)
+    when l <= 0:
+        return false
+    when G_STEP_POS + l > G_STEP_LEN:
+        return false
+    let i: I32 = 0
+    loop:
+        when i >= l:
+            break
+        let a: I32 = ptr_read_u8(ptr_add(G_STEP_SRC, G_STEP_POS + i)) as I32
+        let b: I32 = ptr_read_u8(ptr_add(lit, i)) as I32
+        when a != b:
+            return false
+        i = i + 1
+    when G_STEP_POS + l < G_STEP_LEN:
+        let nc: I32 = ptr_read_u8(ptr_add(G_STEP_SRC, G_STEP_POS + l)) as I32
+        when sp_is_ident(nc):
+            return false
+    return true
+
+fn sp_accept_word(lit: Ptr) -> Bool:
+    sp_skip_ws()
+    when G_STEP_ERR != 0:
+        return false
+    when sp_word_is(lit) == false:
+        return false
+    G_STEP_POS = G_STEP_POS + hub_strlen(lit)
+    return true
+
+fn sp_expect_semi() -> I32:
+    sp_skip_ws()
+    when G_STEP_ERR != 0:
+        return -1
+    when sp_ch() != 59:
+        G_STEP_ERR = STEP21_ERR_SYNTAX
+        return -1
+    sp_adv()
+    return 0
+
+fn sp_ident_len() -> I32:
+    let i: I32 = 0
+    loop:
+        let c: I32 = sp_at(i)
+        when sp_is_ident(c) == false:
+            break
+        i = i + 1
+    return i
+
+# 从当前游标拷贝 [start, start+len) 为 IR 文本（所有权交给 arena）
+fn sp_new_text(a: Ptr, start: I32, len: I32) -> U64:
+    let s: Ptr = hub_calloc((len + 1) as U64, 1 as U64)
+    when s == 0 as Ptr:
+        G_STEP_ERR = STEP21_ERR_MEM
+        return 0 as U64
+    when len > 0:
+        ptr_memcpy(s, ptr_add(G_STEP_SRC, start), len as U64)
+    return ir_text_take(a, s)
+
+# ----------------------------------------------------------------
+# 二、值解析
+# ----------------------------------------------------------------
+
+fn sp_parse_value(a: Ptr, depth: I32) -> U64:
+    when depth > STEP21_MAX_DEPTH:
+        G_STEP_ERR = STEP21_ERR_DEPTH
+        return 0 as U64
+    sp_skip_ws()
+    when G_STEP_ERR != 0:
+        return 0 as U64
+    let c: I32 = sp_ch()
+    when c == 0:
+        G_STEP_ERR = STEP21_ERR_EOF
+        return 0 as U64
+    when c == 35:
+        sp_adv()
+        return sp_parse_ref(a)
+    when c == 39:
+        return sp_parse_string(a)
+    when c == 34:
+        return sp_parse_binary(a)
+    when c == 36:
+        sp_adv()
+        return ir_null(a)
+    when c == 42:
+        sp_adv()
+        return ir_null(a)
+    when c == 40:
+        return sp_parse_list(a, depth, 41)
+    when c == 91:
+        return sp_parse_list(a, depth, 93)
+    when c == 46:
+        let n1: I32 = sp_at(1)
+        when sp_is_digit(n1):
+            return sp_parse_number(a)
+        return sp_parse_enum(a)
+    when c == 43 || c == 45 || sp_is_digit(c):
+        return sp_parse_number(a)
+    when sp_is_alpha(c):
+        return sp_parse_typed(a, depth)
+    G_STEP_ERR = STEP21_ERR_SYNTAX
+    return 0 as U64
+
+fn sp_parse_ref(a: Ptr) -> U64:
+    let id: I64 = 0
+    let nd: I32 = 0
+    loop:
+        let c: I32 = sp_ch()
+        when sp_is_digit(c) == false:
+            break
+        id = id * 10 + (c - 48) as I64
+        nd = nd + 1
+        sp_adv()
+    when nd <= 0:
+        G_STEP_ERR = STEP21_ERR_SYNTAX
+        return 0 as U64
+    let m: U64 = ir_map(a)
+    hub_ir_map_set_text(a, m, "#name" as Ptr, "REF" as Ptr)
+    hub_ir_map_set(a, m, "id" as Ptr, ir_int(a, id))
+    return m
+
+fn sp_hex_val(c: I32) -> I32:
+    when c >= 48 && c <= 57:
+        return c - 48
+    when c >= 65 && c <= 70:
+        return c - 55
+    when c >= 97 && c <= 102:
+        return c - 87
+    return 0 - 1
+
+# 解码 Part 21 字符串：'' 转义、\、\S\c、\X\hh、\N\、\X2\...\X0\、\X4\...\X0\。
+# 缓冲按原始字面长度分配（解码后只会更短），避免按文件剩余长度开缓冲。
+fn sp_parse_string(a: Ptr) -> U64:
+    let start: I32 = G_STEP_POS + 1
+    let p: I32 = start
+    loop:
+        when p >= G_STEP_LEN:
+            G_STEP_ERR = STEP21_ERR_STRING
+            return 0 as U64
+        let c: I32 = ptr_read_u8(ptr_add(G_STEP_SRC, p)) as I32
+        when c == 39:
+            when p + 1 < G_STEP_LEN && ptr_read_u8(ptr_add(G_STEP_SRC, p + 1)) == 39 as U8:
+                p = p + 2
+            else:
+                p = p + 1
+                break
+        else:
+            p = p + 1
+    let endq: I32 = p - 1
+    let rawlen: I32 = endq - start
+    let buf: Ptr = hub_calloc((rawlen + 1) as U64, 1 as U64)
+    when buf == 0 as Ptr:
+        G_STEP_ERR = STEP21_ERR_MEM
+        return 0 as U64
+    let i: I32 = start
+    let o: I32 = 0
+    loop:
+        when i >= endq:
+            break
+        let c: I32 = ptr_read_u8(ptr_add(G_STEP_SRC, i)) as I32
+        when c == 39 && i + 1 < endq && ptr_read_u8(ptr_add(G_STEP_SRC, i + 1)) == 39 as U8:
+            ptr_write_u8(ptr_add(buf, o), 39 as U8)
+            o = o + 1
+            i = i + 2
+        else when c == 92 && i + 1 < endq:
+            let c1: I32 = ptr_read_u8(ptr_add(G_STEP_SRC, i + 1)) as I32
+            when c1 == 92:
+                ptr_write_u8(ptr_add(buf, o), 92 as U8)
+                o = o + 1
+                i = i + 2
+            else when c1 == 83 && i + 3 < endq && ptr_read_u8(ptr_add(G_STEP_SRC, i + 2)) == 92 as U8:
+                let cc: I32 = ptr_read_u8(ptr_add(G_STEP_SRC, i + 3)) as I32
+                o = hub_text_put_utf8(buf, o, cc + 128)
+                i = i + 4
+            else when c1 == 78 && i + 2 < endq && ptr_read_u8(ptr_add(G_STEP_SRC, i + 2)) == 92 as U8:
+                ptr_write_u8(ptr_add(buf, o), 10 as U8)
+                o = o + 1
+                i = i + 3
+            else when c1 == 88 && i + 2 < endq:
+                let c2: I32 = ptr_read_u8(ptr_add(G_STEP_SRC, i + 2)) as I32
+                when c2 == 92 && i + 4 < endq:
+                    let h1: I32 = sp_hex_val(ptr_read_u8(ptr_add(G_STEP_SRC, i + 3)) as I32)
+                    let h0: I32 = sp_hex_val(ptr_read_u8(ptr_add(G_STEP_SRC, i + 4)) as I32)
+                    when h1 >= 0 && h0 >= 0:
+                        o = hub_text_put_utf8(buf, o, h1 * 16 + h0)
+                    i = i + 5
+                else when c2 == 50 && i + 3 < endq && ptr_read_u8(ptr_add(G_STEP_SRC, i + 3)) == 92 as U8:
+                    let j: I32 = i + 4
+                    loop:
+                        when j >= endq:
+                            break
+                        when j + 3 < endq && ptr_read_u8(ptr_add(G_STEP_SRC, j)) == 92 as U8 && ptr_read_u8(ptr_add(G_STEP_SRC, j + 1)) == 88 as U8 && ptr_read_u8(ptr_add(G_STEP_SRC, j + 2)) == 48 as U8 && ptr_read_u8(ptr_add(G_STEP_SRC, j + 3)) == 92 as U8:
+                            j = j + 4
+                            break
+                        when j + 3 < endq:
+                            let a3: I32 = sp_hex_val(ptr_read_u8(ptr_add(G_STEP_SRC, j)) as I32)
+                            let a2: I32 = sp_hex_val(ptr_read_u8(ptr_add(G_STEP_SRC, j + 1)) as I32)
+                            let a1: I32 = sp_hex_val(ptr_read_u8(ptr_add(G_STEP_SRC, j + 2)) as I32)
+                            let a0: I32 = sp_hex_val(ptr_read_u8(ptr_add(G_STEP_SRC, j + 3)) as I32)
+                            when a3 >= 0 && a2 >= 0 && a1 >= 0 && a0 >= 0:
+                                let cp: I32 = ((a3 * 16 + a2) * 16 + a1) * 16 + a0
+                                let extra: I32 = 0
+                                when cp >= 55296 && cp <= 56319 && j + 7 < endq:
+                                    let b3: I32 = sp_hex_val(ptr_read_u8(ptr_add(G_STEP_SRC, j + 4)) as I32)
+                                    let b2: I32 = sp_hex_val(ptr_read_u8(ptr_add(G_STEP_SRC, j + 5)) as I32)
+                                    let b1: I32 = sp_hex_val(ptr_read_u8(ptr_add(G_STEP_SRC, j + 6)) as I32)
+                                    let b0: I32 = sp_hex_val(ptr_read_u8(ptr_add(G_STEP_SRC, j + 7)) as I32)
+                                    when b3 >= 0 && b2 >= 0 && b1 >= 0 && b0 >= 0:
+                                        let cp2: I32 = ((b3 * 16 + b2) * 16 + b1) * 16 + b0
+                                        when cp2 >= 56320 && cp2 <= 57343:
+                                            cp = 65536 + (cp - 55296) * 1024 + (cp2 - 56320)
+                                            extra = 4
+                                o = hub_text_put_utf8(buf, o, cp)
+                                j = j + extra
+                            j = j + 4
+                        else:
+                            j = j + 1
+                    i = j
+                else when c2 == 52 && i + 3 < endq && ptr_read_u8(ptr_add(G_STEP_SRC, i + 3)) == 92 as U8:
+                    let j4: I32 = i + 4
+                    loop:
+                        when j4 >= endq:
+                            break
+                        when j4 + 3 < endq && ptr_read_u8(ptr_add(G_STEP_SRC, j4)) == 92 as U8 && ptr_read_u8(ptr_add(G_STEP_SRC, j4 + 1)) == 88 as U8 && ptr_read_u8(ptr_add(G_STEP_SRC, j4 + 2)) == 48 as U8 && ptr_read_u8(ptr_add(G_STEP_SRC, j4 + 3)) == 92 as U8:
+                            j4 = j4 + 4
+                            break
+                        when j4 + 7 < endq:
+                            let u0: I32 = sp_hex_val(ptr_read_u8(ptr_add(G_STEP_SRC, j4)) as I32)
+                            let u1: I32 = sp_hex_val(ptr_read_u8(ptr_add(G_STEP_SRC, j4 + 1)) as I32)
+                            let u2: I32 = sp_hex_val(ptr_read_u8(ptr_add(G_STEP_SRC, j4 + 2)) as I32)
+                            let u3: I32 = sp_hex_val(ptr_read_u8(ptr_add(G_STEP_SRC, j4 + 3)) as I32)
+                            let u4: I32 = sp_hex_val(ptr_read_u8(ptr_add(G_STEP_SRC, j4 + 4)) as I32)
+                            let u5: I32 = sp_hex_val(ptr_read_u8(ptr_add(G_STEP_SRC, j4 + 5)) as I32)
+                            let u6: I32 = sp_hex_val(ptr_read_u8(ptr_add(G_STEP_SRC, j4 + 6)) as I32)
+                            let u7: I32 = sp_hex_val(ptr_read_u8(ptr_add(G_STEP_SRC, j4 + 7)) as I32)
+                            when u0 >= 0 && u1 >= 0 && u2 >= 0 && u3 >= 0 && u4 >= 0 && u5 >= 0 && u6 >= 0 && u7 >= 0:
+                                let cp4: I32 = (((((((u0 * 16 + u1) * 16 + u2) * 16 + u3) * 16 + u4) * 16 + u5) * 16 + u6) * 16 + u7)
+                                o = hub_text_put_utf8(buf, o, cp4)
+                            j4 = j4 + 8
+                        else:
+                            j4 = j4 + 1
+                    i = j4
+                else:
+                    ptr_write_u8(ptr_add(buf, o), 92 as U8)
+                    o = o + 1
+                    i = i + 1
+            else:
+                ptr_write_u8(ptr_add(buf, o), 92 as U8)
+                o = o + 1
+                i = i + 1
+        else:
+            ptr_write_u8(ptr_add(buf, o), c as U8)
+            o = o + 1
+            i = i + 1
+    ptr_write_u8(ptr_add(buf, o), 0 as U8)
+    G_STEP_POS = p
+    return ir_text_take(a, buf)
+
+fn sp_parse_binary(a: Ptr) -> U64:
+    let p: I32 = G_STEP_POS + 1
+    let olen: I32 = 0
+    loop:
+        when p >= G_STEP_LEN:
+            G_STEP_ERR = STEP21_ERR_STRING
+            return 0 as U64
+        let c: I32 = ptr_read_u8(ptr_add(G_STEP_SRC, p)) as I32
+        when c == 34:
+            when p + 1 < G_STEP_LEN && ptr_read_u8(ptr_add(G_STEP_SRC, p + 1)) == 34 as U8:
+                olen = olen + 1
+                p = p + 2
+            else:
+                p = p + 1
+                break
+        else:
+            olen = olen + 1
+            p = p + 1
+    let endq: I32 = p - 1
+    let buf: Ptr = hub_calloc((olen + 1) as U64, 1 as U64)
+    when buf == 0 as Ptr:
+        G_STEP_ERR = STEP21_ERR_MEM
+        return 0 as U64
+    let i: I32 = G_STEP_POS + 1
+    let o: I32 = 0
+    loop:
+        when i >= endq:
+            break
+        let c: I32 = ptr_read_u8(ptr_add(G_STEP_SRC, i)) as I32
+        when c == 34 && i + 1 < endq && ptr_read_u8(ptr_add(G_STEP_SRC, i + 1)) == 34 as U8:
+            ptr_write_u8(ptr_add(buf, o), 34 as U8)
+            o = o + 1
+            i = i + 2
+        else:
+            ptr_write_u8(ptr_add(buf, o), c as U8)
+            o = o + 1
+            i = i + 1
+    ptr_write_u8(ptr_add(buf, o), 0 as U8)
+    G_STEP_POS = p
+    let m: U64 = ir_map(a)
+    hub_ir_map_set_text(a, m, "#name" as Ptr, "BINARY" as Ptr)
+    hub_ir_map_set(a, m, "value" as Ptr, ir_text_take(a, buf))
+    return m
+
+fn sp_parse_enum(a: Ptr) -> U64:
+    let start: I32 = G_STEP_POS
+    sp_adv()
+    let cstart: I32 = G_STEP_POS
+    loop:
+        when G_STEP_POS >= G_STEP_LEN:
+            G_STEP_ERR = STEP21_ERR_STRING
+            return 0 as U64
+        let c: I32 = sp_ch()
+        when c == 46:
+            break
+        sp_adv()
+    let clen: I32 = G_STEP_POS - cstart
+    sp_adv()
+    when clen == 1:
+        let ch: I32 = ptr_read_u8(ptr_add(G_STEP_SRC, cstart)) as I32
+        when ch == 84:
+            return ir_bool(a, true)
+        when ch == 70:
+            return ir_bool(a, false)
+    return sp_new_text(a, start, G_STEP_POS - start)
+
+fn sp_parse_number(a: Ptr) -> U64:
+    let neg: I32 = 0
+    let c0: I32 = sp_ch()
+    when c0 == 45:
+        neg = 1
+        sp_adv()
+    else when c0 == 43:
+        sp_adv()
+    let ip: I64 = 0
+    let digits: I32 = 0
+    loop:
+        let c: I32 = sp_ch()
+        when sp_is_digit(c) == false:
+            break
+        ip = ip * 10 + (c - 48) as I64
+        digits = digits + 1
+        sp_adv()
+    let is_float: I32 = 0
+    let fpart: I64 = 0
+    let fdiv: I64 = 1
+    when sp_ch() == 46:
+        is_float = 1
+        sp_adv()
+        loop:
+            let c: I32 = sp_ch()
+            when sp_is_digit(c) == false:
+                break
+            when fdiv < 1000000000000000000 as I64:
+                fpart = fpart * 10 + (c - 48) as I64
+                fdiv = fdiv * 10
+            digits = digits + 1
+            sp_adv()
+    let expn: I64 = 0
+    let expneg: I32 = 0
+    let ec: I32 = sp_ch()
+    when ec == 101 || ec == 69 || ec == 68 || ec == 100:
+        is_float = 1
+        sp_adv()
+        let sc: I32 = sp_ch()
+        when sc == 45:
+            expneg = 1
+            sp_adv()
+        else when sc == 43:
+            sp_adv()
+        let ed: I32 = 0
+        loop:
+            let c: I32 = sp_ch()
+            when sp_is_digit(c) == false:
+                break
+            when expn < 400 as I64:
+                expn = expn * 10 + (c - 48) as I64
+            ed = ed + 1
+            sp_adv()
+        when ed <= 0:
+            G_STEP_ERR = STEP21_ERR_SYNTAX
+            return 0 as U64
+    when digits <= 0:
+        G_STEP_ERR = STEP21_ERR_SYNTAX
+        return 0 as U64
+    when is_float == 1:
+        let f0: F64 = (ip as F64) + (fpart as F64) / (fdiv as F64)
+        let e: I64 = 0
+        loop:
+            when e >= expn:
+                break
+            when expneg == 1:
+                f0 = f0 / 10.0 as F64
+            else:
+                f0 = f0 * 10.0 as F64
+            e = e + 1
+        when neg == 1:
+            f0 = 0.0 as F64 - f0
+        return ir_float(a, f0)
+    let iv: I64 = ip
+    when neg == 1:
+        iv = 0 - iv
+    return ir_int(a, iv)
+
+fn sp_parse_list(a: Ptr, depth: I32, close: I32) -> U64:
+    sp_adv()
+    let seq: U64 = ir_seq(a)
+    sp_skip_ws()
+    when G_STEP_ERR != 0:
+        return 0 as U64
+    when sp_ch() == close:
+        sp_adv()
+        return seq
+    loop:
+        let v: U64 = sp_parse_value(a, depth + 1)
+        when G_STEP_ERR != 0 || v == 0 as U64:
+            when G_STEP_ERR == 0:
+                G_STEP_ERR = STEP21_ERR_MEM
+            return 0 as U64
+        ir_append_child(a, seq, v)
+        sp_skip_ws()
+        when G_STEP_ERR != 0:
+            return 0 as U64
+        let c: I32 = sp_ch()
+        when c == 44:
+            sp_adv()
+            sp_skip_ws()
+        else when c == close:
+            sp_adv()
+            return seq
+        else:
+            G_STEP_ERR = STEP21_ERR_SYNTAX
+            return 0 as U64
+    return seq
+
+fn sp_parse_typed(a: Ptr, depth: I32) -> U64:
+    let tstart: I32 = G_STEP_POS
+    let tlen: I32 = sp_ident_len()
+    G_STEP_POS = G_STEP_POS + tlen
+    sp_skip_ws()
+    when G_STEP_ERR != 0:
+        return 0 as U64
+    when sp_ch() != 40:
+        return sp_new_text(a, tstart, tlen)
+    sp_adv()
+    let v: U64 = sp_parse_value(a, depth + 1)
+    when G_STEP_ERR != 0 || v == 0 as U64:
+        when G_STEP_ERR == 0:
+            G_STEP_ERR = STEP21_ERR_MEM
+        return 0 as U64
+    sp_skip_ws()
+    when sp_ch() != 41:
+        G_STEP_ERR = STEP21_ERR_SYNTAX
+        return 0 as U64
+    sp_adv()
+    let m: U64 = ir_map(a)
+    let th: U64 = sp_new_text(a, tstart, tlen)
+    when th == 0 as U64:
+        return 0 as U64
+    hub_ir_map_set(a, m, "#name" as Ptr, th)
+    hub_ir_map_set(a, m, "value" as Ptr, v)
+    return m
+
+# ----------------------------------------------------------------
+# 三、实体解析
+# ----------------------------------------------------------------
+
+fn sp_parse_arglist(a: Ptr, depth: I32) -> U64:
+    sp_adv()
+    let seq: U64 = ir_seq(a)
+    sp_skip_ws()
+    when G_STEP_ERR != 0:
+        return 0 as U64
+    when sp_ch() == 41:
+        sp_adv()
+        return seq
+    loop:
+        let v: U64 = sp_parse_value(a, depth + 1)
+        when G_STEP_ERR != 0 || v == 0 as U64:
+            when G_STEP_ERR == 0:
+                G_STEP_ERR = STEP21_ERR_MEM
+            return 0 as U64
+        ir_append_child(a, seq, v)
+        sp_skip_ws()
+        when G_STEP_ERR != 0:
+            return 0 as U64
+        let c: I32 = sp_ch()
+        when c == 44:
+            sp_adv()
+            sp_skip_ws()
+        else when c == 41:
+            sp_adv()
+            return seq
+        else:
+            G_STEP_ERR = STEP21_ERR_SYNTAX
+            return 0 as U64
+    return seq
+
+fn sp_parse_call(a: Ptr, depth: I32) -> U64:
+    sp_skip_ws()
+    when G_STEP_ERR != 0:
+        return 0 as U64
+    let tstart: I32 = G_STEP_POS
+    let tlen: I32 = sp_ident_len()
+    when tlen <= 0:
+        G_STEP_ERR = STEP21_ERR_SYNTAX
+        return 0 as U64
+    G_STEP_POS = G_STEP_POS + tlen
+    sp_skip_ws()
+    when sp_ch() != 40:
+        G_STEP_ERR = STEP21_ERR_SYNTAX
+        return 0 as U64
+    let args: U64 = sp_parse_arglist(a, depth + 1)
+    when G_STEP_ERR != 0 || args == 0 as U64:
+        when G_STEP_ERR == 0:
+            G_STEP_ERR = STEP21_ERR_MEM
+        return 0 as U64
+    let m: U64 = ir_map(a)
+    let th: U64 = sp_new_text(a, tstart, tlen)
+    when th == 0 as U64:
+        return 0 as U64
+    hub_ir_map_set(a, m, "#name" as Ptr, th)
+    hub_ir_map_set(a, m, "args" as Ptr, args)
+    return m
+
+fn sp_parse_uint() -> I64:
+    let v: I64 = 0
+    let nd: I32 = 0
+    loop:
+        let c: I32 = sp_ch()
+        when sp_is_digit(c) == false:
+            break
+        v = v * 10 + (c - 48) as I64
+        nd = nd + 1
+        sp_adv()
+    when nd <= 0:
+        G_STEP_ERR = STEP21_ERR_SYNTAX
+    return v
+
+fn sp_parse_entity(a: Ptr, seq: U64, require_id: I32, depth: I32) -> I32:
+    sp_skip_ws()
+    when G_STEP_ERR != 0:
+        return -1
+    let id: I64 = 0
+    let has_id: I32 = 0
+    when sp_ch() == 35:
+        sp_adv()
+        id = sp_parse_uint()
+        when G_STEP_ERR != 0:
+            return -1
+        sp_skip_ws()
+        when sp_ch() != 61:
+            G_STEP_ERR = STEP21_ERR_SYNTAX
+            return -1
+        sp_adv()
+        sp_skip_ws()
+        has_id = 1
+    else when require_id != 0:
+        G_STEP_ERR = STEP21_ERR_SYNTAX
+        return -1
+    let em: U64 = 0 as U64
+    when sp_ch() == 40:
+        sp_adv()
+        let calls: U64 = ir_seq(a)
+        loop:
+            sp_skip_ws()
+            when G_STEP_ERR != 0:
+                return -1
+            when sp_ch() == 41:
+                sp_adv()
+                break
+            let call: U64 = sp_parse_call(a, depth + 1)
+            when G_STEP_ERR != 0 || call == 0 as U64:
+                when G_STEP_ERR == 0:
+                    G_STEP_ERR = STEP21_ERR_MEM
+                return -1
+            ir_append_child(a, calls, call)
+        em = ir_map(a)
+        hub_ir_map_set_text(a, em, "#name" as Ptr, "(complex)" as Ptr)
+        hub_ir_map_set(a, em, "args" as Ptr, calls)
+    else:
+        em = sp_parse_call(a, depth)
+        when G_STEP_ERR != 0 || em == 0 as U64:
+            when G_STEP_ERR == 0:
+                G_STEP_ERR = STEP21_ERR_MEM
+            return -1
+    when has_id != 0:
+        hub_ir_map_set(a, em, "id" as Ptr, ir_int(a, id))
+    sp_skip_ws()
+    when sp_ch() != 59:
+        G_STEP_ERR = STEP21_ERR_SYNTAX
+        return -1
+    sp_adv()
+    ir_append_child(a, seq, em)
+    return 0
+
+fn sp_parse_header(a: Ptr, seq: U64) -> I32:
+    when sp_expect_semi() != 0:
+        return -1
+    loop:
+        sp_skip_ws()
+        when G_STEP_ERR != 0:
+            return -1
+        when sp_ch() == 0:
+            G_STEP_ERR = STEP21_ERR_EOF
+            return -1
+        when sp_accept_word("ENDSEC" as Ptr) == true:
+            when sp_expect_semi() != 0:
+                return -1
+            return 0
+        when sp_parse_entity(a, seq, 0, 0) != 0:
+            return -1
+    return 0
+
+fn sp_parse_data(a: Ptr, seq: U64) -> I32:
+    sp_skip_ws()
+    when G_STEP_ERR != 0:
+        return -1
+    # DATA 可选带 label：DATA(...)；直接跳到分号前
+    when sp_ch() == 40:
+        let d: I32 = 0
+        loop:
+            when G_STEP_POS >= G_STEP_LEN:
+                G_STEP_ERR = STEP21_ERR_EOF
+                return -1
+            let c: I32 = sp_ch()
+            when c == 40:
+                d = d + 1
+                sp_adv()
+            else when c == 41:
+                d = d - 1
+                sp_adv()
+                when d <= 0:
+                    break
+            else:
+                sp_adv()
+    when sp_expect_semi() != 0:
+        return -1
+    loop:
+        sp_skip_ws()
+        when G_STEP_ERR != 0:
+            return -1
+        when sp_ch() == 0:
+            G_STEP_ERR = STEP21_ERR_EOF
+            return -1
+        when sp_accept_word("ENDSEC" as Ptr) == true:
+            when sp_expect_semi() != 0:
+                return -1
+            return 0
+        when sp_parse_entity(a, seq, 1, 0) != 0:
+            return -1
+    return 0
+
+fn sp_fail(a: Ptr) -> Ptr:
+    ir_arena_free(a)
+    return 0 as Ptr
+
+# ----------------------------------------------------------------
+# 四、入口与统计
+# ----------------------------------------------------------------
+
+fn hub_step21_parse(data: Ptr, n: I32) -> Ptr:
+    G_STEP_SRC = data
+    G_STEP_LEN = n
+    G_STEP_POS = 0
+    G_STEP_ERR = 0
+    when data == 0 as Ptr || n <= 0:
+        G_STEP_ERR = STEP21_ERR_ARG
+        return 0 as Ptr
+    let a: Ptr = ir_arena_create(64)
+    when a == 0 as Ptr:
+        G_STEP_ERR = STEP21_ERR_MEM
+        return 0 as Ptr
+    let root: U64 = ir_map(a)
+    let hdr: U64 = ir_seq(a)
+    let dat: U64 = ir_seq(a)
+    hub_ir_map_set(a, root, "header" as Ptr, hdr)
+    hub_ir_map_set(a, root, "data" as Ptr, dat)
+    when sp_accept_word("ISO-10303-21" as Ptr) == false:
+        G_STEP_ERR = STEP21_ERR_MAGIC
+        return sp_fail(a)
+    when sp_expect_semi() != 0:
+        return sp_fail(a)
+    sp_skip_ws()
+    when sp_accept_word("HEADER" as Ptr) == true:
+        when sp_parse_header(a, hdr) != 0:
+            return sp_fail(a)
+    let datas: I32 = 0
+    loop:
+        sp_skip_ws()
+        when G_STEP_ERR != 0:
+            return sp_fail(a)
+        when sp_ch() == 0:
+            G_STEP_ERR = STEP21_ERR_EOF
+            return sp_fail(a)
+        when sp_accept_word("END-ISO-10303-21" as Ptr) == true:
+            when sp_expect_semi() != 0:
+                return sp_fail(a)
+            break
+        when sp_accept_word("DATA" as Ptr) == true:
+            when sp_parse_data(a, dat) != 0:
+                return sp_fail(a)
+            datas = datas + 1
+        else:
+            G_STEP_ERR = STEP21_ERR_SYNTAX
+            return sp_fail(a)
+    when datas <= 0:
+        G_STEP_ERR = STEP21_ERR_SYNTAX
+        return sp_fail(a)
+    sp_skip_ws()
+    when G_STEP_ERR != 0:
+        return sp_fail(a)
+    # END-ISO-10303-21; 之后视为文件边界：容忍厂商在尾部附加的水印/元数据；
+    # 标准文件通常只剩空白/注释，已被 sp_skip_ws 吃掉。
+    ir_set_root(a, root)
+    let m: Ptr = ir_model_create(a)
+    ir_model_set_format(m, "step21" as Ptr)
+    return m
+
+fn hub_step21_entity_count(m: Ptr) -> I32:
+    when m == 0 as Ptr:
+        return 0
+    let a: Ptr = ir_model_arena(m)
+    let root: U64 = ir_model_root(m)
+    let dh: U64 = ir_map_find(a, root, "data" as Ptr)
+    when dh == 0 as U64:
+        return 0
+    return ir_child_count(a, dh) as I32
+
+fn hub_step21_header_count(m: Ptr) -> I32:
+    when m == 0 as Ptr:
+        return 0
+    let a: Ptr = ir_model_arena(m)
+    let root: U64 = ir_model_root(m)
+    let hh: U64 = ir_map_find(a, root, "header" as Ptr)
+    when hh == 0 as U64:
+        return 0
+    return ir_child_count(a, hh) as I32
+
+# 扫 DATA 里所有 CARTESIAN_POINT 的坐标列（2D/3D 都收，缺 z 补 0）；返回点数，无点为 0。
+fn hub_step21_bbox(m: Ptr, out: Ptr) -> I32:
+    when out == 0 as Ptr:
+        return -1
+    ptr_memset(out, 0, HUB_STEP_BBOX_SIZE as U64)
+    when m == 0 as Ptr:
+        return -1
+    let a: Ptr = ir_model_arena(m)
+    let root: U64 = ir_model_root(m)
+    let dh: U64 = ir_map_find(a, root, "data" as Ptr)
+    when dh == 0 as U64:
+        return 0
+    let bb: HubStepBBox = *(out as *HubStepBBox)
+    let eh: U64 = ir_child_first(a, dh)
+    loop:
+        when eh == 0 as U64:
+            break
+        let th: U64 = ir_map_find(a, eh, "#name" as Ptr)
+        when th != 0 as U64 && ir_kind(a, th) == IR_KIND_TEXT && hub_str_eq(ir_text_of(a, th), "CARTESIAN_POINT" as Ptr) == true:
+            let ah: U64 = ir_map_find(a, eh, "args" as Ptr)
+            when ah != 0 as U64 && ir_kind(a, ah) == IR_KIND_SEQ:
+                let ch: U64 = ir_child_at(a, ah, 1)
+                when ch != 0 as U64 && ir_kind(a, ch) == IR_KIND_SEQ:
+                    let cn: I32 = ir_child_count(a, ch) as I32
+                    when cn >= 2:
+                        let h0: U64 = ir_child_at(a, ch, 0)
+                        let h1: U64 = ir_child_at(a, ch, 1)
+                        when hub_ir_is_num(a, h0) == true && hub_ir_is_num(a, h1) == true:
+                            let x: F64 = hub_ir_num_f64(a, h0)
+                            let y: F64 = hub_ir_num_f64(a, h1)
+                            let z: F64 = 0.0 as F64
+                            when cn >= 3:
+                                let h2: U64 = ir_child_at(a, ch, 2)
+                                when hub_ir_is_num(a, h2) == true:
+                                    z = hub_ir_num_f64(a, h2)
+                            when bb.count == 0:
+                                bb.min_x = x
+                                bb.max_x = x
+                                bb.min_y = y
+                                bb.max_y = y
+                                bb.min_z = z
+                                bb.max_z = z
+                            else:
+                                when x < bb.min_x:
+                                    bb.min_x = x
+                                when x > bb.max_x:
+                                    bb.max_x = x
+                                when y < bb.min_y:
+                                    bb.min_y = y
+                                when y > bb.max_y:
+                                    bb.max_y = y
+                                when z < bb.min_z:
+                                    bb.min_z = z
+                                when z > bb.max_z:
+                                    bb.max_z = z
+                            bb.count = bb.count + 1
+        eh = ir_child_next(a, eh)
+    *(out as *HubStepBBox) = bb
+    return bb.count

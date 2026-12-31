@@ -1,8 +1,10 @@
 # L6-app — 应用层
 
+> 最新逐模块读数见 [`docs/hub_audit_modules.md`](../docs/hub_audit_modules.md)（自动生成）。
+
 > 层级：L6（应用层，最高层）
 > 职责：把「模型是主体、程序是模型的执行环境」这条范式判断落成三个可运行的子系统
-> 当前载体：`agent/`（智能体，**已落地**）· `compiler/`（编译器宿主 bshost / 语言服务 bslsp，**已落地**）· `gui/`（投影壳：app / 窗口 / 无头客户端**已落地** `gui_app.bs` / `gui_window.bs` / `bs_client.bs`；真窗口后端在 `L4-domain/gui/gui_backend.bs`；`gui_eventq` / `gui_frame_loop` 未单独成模块（事件路由在 `gui_app_route` 与 `gui_interact.bs`，帧循环在 `gui_app_run`））
+> 当前载体：`agent/`（智能体 + `agent/mcp/` 九个 MCP 交付件：sdfmcp / imagemcp / audiomcp / videomcp / guimcp / gismcp / binmcp / docmcp / cadmcp，**已落地**）· `compiler/`（编译器宿主 bshost / 语言服务 bslsp，**已落地**）· `gui/`（投影壳：app / 窗口 / 无头客户端**已落地** `gui_app.bs` / `gui_window.bs` / `bs_client.bs`；真窗口后端在 `L4-domain/gui/gui_backend.bs`）· `sfx/`（自解压工具链 sfxstub / sfxpack，**已落地**）
 
 ---
 
