@@ -1,9 +1,9 @@
 # Hub 库分层与逐模块审计（2026-12-29）
 
-> 范围：`core.bs` + `L1-base` / `L2-structure` / `L3-interaction` / `L4-domain` / `L5-pipe` / `L6-app`，共 **400 个 `.bs`、254,989 行、9,451 个顶层 `fn`**。
+> 范围：`core.bs` + `L1-base` / `L2-structure` / `L3-interaction` / `L4-domain` / `L5-pipe` / `L6-app`，共 **404 个 `.bs`、259,591 行、9,578 个顶层 `fn`**。
 > 目的：回答三个问题 —— ① 分层架构是否合理；② 模块之间重复多少、通用性如何；③ 完整度与风格差在哪。
 > 复算：`python3 tests/tools/hub_audit.py`（摘要）、`--modules docs/hub_audit_modules.md`（400 行逐模块表）、`--json`（机器可读）。
-> 2026-12-30 增量：新增 `L4-domain/gis/hub_geo.bs`（944 行 / 88 函数）与 `L4-domain/codec/document/geojson.bs`（311 行 / 21 函数）；另加 `L6-app/agent/mcp/gismcp.bs`（56 行）、`gismcp_lib.bs`（1931 行 / 64 函数）与 `L4-domain/gis/hub_route.bs`（319 行 / 14 函数）；另把 `hub_binary.bs` / `hub_elf.bs` / `hub_pe.bs` 扩到 645 / 840 / 825 行（ELF 动态依赖/note/符号三格，PE 数据目录/资源/重定位/debug/PDB）。前两只被 `doc_pipe` 生产可达，后三只构成 MCP 入口/实现与路径规划；模块 382→387、行数 235,317→239,416、函数 8,915→9,119。再叠加 `L6-app/agent/mcp/binmcp.bs`（56 行）与 `binmcp_lib.bs`（616 行 / 20 函数）后：模块 389、行数 240,115、函数 9,144；binmcp 复用 `mcp_common` 的信封/推送原语，不新增结构重复簇。再加 `L6-app/sfx/` 两只（`sfx_stub`/`sfx_pack`，411 行 / 13 函数）、`L4-domain/binary/hub_sfx.bs`（尾部格式与识别）、`hub_file_write_all` 与 `hub_binary_sfx_probe` 后：模块 392、行数 240,735、函数 9,170。再加 `L6-app/agent/mcp/docmcp.bs`（55 行 / 1 函数）与 `docmcp_lib.bs`（617 行 / 14 函数），并把 MCP 错误回执/资源回执/请求句柄收进 `mcp_common` 后：模块 394、行数 241,421、函数 9,188；再加 `L4-domain/cad/hub_step21.bs`（824 行 / 33 函数，Phase 0 解析器）后：模块 395、行数 242,221、函数 9,220；再加 `L4-domain/cad/hub_step_query.bs`（138 行 / 5 函数）、`L6-app/agent/mcp/cadmcp.bs`（55 行 / 1 函数）与 `cadmcp_lib.bs`（578 行 / 12 函数）后，再加 `L4-domain/cad/hub_step_mesh.bs`（7,267 行 / 113 函数，表面感知三角化含 FACE/POLY_LOOP + ELLIPSE 边 + B-spline 多边界孔洞（含整圆/整椭圆 pcurve）+ 线性拉伸面 + B-spline 无 pcurve 投影/条带/球冠回退 + 曲率细分 + 装配关系变换（关系 + MAPPED_ITEM 实例化）+ 网格水密/连通分量/退化/翻向/自交粗略检查 + 变换/挤出/旋转 + 质心/惯性/主惯性矩 + 逐分量统计 + 顶点焊接/缝合 + 双缝线 pcurve/高密度修剪环）与 `L4-domain/cad/hub_step_view.bs`（395 行 / 6 函数，PNG 渲染（含 yaw/pitch/zoom 相机视角）+ STL/OBJ/GLB/STEP 导出）并扩 `cadmcp` `tessellate`/`measure`/`render`/`export`/`tree`/`validate`（`hub_step_query.bs` 扩到 1,756 行 / 52 函数（含单位换算、HEADER/颜色、B-rep 索引模型与解析质量属性），`cadmcp_lib.bs` 1,534 行 / 23 函数，含 `transform`/`extrude`/`revolve` 工具、STEP 导出（含 `weld`）、质心/惯性/尺寸输出、`measure parts` 逐分量统计与 `render` 相机视角）：模块 400、行数 254,989、函数 9,451（含 `hub_ir` 追加尾指针 + 顺序子遍历，支撑 10 万+ 实体大 STEP），`cad` 查询层只留被 cadmcp 用到的接口，解析器/查询/网格层经 cadmcp 转 used，test-only 58。下文分表保留 2026-12-29 基线读数，逐模块附录已重生成。
+> 2026-12-30 增量：新增 `L4-domain/gis/hub_geo.bs`（944 行 / 88 函数）与 `L4-domain/codec/document/geojson.bs`（311 行 / 21 函数）；另加 `L6-app/agent/mcp/gismcp.bs`（56 行）、`gismcp_lib.bs`（1931 行 / 64 函数）与 `L4-domain/gis/hub_route.bs`（319 行 / 14 函数）；另把 `hub_binary.bs` / `hub_elf.bs` / `hub_pe.bs` 扩到 645 / 840 / 825 行（ELF 动态依赖/note/符号三格，PE 数据目录/资源/重定位/debug/PDB）。前两只被 `doc_pipe` 生产可达，后三只构成 MCP 入口/实现与路径规划；模块 382→387、行数 235,317→239,416、函数 8,915→9,119。再叠加 `L6-app/agent/mcp/binmcp.bs`（56 行）与 `binmcp_lib.bs`（616 行 / 20 函数）后：模块 389、行数 240,115、函数 9,144；binmcp 复用 `mcp_common` 的信封/推送原语，不新增结构重复簇。再加 `L6-app/sfx/` 两只（`sfx_stub`/`sfx_pack`，411 行 / 13 函数）、`L4-domain/binary/hub_sfx.bs`（尾部格式与识别）、`hub_file_write_all` 与 `hub_binary_sfx_probe` 后：模块 392、行数 240,735、函数 9,170。再加 `L6-app/agent/mcp/docmcp.bs`（55 行 / 1 函数）与 `docmcp_lib.bs`（617 行 / 14 函数），并把 MCP 错误回执/资源回执/请求句柄收进 `mcp_common` 后：模块 394、行数 241,421、函数 9,188；再加 `L4-domain/cad/hub_step21.bs`（824 行 / 33 函数，Phase 0 解析器）后：模块 395、行数 242,221、函数 9,220；再加 `L4-domain/cad/hub_step_query.bs`（138 行 / 5 函数）、`L6-app/agent/mcp/stepmcp.bs`（55 行 / 1 函数）与 `stepmcp_lib.bs`（578 行 / 12 函数）后，再加 `L4-domain/cad/hub_step_mesh.bs`（7,434 行 / 115 函数，表面感知三角化含 FACE/POLY_LOOP + ELLIPSE 边 + B-spline 多边界孔洞（含整圆/整椭圆 pcurve）+ 线性拉伸面 + B-spline 无 pcurve 投影/条带/球冠回退 + 曲率细分 + 装配关系变换（关系 + MAPPED_ITEM 实例化）+ 网格水密/连通分量/退化/翻向/自交粗略检查 + 变换/挤出/旋转 + 质心/惯性/主惯性矩 + 逐分量统计 + 顶点焊接/缝合 + 双缝线 pcurve/高密度修剪环）与 `L4-domain/cad/hub_step_view.bs`（395 行 / 6 函数，PNG 渲染（含 yaw/pitch/zoom 相机视角）+ STL/OBJ/GLB/STEP 导出）并扩 `stepmcp` `tessellate`/`measure`/`render`/`export`/`tree`/`validate`（`hub_step_query.bs` 扩到 1,781 行 / 52 函数（含单位换算、HEADER/颜色、B-rep 索引模型与解析质量属性），`stepmcp_lib.bs` 2,153 行 / 27 函数，新增 `offset`/`shell`/`repair` 工具与 boolean 第三操作数，新增 `hub_step_boolean.bs`（1,093 行 / 31 函数，BSP CSG 布尔），含 `transform`/`extrude`/`revolve` 工具、STEP 导出（含 `weld`）、质心/惯性/尺寸输出、`measure parts` 逐分量统计与 `render` 相机视角）：模块 404、行数 259,591、函数 9,578；新增 `hub_step_feature.bs`（835 行 / 35 函数，特征树+布尔特征+可编辑 STEP 自定义实体）与 `cadmcp.bs`/`cadmcp_lib.bs`（55+1,230 行 / 1+48 函数，JSON 特征树 build/boolean/render/export 闭环 MCP），`hub_step_boolean.bs` 扩到 1,337 行 / 34 函数（含轴对齐盒圆角）（含 `hub_ir` 追加尾指针 + 顺序子遍历，支撑 10 万+ 实体大 STEP），`cad` 查询层只留被 stepmcp 用到的接口，解析器/查询/网格层经 stepmcp 转 used，test-only 58。下文分表保留 2026-12-29 基线读数，逐模块附录已重生成。
 > 口径：模块 = 一个 `.bs`；函数 = 顶层 `fn`（`extern fn` 不计）；可达性 = 生产 `.bs` 的 import 图（入口件单列）；重复 = 归一化 token 指纹 + 5-gram Jaccard + 6 行窗口；零引用 = 全仓标识符计数减定义数。**词法近似，不替代语义分析**。
 
 ---
@@ -37,13 +37,13 @@
 | L1-base | 15 | 4,934 | 2.1% | 253 | 329 | 1,289 |
 | L2-structure | 17 | 5,153 | 2.1% | 367 | 302 | 1,362 |
 | L3-interaction | 10 | 1,885 | 0.8% | 125 | 188 | 361 |
-| **L4-domain** | **236** | **169,019** | **66.3%** | **5,920** | **677** | **8,608** |
+| **L4-domain** | **238** | **171,717** | **66.2%** | **5,994** | **677** | **8,608** |
 | L5-pipe | 6 | 5,843 | 2.4% | 259 | 974 | 2,127 |
-| **L6-app** | **115** | **67,465** | **27.3%** | **2,520** | **580** | **5,665** |
+| **L6-app** | **117** | **69,613** | **26.8%** | **2,576** | **580** | **5,665** |
 
-- **L1–L3 合计 5.1%**，L4+L6 合计 **92.5%**。
-- L4 一个域就占 65.2%；其中 `L4-domain/codec` 60,710 行，占全库 **25.1%**、占 L4 **38.4%**。
-- L6 的 `agent` 56,628 行，占全库 **23.4%**。
+- **L1–L3 合计 5.1%**，L4+L6 合计 **92.9%**。
+- L4 一个域就占 66.2%；其中 `L4-domain/codec` 60,710 行，占全库 **23.4%**、占 L4 **35.4%**。
+- L6 的 `agent` 60,169 行，占全库 **23.2%**。
 
 **判断**：这不是"层与层不均衡"那么简单。L4 已经大到内部必须再分层，但它的子域之间没有清晰的分层契约（见 §3.2）。L3 只有 0.8%，却承担了"交互框架"的名字，实际基本没被生产使用（见 §3.3）。
 
@@ -64,13 +64,13 @@
 | binary | 6 | 2,933 | 88 | 6 | 0 | 0 | 0 |
 | system | 6 | 1,322 | 73 | 6 | 0 | 0 | 0 |
 | gis | 2 | 1,278 | 103 | 2 | 0 | 0 | 0 |
-| cad | 4 | 10,353 | 206 | 4 | 0 | 0 | 0 |
+| cad | 6 | 13,051 | 280 | 6 | 0 | 0 | 0 |
 
 ### L6 子域
 
 | 子域 | 文件 | 行数 | 函数 | 入口 | 生产可达 | 测试专用 | 孤儿 |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| agent | 103 | 58,021 | 2,202 | 12 | 84 | 7 | 0 |
+| agent | 105 | 60,169 | 2,258 | 13 | 86 | 7 | 0 |
 | gui | 8 | 8,456 | 287 | 4 | 4 | 0 | 0 |
 | compiler | 2 | 546 | 17 | 2 | 0 | 0 | 0 |
 | sfx | 2 | 442 | 14 | 2 | 0 | 0 | 0 |
@@ -368,9 +368,9 @@ L4-domain/network/hub_ssh_proto.bs         1034 行
 | L1 | 80/253 | 31.6% |
 | L2 | 122/363 | 33.6% |
 | **L3** | **99/125** | **79.2%** |
-| L4 | 863/5,920 | 14.6% |
+| L4 | 863/5,994 | 14.4% |
 | L5 | 21/259 | 8.1% |
-| L6 | 234/2,516 | 9.3% |
+| L6 | 234/2,576 | 9.1% |
 
 零引用不等于该删（可能是待接线 API），但 **L3 的 79%** 和 **L1/L2 的 35%** 说明"库先行、消费者后补"的缺口很大。L4 的 15% 主要是大模块里的导出读口；L6 的 9% 主要是 MCP/工具注册。
 
@@ -476,7 +476,7 @@ L4-domain/network/hub_ssh_proto.bs         1034 行
 
 1. ~~**断 L4 三环**~~：**已修**（`hub_imagedoc`/`hub_timeline_render`/`hub_font_color` → gui，`tls_session_ops` → network；全量/used-only SCC 均为空）。
 2. ~~**处置 4 个 orphan + 1 个 draft + 62 个 test-only**~~：**4 个真孤儿已归档**（880 行，2026-12-29）；剩余 62 个 test-only + 1 个 draft 按 [`docs/hub_reachability.md`](hub_reachability.md) 逐条处置（接线 / 降级 / 保留预览）。`hub_ssh_proto`(1,034) 保留草稿；`lexer/parser/sema/codegen` 是 `*_cross.sh` 的门禁入口，**不要归档**。
-3. ~~**补 3 个无头注模块**~~：**已做（2026-12-30）**：`hub_orc`/`hub_ssh_auth`/`hub_ssh_cipher` 已补；19 个缺字段模块全部补齐，头注 382/382 = 100%（2026-12-30 新增 GIS/MCP 五只后 387/387；再加 binmcp 后 389/389；再加 sfx 三只后 392/392；再加 docmcp 两只后 394/394；再加 cad 解析器后 395/395；再加 cad 查询层 + cadmcp 三只后 398/398；再加 cad 网格层后 399/399；再加 cad 视图/导出层后 400/400）。
+3. ~~**补 3 个无头注模块**~~：**已做（2026-12-30）**：`hub_orc`/`hub_ssh_auth`/`hub_ssh_cipher` 已补；19 个缺字段模块全部补齐，头注 382/382 = 100%（2026-12-30 新增 GIS/MCP 五只后 387/387；再加 binmcp 后 389/389；再加 sfx 三只后 392/392；再加 docmcp 两只后 394/394；再加 cad 解析器后 395/395；再加 cad 查询层 + stepmcp 三只后 398/398；再加 cad 网格层后 399/399；再加 cad 视图/导出层后 400/400）。
 
 ### P1（通用化，收益大）
 
@@ -492,7 +492,7 @@ L4-domain/network/hub_ssh_proto.bs         1034 行
    - `aum_code_hint`/`sdfm_code_hint`（≈300 token ×2）→ 一张 `MCP_CODE_HINT` 表。
 5. **合并 MCP 三件套的公共层**：`field/finish/push/code_hint/row_*` 抽到 `mcp_common.bs`；三件套只留格式相关部分。
 6. **拆 god modules**：`hub_sdf`(8,613)、`jpeg`(6,994)、`semacore`(4,449)、`pdf`(5,785)、`sdfmcp_lib`(5,830)、`audiomcp_lib`(5,287)。先拆"访问器/注册/错误码"这类可机械分离的部分，不动算法主体。
-7. ~~**`@score` 批量落盘**~~：**已做（2026-12-30）**：`module_score.py --init` 给 371 个未评分模块落复算值，覆盖 382/382（新增 GIS/MCP 五只后 387/387；再加 binmcp 后 389/389；再加 sfx 三只后 392/392；再加 docmcp 两只后 394/394；再加 cad 解析器后 395/395；再加 cad 查询层 + cadmcp 三只后 398/398；再加 cad 网格层后 399/399；再加 cad 视图/导出层后 400/400）；`--check` 改为 100% 覆盖基线。下一步是 `perf` 分层（按模块补 bench + 上限），以及人工复核 `fn`。
+7. ~~**`@score` 批量落盘**~~：**已做（2026-12-30）**：`module_score.py --init` 给 371 个未评分模块落复算值，覆盖 382/382（新增 GIS/MCP 五只后 387/387；再加 binmcp 后 389/389；再加 sfx 三只后 392/392；再加 docmcp 两只后 394/394；再加 cad 解析器后 395/395；再加 cad 查询层 + stepmcp 三只后 398/398；再加 cad 网格层后 399/399；再加 cad 视图/导出层后 400/400）；`--check` 改为 100% 覆盖基线。下一步是 `perf` 分层（按模块补 bench + 上限），以及人工复核 `fn`。
 
 ### P2（风格与账本）
 
@@ -514,7 +514,7 @@ python3 tests/tools/l46_idle.py --report          # L4–L6 零引用
 bash tests/scan.sh                                # 层间依赖铁律
 ```
 
-> 逐模块 400 行见 [`docs/hub_audit_modules.md`](hub_audit_modules.md)。
+> 逐模块 401 行见 [`docs/hub_audit_modules.md`](hub_audit_modules.md)。
 > 本文件是 `docs/audit_target.md` D 面的展开；D 面的 5/8 是高层指标，本文的 H1–H10 是逐模块读数。
 
 ---

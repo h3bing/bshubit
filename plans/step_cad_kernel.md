@@ -1,6 +1,6 @@
 # STEP 文件格式 CAD 内核实施计划（bshubit）
 
-> 状态：**Phase 0/1/2 完成（按文档边界：B-rep 索引模型、缝合/修复、空/退化面与自交检查、解析质量属性、变换/挤出/旋转、STEP 写回产品名/颜色/单位、55 个 STEP 语料含 17 个 CC0 外部样本、cadmcp 11 工具）** · 2026-12-31
+> 状态：**Phase 0/1/2 完成；Phase 3 进行中（mesh 级 BSP CSG boolean + 偏移/薄壁 `offset`/`shell`/`repair`/轴对齐盒 chamfer/section（含 SVG），stepmcp 17 工具；圆角/倒角待后续）** · 2026-12-31
 > 目标：在 bshubit 内实现一个**无第三方运行时依赖**的 STEP（ISO 10303）读取 / 几何求值 / 三角化 / 预览工具，并分阶段演进到 B-rep CAD 内核。
 > 本计划不承诺“一步到位的完整 CAD 内核”；每一阶段有独立验收和 go/no-go。
 
@@ -14,7 +14,7 @@
 
 1. 读 STEP → 内部 CAD 模型（产品/装配 + 形状 + 单位 + 颜色）
 2. 几何求值 → 三角化 → `HubMesh` → 现有 3D 渲染 / 导出 STL / GLB / OBJ
-3. 暴露成 `cadmcp`（工作台可调用）与可选 agent 工具
+3. 暴露成 `stepmcp`（工作台可调用）与可选 agent 工具
 4. 后续再演进到 B-rep 拓扑、缝合/校验、基本特征、布尔/圆角
 
 ### 1.2 阶段性目标（建议）
@@ -22,7 +22,7 @@
 | 阶段 | 产物 | 验收 |
 |---|---|---|
 | **Phase 0** Spike（2 周） | STEP Part 21 解析器 → 实体 IR；小型 AP203/214 样本 | 能解析样本文件，统计实体数/包围盒；坏输入优雅报错 |
-| **Phase 1** 只读查看器 + `cadmcp`（3–5 人月） | AP203/214 核心几何/拓扑子集；曲线/曲面求值；三角化到 `HubMesh`；PNG 渲染；STL/GLB 导出；`cadmcp` | 10–20 个样本可解析、三角化、渲染、导出；MCP 工具门禁通过 |
+| **Phase 1** 只读查看器 + `stepmcp`（3–5 人月） | AP203/214 核心几何/拓扑子集；曲线/曲面求值；三角化到 `HubMesh`；PNG 渲染；STL/GLB 导出；`stepmcp` | 10–20 个样本可解析、三角化、渲染、导出；MCP 工具门禁通过 |
 | **Phase 2** B-rep + 写回（3–5 人月） | 完整拓扑、缝合/有效性检查、测量、基本变换/挤出/旋转、STEP 写回 roundtrip | roundtrip 关键读数一致；50+ 样本回归；错误路径覆盖 |
 | **Phase 3** 实体建模运算（6–12+ 人月，独立立项） | 布尔（并/差/交）、圆角/倒角、抽壳/偏移 | 曲面-曲面求交 + 修剪 + 拓扑重建稳定；语料/模糊测试门禁 |
 | **Phase 4（可选）** AP242 增强 / 装配 / 颜色 / 单位 / PMI / GUI 3D 交互 | 按需要排期 | 按交付目标定义 |
@@ -50,7 +50,7 @@
 | `L4-domain/media/hub_sdf.bs` | 8,608 行，SDF CSG + marching tetrahedra/dual contouring + STL/PLY/GLB | 隐式建模互补；**不是** STEP B-rep |
 | `L4-domain/codec/data/mesh_formats.bs` / `gltf.bs` | OBJ/STL、GLB 读写 | STEP 三角化后导出 |
 | `L4-domain/codec/document/svg.bs` / `dxf.bs` / `L4-domain/document/doc_vector.bs` | 2D 矢量/文档 | 2D 预览、截面、与文档管道衔接 |
-| `L6-app/agent/mcp/*` + `mcp_common.bs` | 9 个现成 MCP 服务（含 `cadmcp`） | `cadmcp` 直接套用 stdio JSON-RPC / 工具 schema / 测试骨架 |
+| `L6-app/agent/mcp/*` + `mcp_common.bs` | 9 个现成 MCP 服务（含 `stepmcp`） | `stepmcp` 直接套用 stdio JSON-RPC / 工具 schema / 测试骨架 |
 | `docs/`、`tests/cases/`、`tests/*.sh`、`all_gates.sh` | 头注/@score/审计/门禁体系 | 新模块需同步注册和基线 |
 
 ### 2.2 缺口（必须新写）
@@ -68,7 +68,7 @@
 
 ## 三、模块落点（建议）
 
-新增 L4 子域（满足“至少两个 L5/L6 消费者”准入：`cadmcp` + 后续 agent 工具/预览/导出）：
+新增 L4 子域（满足“至少两个 L5/L6 消费者”准入：`stepmcp` + 后续 agent 工具/预览/导出）：
 
 ```
 L4-domain/cad/
@@ -86,12 +86,12 @@ L4-domain/cad/
 
 上层：
 
-- `L6-app/agent/mcp/cadmcp_lib.bs` + `cadmcp.bs`（stdio MCP，复用 `mcp_common.bs`）
+- `L6-app/agent/mcp/stepmcp_lib.bs` + `stepmcp.bs`（stdio MCP，复用 `mcp_common.bs`）
 - 可选：`L6-app/agent/tools/tool_cad.bs`（把 STEP 能力挂进内置工具注册表）
 - 可选：`L6-app/gui/` 3D 预览/选择（Phase 4）
-- `tests/cases/step21.bs`、`step_geom.bs`、`step_tess.bs`、`cadmcp.bs`
+- `tests/cases/step21.bs`、`step_geom.bs`、`step_tess.bs`、`stepmcp.bs`、`step_feature.bs`、`cadmcp.bs`
 - `tests/data/step/`：小型手工 STEP 夹具（AP203 盒体、AP214 颜色、装配变换、NURBS 曲面）
-- `docs/step_cad.md`（设计/边界）、`docs/cadmcp.md`（MCP 手册）
+- `docs/step_cad.md`（设计/边界）、`docs/stepmcp.md`（stepmcp 手册）
 
 > 说明：几何/拓扑对象不进 `HubIrModel`（参考 `hub_mesh.bs` 的既有裁决：几十万节点 × 64B 会拖慢序列化）；STEP 实体用 arena/切片，几何用类型化缓冲区，文档 IR 只放引用/摘要。
 
@@ -99,7 +99,7 @@ L4-domain/cad/
 
 ## 四、Phase 0：Spike（2 周）
 
-> 状态：**解析 + 只读查看已落地**（`hub_step21.bs` / `hub_step_query.bs` / `cadmcp`）；几何求值/三角化归 Phase 1。
+> 状态：**解析 + 只读查看已落地**（`hub_step21.bs` / `hub_step_query.bs` / `stepmcp`）；几何求值/三角化归 Phase 1。
 
 目标：**用最小成本验证 STEP 解析与真实语料陷阱**，不写几何内核。
 
@@ -120,11 +120,11 @@ Go/no-go：能在一个真实/手工 AP203 文件上得到正确实体表和包�
 
 ---
 
-## 五、Phase 1：只读 STEP 查看器 + `cadmcp`（3–5 人月）
+## 五、Phase 1：只读 STEP 查看器 + `stepmcp`（3–5 人月）
 
 > **当前落地（2026-12-31 实测）**：`L4-domain/cad/` 已含 `hub_step21` / `hub_step_query` /
-> `hub_step_mesh` / `hub_step_view`；`cadmcp` 已提供 help/inspect/tessellate/measure/render/
-> export/transform/extrude/revolve/tree/validate 11 工具；门禁 `tests/cad_gate.sh` 已接入 `all_gates.sh`（69 道）。
+> `hub_step_mesh` / `hub_step_view`；`stepmcp` 已提供 help/inspect/tessellate/measure/render/
+> export/transform/extrude/revolve/boolean/offset/shell/repair/chamfer/section/tree/validate 17 工具；特征树初版 hub_step_feature；门禁 `tests/cad_gate.sh` 已接入 `all_gates.sh`（69 道）。
 > 曲面覆盖：平面/圆柱/圆锥/球面/环面/旋转面/B-spline（含复合理性）/装配关系变换；真实样本
 > `B2HH6-14-A-84-CW.step` 1,707/1,707 面、`H2HH6-14-B-8478A.step` 1,950/1,954 面可三角化；
 > 解析 10 万实体级文件约 1–3 s，整文件三角化约 22–23 s（含曲率细分）。
@@ -144,7 +144,7 @@ Go/no-go：能在一个真实/手工 AP203 文件上得到正确实体表和包�
 - 修剪边离散、面三角化、顶点焊接、三角形朝向
 - 渲染预览：复用 `hub_scene3d` + `hub_scene_render`（先补近平面裁剪与 Z 排序/简单 Z-buffer 或足够可用的深度排序；线框/面片开关）
 - 导出：`HubMesh` → STL（已有）/ GLB（已有）/ OBJ（已有）
-- `cadmcp` 工具：
+- `stepmcp` 工具：
   - `help`
   - `inspect`：实体数、产品/装配数、单位、包围盒、三角面数（tessellate 后）
   - `tree`：产品/装配树
@@ -158,7 +158,7 @@ Go/no-go：能在一个真实/手工 AP203 文件上得到正确实体表和包�
 
 - 10–20 个真实 STEP（不同 CAD 导出）能解析并三角化，无崩溃
 - 导出 STL/GLB 可被外部工具（如 meshlab/python 解析器）读回
-- 渲染 PNG 非空；`cadmcp` 单元测试 30–50 判线
+- 渲染 PNG 非空；`stepmcp` 单元测试 30–50 判线
 - 解析/三角化性能预算写进计划并实测（如 1 MB STEP < 1s / 10 万三角形渲染 < N 秒）
 
 ---
@@ -193,7 +193,7 @@ Go/no-go：能在一个真实/手工 AP203 文件上得到正确实体表和包�
 ## 八、测试与外部裁判
 
 - **内置样本**：`tests/data/step/` 手工最小样本（盒、圆柱、带色零件、装配、NURBS 面）+ 真实导出样本（注意许可证）
-- **核心单测**：解析（`step21`）、几何求值（`step_geom`）、三角化（`step_tess`）、MCP（`cadmcp`）
+- **核心单测**：解析（`step21`）、几何求值（`step_geom`）、三角化（`step_tess`）、MCP（`stepmcp`）
 - **外部裁判（仅测试/CI 可选）**：用 OCCT / FreeCAD / mesh 工具独立读取，比较实体数、包围盒、体积/面积、三角化结果（不运行时链接，不违反无三方依赖约束）
 - **模糊/健壮性**：截断、坏引用、循环引用、超大 id、非法字符串、超大坐标；只许优雅拒绝
 - **性能预算**：解析 1 MB、三角化 10 万面、渲染典型零件分别设上限；超出即红
@@ -222,7 +222,7 @@ Go/no-go：能在一个真实/手工 AP203 文件上得到正确实体表和包�
 | 2 名工程师 | 1–2 周 | 2–3 月 | 2–3 月 | 5–7 月 |
 
 合计（1 人）：
-- 只读查看器 + cadmcp：**约 3.5–5.5 月**
+- 只读查看器 + stepmcp：**约 3.5–5.5 月**
 - 加 Phase 2 可编辑/写回：**约 7–10 月**
 - 加 Phase 3 布尔/圆角：**约 15–22+ 月**（不含 Phase 4）
 

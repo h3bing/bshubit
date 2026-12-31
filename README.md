@@ -83,7 +83,7 @@ sudo apt install libtcc-dev tcc
 ```bash
 make            # ① 编译引导器 → bin/bscc（默认用 tcc；实测约 3 秒）
 make bootstrap  # ② 自举出七个交付件：bshost / bslsp / bsagent / bs / bsclientgui / bsagentgui / bsclient（实测约 4.5 秒）
-make mcp        # ③ 可选：MCP 交付件 bin/sdfmcp + bin/imagemcp + bin/audiomcp + bin/videomcp + bin/guimcp + bin/gismcp + bin/binmcp + bin/docmcp + bin/cadmcp（同 make sdfmcp / imagemcp / audiomcp / videomcp / guimcp / gismcp / binmcp / docmcp / cadmcp）
+make mcp        # ③ 可选：MCP 交付件 bin/sdfmcp + bin/imagemcp + bin/audiomcp + bin/videomcp + bin/guimcp + bin/gismcp + bin/binmcp + bin/docmcp + bin/cadmcp + bin/stepmcp（同 make sdfmcp / imagemcp / audiomcp / videomcp / guimcp / gismcp / binmcp / docmcp / cadmcp / stepmcp）
 make sfx        # ④ 可选：自解压工具链 bin/sfxstub + bin/sfxpack（程序 + 资源打成一个单文件）
 ```
 
@@ -167,14 +167,24 @@ op 目录、回执读法与边界见 [`docs/gismcp.md`](docs/gismcp.md)。
 
 格式清单、回执读法与边界见 [`docs/docmcp.md`](docs/docmcp.md)。
 
-`cadmcp` 是 STEP (ISO 10303-21) 只读查看器：读取 `.step` 文件，报告实体/头部计数、
-常见实体类型计数、产品名、单位提示与原始点包围盒。Phase 0 只做解析，不做几何内核：
+`cadmcp` 是 JSON 特征树驱动的 CAD 建模 MCP：大模型生成 JSON 特征树，`build` 建树，
+`render` 返回 PNG 预览与体积/面积/水密统计，`export` 通过特征树求值写出模型文件（`format=step`
+写出内嵌 `BSH_FT_*` 元数据的可编辑 STEP），`tree_import`/`tree_json` 回读后继续修改，形成建模闭环：
 
 ```json
 { "mcpServers": { "cadmcp": { "command": "<repo>/bin/cadmcp" } } }
 ```
 
-用法、回执示例与边界见 [`docs/cadmcp.md`](docs/cadmcp.md)；内核路线图见
+用法、JSON 特征树 schema、实施例与边界见 [`docs/cadmcp.md`](docs/cadmcp.md)。
+
+`stepmcp` 是 STEP 底层内核 MCP：解析任意 `.step` 文件并做 inspect/tessellate/measure/validate/
+render/export，以及网格级 transform/boolean/offset/shell/repair/chamfer/section/截面等运算：
+
+```json
+{ "mcpServers": { "stepmcp": { "command": "<repo>/bin/stepmcp" } } }
+```
+
+底层 STEP 工具手册见 [`docs/stepmcp.md`](docs/stepmcp.md)；内核路线图见
 [`plans/step_cad_kernel.md`](plans/step_cad_kernel.md)。
 
 `sfx` 是「自解压可执行文件」工具链：`bin/sfxstub` 是原生外壳，`bin/sfxpack` 把一棵目录
@@ -277,7 +287,7 @@ sudo supervisorctl reread && sudo supervisorctl update
 | L5 管道 | `L5-pipe/` | compile / doc / lsp / net / render 五条管道 | 6 · 5,843 |
 | L6 应用 | `L6-app/` | **agent / compiler / gui / sfx** 四个子系统 | 113 · 66,042 |
 
-六层 + `core.bs` 共 **400 只 / 254,989 行 / 9,451 个顶层 `fn`**（审计口径，逐模块见 [`docs/hub_audit_modules.md`](docs/hub_audit_modules.md)）；全树 `.bs`（含测试与夹具）以 `git ls-files '*.bs'` 现算为准。
+六层 + `core.bs` 共 **404 只 / 259,591 行 / 9,578 个顶层 `fn`**（审计口径，逐模块见 [`docs/hub_audit_modules.md`](docs/hub_audit_modules.md)）；全树 `.bs`（含测试与夹具）以 `git ls-files '*.bs'` 现算为准。
 
 ---
 
@@ -367,7 +377,7 @@ powershell -File tests\run.ps1 -TempRedirect
 | 跨平台桩清单（Windows） | [`docs/platform_stubs.md`](docs/platform_stubs.md) |
 | **Hub 库分层与逐模块审计** | [`docs/hub_audit.md`](docs/hub_audit.md) |
 | **STEP CAD 内核计划（Phase 0 解析器）** | [`plans/step_cad_kernel.md`](plans/step_cad_kernel.md) · [`docs/step_cad.md`](docs/step_cad.md) |
-| **Hub 逐模块审计附录（400 模块）** | [`docs/hub_audit_modules.md`](docs/hub_audit_modules.md) |
+| **Hub 逐模块审计附录（404 模块）** | [`docs/hub_audit_modules.md`](docs/hub_audit_modules.md) |
 | **Hub 可达性台账（处置建议）** | [`docs/hub_reachability.md`](docs/hub_reachability.md) |
 | **Hub 结构重复清单** | [`docs/hub_structural_dupes.md`](docs/hub_structural_dupes.md) |
 | agent 技能索引（审计/扩展/进化） | [`docs/agent_skills.md`](docs/agent_skills.md) |

@@ -317,15 +317,13 @@ bash tests/run.sh =docmcp
 
 ---
 
-## 十四、cadmcp：STEP（ISO 10303-21）查看 MCP
+## 十四、cadmcp：JSON 特征树驱动的 CAD 建模 MCP
 
-Phase 0 的 STEP 只读查看器：解析 STEP 物理文件，返回实体计数、常见实体类型计数、产品名、
-单位提示与原始 `CARTESIAN_POINT` 包围盒。不做几何内核/三角化/布尔（Phase 1/2+ 再接）。
-
-| 工具 | 参数 | 作用 |
-|---|---|---|
-| `help` | 无 | 手册 |
-| `inspect` | `path` | 实体/头部计数、点/顶点/边/面/壳/实体/产品数、产品名、单位提示、原始点 bbox |
+上层 CAD 建模 MCP：大模型生成 JSON 特征树（装配/零件/实体/特征），`build` 原子建树，
+`render` 返回 PNG 与体积/面积/水密统计，`tree_json` / `update_feature` 回读修改，
+`export format=step` 通过特征树求值写出内嵌 `BSH_FT_*` 元数据的可编辑 STEP。
+支持简单特征（extrude/revolve/sweep/shell/chamfer/fillet）与嵌套/n 元布尔
+（union/difference/intersection）组合复杂零件，共 15 工具。
 
 ```bash
 make cadmcp
@@ -333,5 +331,21 @@ bin/bshost L6-app/agent/mcp/cadmcp.bs --run < requests.jsonl
 bash tests/run.sh =cadmcp
 ```
 
-边界：Phase 0 仅解析语法与引用结构；不做 EXPRESS 语义校验、NURBS/B-rep、三角化、布尔、
-STEP 写回；`bbox` 不含装配变换/单位换算。路线图见 `plans/step_cad_kernel.md`。
+手册见 [`docs/cadmcp.md`](../../../docs/cadmcp.md)。
+
+## 十五、stepmcp：STEP（ISO 10303-21）底层内核 MCP
+
+底层 STEP 内核：解析任意 STEP 并做 `inspect` / `tessellate` / `measure` / `validate` /
+`render` / `export`，以及网格级 `transform` / `extrude` / `revolve` / `boolean` /
+`offset` / `shell` / `repair` / `chamfer` / `section` 等运算；不承载特征树建模闭环，
+建模入口是 `cadmcp`。
+
+```bash
+make stepmcp
+bin/bshost L6-app/agent/mcp/stepmcp.bs --run < requests.jsonl
+bash tests/run.sh =stepmcp
+```
+
+手册见 [`docs/stepmcp.md`](../../../docs/stepmcp.md)。
+
+---

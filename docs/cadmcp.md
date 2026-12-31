@@ -1,20 +1,25 @@
-# cadmcp — STEP (ISO 10303-21) 查看 MCP
+# cadmcp — JSON 特征树驱动的 CAD 建模 MCP
 
 > 仓库：<https://gitee.com/h3bing/bshubit> · 落点：`L6-app/agent/mcp/cadmcp.bs` + `cadmcp_lib.bs`
-> 内核：`L4-domain/cad/hub_step21.bs` + `hub_step_query.bs`
+> 内核：`L4-domain/cad/hub_step_feature.bs` + `hub_step_view.bs` + `hub_step_mesh.bs` + `hub_step_boolean.bs`
 > 门禁：`tests/cases/cadmcp.bs` → `tests/expected/cadmcp.out`（`bash tests/run.sh =cadmcp`）
 
 ## 定位
 
-STEP 查看/基础特征 MCP（Phase 1/2）：解析 ISO 10303-21 物理文件，报告实体计数、HEADER/颜色/产品名/
-单位提示、原始 `CARTESIAN_POINT` 包围盒；把平面/解析曲面/B-spline 曲面（含孔洞、圆/椭圆/样条边）
-及装配关系变换后的 `ADVANCED_FACE` 三角化为 `HubMesh`，支持质量属性、逐分量统计、预览渲染、
-STL/OBJ/GLB/STEP 导出，以及开放平面轮廓的挤出/旋转基础特征。**不做**布尔、圆角/抽壳等实体建模运算（Phase 3）。
+上层 CAD 建模 MCP，与 `sdfmcp` 一样采用「大模型负责建模决策，MCP 只做几何内核」的工作方式：
+
+**大模型生成 JSON 特征树 → `cadmcp` 建模/渲染/统计回执 → 回馈给大模型修改 → 再提交 → 导出模型文件**
+
+`cadmcp` 不直接接受网格写 STEP；`export format=step` 只能通过特征树求值写出，并在标准几何之外内嵌
+`BSH_FT_NODE` / `BSH_FT_POINT` 自定义实体，供 `tree_import` 恢复为可编辑特征树。
+
+底层任意 STEP 的解析、查看、测量、校验与网格级运算在配套的 `stepmcp` 中提供，见 [`docs/stepmcp.md`](stepmcp.md)。
 
 ## 怎么跑
 
 ```bash
-make cadmcp            # → bin/cadmcp
+make cadmcp                    # → bin/cadmcp
+bin/cadmcp                     # stdio MCP，一行一条 JSON-RPC
 bin/bshost L6-app/agent/mcp/cadmcp.bs --run < requests.jsonl
 ```
 
@@ -24,50 +29,89 @@ MCP 配置：
 { "mcpServers": { "cadmcp": { "command": "<repo>/bin/cadmcp" } } }
 ```
 
-`CADMCP_LOG=1` 把请求方法/工具/耗时打到 stderr。
+`CADMCP_LOG=1` 把每条请求的工具名/耗时打到 stderr。
 
-## 工具
-
-| 工具 | 参数 | 作用 |
-|---|---|---|
-| `help` | 无 | 手册 |
-| `inspect` | `path` | 返回 `entities` / `header` 计数 / `file_name` / `schema` / `description` HEADER 字段 / `color_count` 与最多 32 个 `colors` RGB 三元组 / 常见实体计数（含 `breps`/`shape_reps`/`occurrences`/`transforms`/`mapped_items`）/ `surfaces` 曲面类型计数（`plane`/`cylindrical`/`conical`/`spherical`/`toroidal`/`revolution`/`bspline`/`linear_extrusion`）/ `curves` 曲线计数（`line`/`circle`/`ellipse`/`bspline`）/ `products` 名 / `unit` / `unit_scale_mm` / `bbox`（原始点，含 `size`/`center`） |
-| `tessellate` | `path` | 表面感知三角化 `ADVANCED_FACE`/`FACE` → `HubMesh`，返回 `faces_seen/faces_ok/faces_skipped/vertices/triangles` 与网格 `bbox`（含 `size`/`center`） |
-| `measure` | `path`, `parts?` | `exact` 标明是否使用解析质量属性；`surface_area`/`volume_approx`（mm）、`components`/`watertight`/`degenerate_triangles`/`flipped_edges`、`centroid`、`inertia`（质心 3x3，单位体积密度）与 `principal_inertia`（升序主惯性矩）、面数/三角形数与 mm 网格 `bbox`（含 `size`/`center`）。圆柱/中空圆柱/圆锥/球/半球用 STEP 曲面参数解析求值（`exact:true`），其余回退三角网格近似（`exact:false`）；`parts:true` 附加最多 32 个连通分量的 `parts`（三角/顶点/面积/体积/边界/非流形/翻向/水密/包围盒含 `center`） |
-| `render` | `path`, `w?`, `h?`, `yaw?`, `pitch?`, `zoom?` | 归一化居中后用 `hub_scene_render` 渲染成 PNG（默认 320×240，上限 1024；`yaw`/`pitch` 弧度默认 0.6/0.35，`zoom` 距离系数默认 1.25） |
-| `transform` | `path`, `dx/dy/dz?`, `scale/sx/sy/sz?`, `rx/ry/rz?`, `weld?`, `out?`, `format?` | 平移/缩放/X→Y→Z 旋转网格（`weld:true` 先按 1e-6 焊接顶点），返回测量值（含 `centroid`/`inertia`/`principal_inertia` 与 `bbox.size`/`center`）；给出 `out` 时同时导出 |
-| `export` | `path`, `out`, `format?`, `weld?` | 写盘 `stl`（默认二进制）/ `stl_ascii` / `obj` / `glb` / `step`（坐标按 `unit_scale_mm` 换算为毫米）；`step` 写回保留首个产品名、毫米单位与首个 `COLOUR_RGB`（STYLED_ITEM 链）；`weld:true` 按 1e-6 合并重复顶点并丢弃退化三角形 |
-| `tree` | `path` | 返回 `products`（id/name）与 `NEXT_ASSEMBLY_USAGE_OCCURRENCE` 父子装配边 |
-| `extrude` | `path`, `dx?`, `dy?`, `dz?`, `out?`, `format?` | 把开放平面轮廓面按向量挤出成封闭实体（含上下盖/侧壁与朝向校正），返回 `operation/triangles/surface_area/volume_approx/watertight/bbox`；给出 `out` 时按 mm 导出 |
-| `revolve` | `path`, `axis?`(`x`/`y`/`z` 默认 z), `angle?`(弧度默认 2π), `segments?`(默认 32), `out?`, `format?` | 把开放平面轮廓面绕过原点的轴旋转成实体（整周无端盖、部分角带端盖），返回同上字段；给出 `out` 时按 mm 导出 |
-| `validate` | `path`, `mesh?` | 扫描实体与 REF 引用，返回 `entities/refs/dangling/valid` 与 B-rep 拓扑统计 `brep`（顶点/边/环/面/壳/体、`open_loops`、`boundary_edges`、`nonmanifold_edges`、`flipped_edges`、`closed_shells`、`open_shells`、`valid`）；`mesh:true` 时额外三角化并返回 `faces_ok/faces_skipped/triangles/welded_vertices/mesh_edges/boundary_edges/nonmanifold_edges/degenerate_triangles/flipped_edges/components/watertight/self_intersections`；顶层 `face_issues` 给出 B-rep 空面/退化面计数 |
-
-`inspect` 返回示例（`tests/data/step/cyl_ap214.step`）：
+## JSON 特征树
 
 ```json
-{"ok":true,"path":"tests/data/step/cyl_ap214.step","entities":16,"header":3,
- "types":{"points":3,"vertices":0,"edges":0,"faces":0,"shells":0,"solids":0,"products":1},
- "products":["Cylinder"],"unit":"MM",
- "bbox":{"points":3,"min":[0,0,0],"max":[5,0,10]}}
+{
+  "name": "LiveAsm",
+  "parts": [
+    {
+      "name": "Base",
+      "transform": {"translate": [0, 0, 0], "scale": [1, 1, 1], "rotate": [0, 0, 0]},
+      "bodies": [
+        {
+          "name": "Body1",
+          "features": [
+            {"type": "extrude", "profile": [[0,0,0],[40,0,0],[40,30,0],[0,30,0]], "dx": 0, "dy": 0, "dz": 10},
+            {"type": "fillet", "size": 2}
+          ]
+        }
+      ]
+    }
+  ],
+  "assemblies": []
+}
 ```
+
+规则：
+
+- 根对象是一个装配；`assemblies` 可递归嵌套子装配。
+- 装配下有 `parts`，零件有 `transform` 和 `bodies`；零件也可直接写 `features`（隐式 `Body`）。
+- 每个 body 的 `features` 按顺序应用，后面的特征以前面的结果为基础（如 `extrude` 后跟 `shell`/`chamfer`/`fillet`）。
+- 简单特征：`extrude`、`revolve`、`sweep`、`shell`、`chamfer`、`fillet`。
+- 布尔特征：`{"type":"boolean","op":"union|difference|intersection","a":<feature>,"b":<feature>}`，支持任意嵌套；
+  也可用 `operands:[<feature>,...]` 做 n 元链式组合（union/difference/intersection 按左到右）。
+- `profile` / `path` 为 `[[x,y,z], ...]`；`extrude` 用 `dx/dy/dz`；`revolve` 用 `axis/angle/segments`；
+  `sweep` 用 `profile+path`；`shell` 用 `thickness`；`chamfer`/`fillet` 用 `size`。
+- 复杂零件 = 简单特征通过布尔运算组合；`tree_json` 会以嵌套 `a`/`b` 形式返回布尔树，便于修改后再次 `build`。
+
+## 工具（15 个）
+
+| 工具 | 作用 | 关键参数 |
+|---|---|---|
+| `help` | 手册：流程、JSON schema、工具形状 | `topic?` |
+| `build` | 原子应用整棵 JSON 特征树（替换当前树），返回节点/网格统计/提示 | `tree`（对象或 JSON 字符串）、或直接传 `parts`/`assembly` |
+| `tree_json` | 把当前特征树导出为规范化 JSON（可修改后喂回 `build`） | 无 |
+| `tree_create` | 新建空特征树（装配根） | `name?` |
+| `tree_import` | 导入含 `BSH_FT_*` 元数据的可编辑 STEP 并恢复特征树 | `path` |
+| `tree` | 列出特征树节点（id/kind/type/parent/prev/name） | 无 |
+| `assembly_add` | 增加装配节点 | `name?`, `parent?` |
+| `part_add` | 增加零件节点 | `name?`, `parent?` |
+| `body_add` | 增加实体节点 | `name?`, `part?` |
+| `add_feature` | 增量向 body 添加特征 | `body`, `kind`, `profile?`, `path?`, `dx/dy/dz`, `axis/angle/segments`, `thickness`, `size`, `op/a/b`（boolean） |
+| `update_feature` | 按 id 修改已有特征参数 | `id` + 同 `add_feature` |
+| `set_part_transform` | 设置零件平移/缩放/旋转 | `part`, `dx/dy/dz`, `sx/sy/sz`, `rx/ry/rz` |
+| `evaluate` | 求值并返回统计 | `triangles/surface_area/volume_approx/watertight/components/bbox` |
+| `render` | 求值并渲染 PNG（MCP image content），可同时落盘 | `w/h/yaw/pitch/zoom/path` |
+| `export` | 求值并导出模型文件 | `out`, `format=step|stl|stl_ascii|obj|glb` |
+
+`build` 回执示例：
+
+```json
+{"ok":true,"nodes":8,"parts":1,"bodies":1,"features":5,"points":12,
+ "triangles":138,"surface_area":6200,"volume_approx":13800,
+ "watertight":true,"components":1,"bbox":{"min":[0,0,0],"max":[60,40,12]},
+ "hint":"render for PNG or export format=step|stl|stl_ascii|obj|glb; tree_json returns editable JSON"}
+```
+
+`export format=step` 返回 `editable:true`；该 STEP 可被 `tree_import` 读回并继续修改求值。
+`render` 的 `image` content 类型为 `image/png`，文本部分同时返回尺寸、yaw/pitch/zoom、PNG 字节数与网格统计。
+
+## 支撑能力
+
+- 装配：多装配/多零件/多实体层级 + 零件刚体变换（平移/缩放/X→Y→Z 旋转）；
+- 特征：`extrude`、`revolve`、`sweep`、`shell`、`chamfer`（轴对齐盒）、`fillet`（轴对齐盒）；
+- 布尔：`union` / `difference` / `intersection`，嵌套或 `operands` 链式组合任意多简单特征；
+- 可编辑 STEP roundtrip：`hub_ft_export_step` 写标准几何并内嵌 `BSH_FT_NODE` / `BSH_FT_POINT`，
+  `hub_ft_import_step` 读回特征树；
+- 反馈闭环：每次 `build`/`evaluate`/`render`/`export` 都返回确定性的节点数、三角数、面积、体积、
+  水密、连通分量、包围盒与错误定位信息，供大模型自我修正。
 
 ## 边界
 
-- 三角化子集：平面/圆柱/圆锥/球面/环面/旋转面/B-spline/线性拉伸曲面（含 B-spline/整圆/整椭圆/LINE pcurve、多孔曲面、
-  解析曲面一级曲率细分、B-spline 无 pcurve 投影/自适应条带/球冠、VERTEX_LOOP 顶点、关系变换与 MAPPED_ITEM 实例化）
-  + 面积/体积/质心/惯性/主惯性矩（曲面实体解析优先）+ 逐分量统计 + 网格水密/退化/翻向/粗略自交检查 + B-rep 空/退化面检查；
-  不做 EXPRESS 语义校验、布尔、圆角/抽壳。
-- `inspect.bbox` 是所有 `CARTESIAN_POINT` 的原始坐标包围盒，**不含装配变换/单位换算**；
-  `measure`/`tessellate` 的网格已应用装配关系变换，`measure` 按 `scale_mm` 输出到 mm。
-- 高密度 B-spline 修剪环按 UV 形状抽稀；STEP 写回保留产品名/颜色/毫米单位，但装配层级展平为单产品 FACETED_BREP 网格。
-- 文件上限 256 MiB；解析失败/找不到文件返回 `isError:true` 与 `{"ok":false,"error":"..."}`。
-- 除 `export`/`transform`/`extrude`/`revolve` 的 `out` 路径外不写盘、不执行外部程序。
-
-## 门禁
-
-```bash
-bash tests/run.sh =cadmcp
-```
-
-76 条判线覆盖：initialize、tools/list、help、box/cyl 的实体计数/曲面与曲线类型计数/HEADER 字段/颜色与 bbox、产品名称、单位提示与英寸换算、椭圆面/椭圆孔 measure、线性拉伸曲面计数、装配关系变换 measure 与结构计数、MAPPED_ITEM 实例化 measure 与结构计数、B-rep 拓扑统计、主惯性矩、transform 焊接导出、
-tessellate cube/空圆柱、measure 面积/体积/水密/连通分量/退化/翻向/质心/惯性/尺寸/逐分量统计、render PNG 与相机视角参数、export STL/GLB/STEP/焊接 OBJ 与英寸文件转 mm 写回、transform 平移缩放旋转、extrude 圆盘/带孔面、revolve 整周/部分角、tree 装配边、validate 引用完整性/mesh 水密/自交/空退化面检查、解析质量属性（cylinder/dome）、STEP 写回产品名/颜色 roundtrip、缺 path / 坏 STEP / 未知工具 / 非法 JSON / 通知不回。
+- 当前轮廓由平面多边形顶点表示；尚无约束草图、圆/圆弧/样条草图实体。
+- 倒角/圆角当前仅支持轴对齐盒；一般实体的任意边圆角/倒角仍待后续。
+- 导出 STEP 的标准几何是网格级 `FACETED_BREP`，`BSH_FT_*` 元数据只有本内核能恢复为特征树。
+- 底层 STEP 解析/查看/测量/网格运算请使用 `stepmcp`。

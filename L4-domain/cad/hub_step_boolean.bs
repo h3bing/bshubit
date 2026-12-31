@@ -1,0 +1,1337 @@
+# ================================================================
+# @title: HubStepBoolean — STEP 三角网格布尔（BSP CSG）
+# @layer: L4-domain
+# @category: cad
+# @description: 对两个封闭三角网格做 BSP CSG 布尔：union / difference / intersection，
+#   多边形按 BSP 平面分裂、裁剪、反转并重新合并，输出焊接后的 HubMesh。
+#   属于 STEP Phase 3 实体建模运算入口，作为 mesh 级布尔子集。
+# @related: L4-domain/cad/hub_step_mesh.bs, L6-app/agent/mcp/stepmcp_lib.bs, docs/step_cad.md
+# @ai_keywords: step, cad, boolean, csg, bsp, union, subtract, intersect, L4
+# @usage: m = hub_step_boolean(mesh_a, mesh_b, 0/1/2)；0=union 1=difference 2=intersection
+# @complexity: high
+# @score: doc=4 fn=4 perf=2 test=3 avg=3.25 grade=A trust=yes
+# ================================================================
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_math.bs"
+import "L2-structure/hub_slice.bs"
+import "L4-domain/media/hub_mesh.bs"
+import "L4-domain/cad/hub_step_mesh.bs"
+
+const BP_EPS: F64 = 0.00001 as F64
+const BP_TYPE_COPLANAR = 0
+const BP_TYPE_FRONT = 1
+const BP_TYPE_BACK = 2
+const BP_TYPE_SPANNING = 3
+
+view BpList:
+    items: Ptr @ 0
+    n:     I32 @ 8
+    cap:   I32 @ 12
+
+const BP_LIST_SIZE = 16
+
+view BpPoly:
+    n:     I32 @ 0
+    verts: Ptr @ 8
+    nx:    F64 @ 16
+    ny:    F64 @ 24
+    nz:    F64 @ 32
+    d:     F64 @ 40
+
+const BP_POLY_SIZE = 48
+
+view BpNode:
+    nx:    F64 @ 0
+    ny:    F64 @ 8
+    nz:    F64 @ 16
+    d:     F64 @ 24
+    front: Ptr @ 32
+    back:  Ptr @ 40
+    polys: Ptr @ 48
+
+const BP_NODE_SIZE = 56
+
+fn bp_list_new(cap: I32) -> Ptr:
+    let cp: I32 = cap
+    when cp < 4:
+        cp = 4
+    let l: Ptr = ptr_calloc(1 as U64, BP_LIST_SIZE as U64)
+    when l == 0 as Ptr:
+        return 0 as Ptr
+    let items: Ptr = ptr_calloc(cp as U64, 8 as U64)
+    when items == 0 as Ptr:
+        ptr_free(l)
+        return 0 as Ptr
+    let lv: BpList = *(l as *BpList)
+    lv.items = items
+    lv.n = 0
+    lv.cap = cp
+    *(l as *BpList) = lv
+    return l
+
+fn bp_list_free(l: Ptr) -> Void:
+    when l == 0 as Ptr:
+        return
+    let lv: BpList = *(l as *BpList)
+    when lv.items != 0 as Ptr:
+        ptr_free(lv.items)
+    ptr_free(l)
+
+fn bp_poly_free(p: Ptr) -> Void:
+    when p == 0 as Ptr:
+        return
+    let pv: BpPoly = *(p as *BpPoly)
+    when pv.verts != 0 as Ptr:
+        ptr_free(pv.verts)
+    ptr_free(p)
+
+fn bp_list_free_polys(l: Ptr) -> Void:
+    when l == 0 as Ptr:
+        return
+    let lv: BpList = *(l as *BpList)
+    let i: I32 = 0
+    loop:
+        when i >= lv.n:
+            break
+        bp_poly_free(*(ptr_add(lv.items, i * 8) as *Ptr))
+        i = i + 1
+    bp_list_free(l)
+
+fn bp_list_push(l: Ptr, p: Ptr) -> Void:
+    when l == 0 as Ptr || p == 0 as Ptr:
+        return
+    let lv: BpList = *(l as *BpList)
+    when lv.n >= lv.cap:
+        let nc: I32 = lv.cap * 2
+        let ni: Ptr = ptr_calloc(nc as U64, 8 as U64)
+        when ni == 0 as Ptr:
+            return
+        when lv.n > 0:
+            ptr_memcpy(ni, lv.items, (lv.n * 8) as U64)
+        ptr_free(lv.items)
+        lv.items = ni
+        lv.cap = nc
+        *(l as *BpList) = lv
+    *(ptr_add(lv.items, lv.n * 8) as *Ptr) = p
+    lv.n = lv.n + 1
+    *(l as *BpList) = lv
+
+fn bp_list_append(dst: Ptr, src: Ptr) -> Void:
+    when dst == 0 as Ptr || src == 0 as Ptr:
+        return
+    let sv: BpList = *(src as *BpList)
+    let i: I32 = 0
+    loop:
+        when i >= sv.n:
+            break
+        bp_list_push(dst, *(ptr_add(sv.items, i * 8) as *Ptr))
+        i = i + 1
+
+fn bp_poly_wrap(buf: Ptr, n: I32, nx: F64, ny: F64, nz: F64, d: F64) -> Ptr:
+    when n < 3 || buf == 0 as Ptr:
+        when buf != 0 as Ptr:
+            ptr_free(buf)
+        return 0 as Ptr
+    let p: Ptr = ptr_calloc(1 as U64, BP_POLY_SIZE as U64)
+    when p == 0 as Ptr:
+        ptr_free(buf)
+        return 0 as Ptr
+    let pv: BpPoly = *(p as *BpPoly)
+    pv.n = n
+    pv.verts = buf
+    pv.nx = nx
+    pv.ny = ny
+    pv.nz = nz
+    pv.d = d
+    *(p as *BpPoly) = pv
+    return p
+
+fn bp_poly_from_tri(a: Ptr, b: Ptr, c: Ptr) -> Ptr:
+    let ax: F64 = *(a as *F64)
+    let ay: F64 = *(ptr_add(a, 8) as *F64)
+    let az: F64 = *(ptr_add(a, 16) as *F64)
+    let bx: F64 = *(b as *F64)
+    let by: F64 = *(ptr_add(b, 8) as *F64)
+    let bz: F64 = *(ptr_add(b, 16) as *F64)
+    let cx: F64 = *(c as *F64)
+    let cy: F64 = *(ptr_add(c, 8) as *F64)
+    let cz: F64 = *(ptr_add(c, 16) as *F64)
+    let ux: F64 = bx - ax
+    let uy: F64 = by - ay
+    let uz: F64 = bz - az
+    let vx: F64 = cx - ax
+    let vy: F64 = cy - ay
+    let vz: F64 = cz - az
+    let nx: F64 = uy * vz - uz * vy
+    let ny: F64 = uz * vx - ux * vz
+    let nz: F64 = ux * vy - uy * vx
+    let nl: F64 = hub_sqrt(nx * nx + ny * ny + nz * nz)
+    when nl < 0.000000000001 as F64:
+        return 0 as Ptr
+    nx = nx / nl
+    ny = ny / nl
+    nz = nz / nl
+    let d: F64 = nx * ax + ny * ay + nz * az
+    let buf: Ptr = ptr_calloc(3 as U64, 24 as U64)
+    when buf == 0 as Ptr:
+        return 0 as Ptr
+    *(buf as *F64) = ax
+    *(ptr_add(buf, 8) as *F64) = ay
+    *(ptr_add(buf, 16) as *F64) = az
+    *(ptr_add(buf, 24) as *F64) = bx
+    *(ptr_add(buf, 32) as *F64) = by
+    *(ptr_add(buf, 40) as *F64) = bz
+    *(ptr_add(buf, 48) as *F64) = cx
+    *(ptr_add(buf, 56) as *F64) = cy
+    *(ptr_add(buf, 64) as *F64) = cz
+    return bp_poly_wrap(buf, 3 as I32, nx, ny, nz, d)
+
+fn bp_poly_flip(p: Ptr) -> Void:
+    when p == 0 as Ptr:
+        return
+    let pv: BpPoly = *(p as *BpPoly)
+    let v: Ptr = pv.verts
+    when pv.n >= 3:
+        let tmp: Ptr = ptr_calloc(1 as U64, 24 as U64)
+        when tmp != 0 as Ptr:
+            let i: I32 = 0
+            loop:
+                when i >= pv.n / 2:
+                    break
+                let j: I32 = pv.n - 1 - i
+                ptr_memcpy(tmp, ptr_add(v, i * 24), 24 as U64)
+                ptr_memcpy(ptr_add(v, i * 24), ptr_add(v, j * 24), 24 as U64)
+                ptr_memcpy(ptr_add(v, j * 24), tmp, 24 as U64)
+                i = i + 1
+            ptr_free(tmp)
+    pv.nx = 0.0 as F64 - pv.nx
+    pv.ny = 0.0 as F64 - pv.ny
+    pv.nz = 0.0 as F64 - pv.nz
+    pv.d = 0.0 as F64 - pv.d
+    *(p as *BpPoly) = pv
+
+fn bp_poly_push_vert(buf: Ptr, at: I32, src: Ptr) -> Void:
+    ptr_memcpy(ptr_add(buf, at * 24), src, 24 as U64)
+
+# 用平面 nx/ny/nz/d 分裂多边形：输入 poly 所有权被消费（移动到列表或 free）。
+fn bp_split_poly(poly: Ptr, nx: F64, ny: F64, nz: F64, d: F64, front: Ptr, back: Ptr, cf: Ptr, cb: Ptr) -> Void:
+    when poly == 0 as Ptr:
+        return
+    let pv: BpPoly = *(poly as *BpPoly)
+    let n: I32 = pv.n
+    let v: Ptr = pv.verts
+    let types: Ptr = ptr_calloc(n as U64, 4 as U64)
+    when types == 0 as Ptr:
+        bp_list_push(front, poly)
+        return
+    let ptype: I32 = 0
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let px: F64 = *(ptr_add(v, i * 24) as *F64)
+        let py: F64 = *(ptr_add(v, i * 24 + 8) as *F64)
+        let pz: F64 = *(ptr_add(v, i * 24 + 16) as *F64)
+        let sd: F64 = nx * px + ny * py + nz * pz - d
+        let tp: I32 = BP_TYPE_COPLANAR
+        when sd < 0.0 as F64 - BP_EPS:
+            tp = BP_TYPE_BACK
+        else when sd > BP_EPS:
+            tp = BP_TYPE_FRONT
+        ptr_write_i32(ptr_add(types, i * 4), tp)
+        ptype = ptype | tp
+        i = i + 1
+    when ptype == BP_TYPE_COPLANAR:
+        when nx * pv.nx + ny * pv.ny + nz * pv.nz >= 0.0 as F64:
+            bp_list_push(cf, poly)
+        else:
+            bp_list_push(cb, poly)
+        ptr_free(types)
+        return
+    when ptype == BP_TYPE_FRONT:
+        bp_list_push(front, poly)
+        ptr_free(types)
+        return
+    when ptype == BP_TYPE_BACK:
+        bp_list_push(back, poly)
+        ptr_free(types)
+        return
+    let fbuf: Ptr = ptr_calloc((n + 2) as U64, 24 as U64)
+    let bbuf: Ptr = ptr_calloc((n + 2) as U64, 24 as U64)
+    when fbuf == 0 as Ptr || bbuf == 0 as Ptr:
+        when fbuf != 0 as Ptr:
+            ptr_free(fbuf)
+        when bbuf != 0 as Ptr:
+            ptr_free(bbuf)
+        ptr_free(types)
+        bp_list_push(front, poly)
+        return
+    let fc: I32 = 0
+    let bc: I32 = 0
+    i = 0
+    loop:
+        when i >= n:
+            break
+        let j: I32 = (i + 1) % n
+        let ti: I32 = ptr_read_i32(ptr_add(types, i * 4))
+        let tj: I32 = ptr_read_i32(ptr_add(types, j * 4))
+        let vi: Ptr = ptr_add(v, i * 24)
+        let vj: Ptr = ptr_add(v, j * 24)
+        when ti != BP_TYPE_BACK:
+            bp_poly_push_vert(fbuf, fc, vi)
+            fc = fc + 1
+        when ti != BP_TYPE_FRONT:
+            bp_poly_push_vert(bbuf, bc, vi)
+            bc = bc + 1
+        when (ti | tj) == BP_TYPE_SPANNING:
+            let vix: F64 = *(vi as *F64)
+            let viy: F64 = *(ptr_add(vi, 8) as *F64)
+            let viz: F64 = *(ptr_add(vi, 16) as *F64)
+            let vjx: F64 = *(vj as *F64)
+            let vjy: F64 = *(ptr_add(vj, 8) as *F64)
+            let vjz: F64 = *(ptr_add(vj, 16) as *F64)
+            let di: F64 = nx * vix + ny * viy + nz * viz - d
+            let dj: F64 = nx * vjx + ny * vjy + nz * vjz - d
+            let denom: F64 = di - dj
+            let tt: F64 = 0.5 as F64
+            when denom > 0.000000000000001 as F64 || denom < 0.0 as F64 - 0.000000000000001 as F64:
+                tt = di / denom
+            let ix: F64 = vix + (vjx - vix) * tt
+            let iy: F64 = viy + (vjy - viy) * tt
+            let iz: F64 = viz + (vjz - viz) * tt
+            *(ptr_add(fbuf, fc * 24) as *F64) = ix
+            *(ptr_add(fbuf, fc * 24 + 8) as *F64) = iy
+            *(ptr_add(fbuf, fc * 24 + 16) as *F64) = iz
+            fc = fc + 1
+            *(ptr_add(bbuf, bc * 24) as *F64) = ix
+            *(ptr_add(bbuf, bc * 24 + 8) as *F64) = iy
+            *(ptr_add(bbuf, bc * 24 + 16) as *F64) = iz
+            bc = bc + 1
+        i = i + 1
+    ptr_free(types)
+    let onx: F64 = pv.nx
+    let ony: F64 = pv.ny
+    let onz: F64 = pv.nz
+    let od: F64 = pv.d
+    bp_poly_free(poly)
+    when fc >= 3:
+        let fp: Ptr = bp_poly_wrap(fbuf, fc, onx, ony, onz, od)
+        when fp != 0 as Ptr:
+            bp_list_push(front, fp)
+    else:
+        ptr_free(fbuf)
+    when bc >= 3:
+        let bp2: Ptr = bp_poly_wrap(bbuf, bc, onx, ony, onz, od)
+        when bp2 != 0 as Ptr:
+            bp_list_push(back, bp2)
+    else:
+        ptr_free(bbuf)
+
+fn bp_node_new_from_poly(p: Ptr) -> Ptr:
+    let nd: Ptr = ptr_calloc(1 as U64, BP_NODE_SIZE as U64)
+    when nd == 0 as Ptr:
+        return 0 as Ptr
+    let pv: BpPoly = *(p as *BpPoly)
+    let nv: BpNode = *(nd as *BpNode)
+    nv.nx = pv.nx
+    nv.ny = pv.ny
+    nv.nz = pv.nz
+    nv.d = pv.d
+    nv.polys = bp_list_new(4 as I32)
+    *(nd as *BpNode) = nv
+    return nd
+
+fn bp_node_release(nd: Ptr) -> Void:
+    when nd == 0 as Ptr:
+        return
+    let nv: BpNode = *(nd as *BpNode)
+    bp_list_free(nv.polys)
+    when nv.front != 0 as Ptr:
+        bp_node_release(nv.front)
+    when nv.back != 0 as Ptr:
+        bp_node_release(nv.back)
+    ptr_free(nd)
+
+fn bp_build_node(list: Ptr) -> Ptr:
+    when list == 0 as Ptr:
+        return 0 as Ptr
+    let lv: BpList = *(list as *BpList)
+    when lv.n <= 0:
+        bp_list_free(list)
+        return 0 as Ptr
+    let p0: Ptr = *(lv.items as *Ptr)
+    let nd: Ptr = bp_node_new_from_poly(p0)
+    when nd == 0 as Ptr:
+        bp_list_free_polys(list)
+        return 0 as Ptr
+    let nv: BpNode = *(nd as *BpNode)
+    bp_list_push(nv.polys, p0)
+    let front: Ptr = bp_list_new(8 as I32)
+    let back: Ptr = bp_list_new(8 as I32)
+    let i: I32 = 1
+    loop:
+        when i >= lv.n:
+            break
+        let p: Ptr = *(ptr_add(lv.items, i * 8) as *Ptr)
+        bp_split_poly(p, nv.nx, nv.ny, nv.nz, nv.d, front, back, nv.polys, nv.polys)
+        i = i + 1
+    bp_list_free(list)
+    nv = *(nd as *BpNode)
+    when front != 0 as Ptr:
+        nv.front = bp_build_node(front)
+    when back != 0 as Ptr:
+        nv.back = bp_build_node(back)
+    *(nd as *BpNode) = nv
+    return nd
+
+fn bp_clip_polygons(nd: Ptr, inlist: Ptr) -> Ptr:
+    when inlist == 0 as Ptr:
+        return 0 as Ptr
+    when nd == 0 as Ptr:
+        return inlist
+    let nv: BpNode = *(nd as *BpNode)
+    let front: Ptr = bp_list_new(8 as I32)
+    let back: Ptr = bp_list_new(8 as I32)
+    let lv: BpList = *(inlist as *BpList)
+    let i: I32 = 0
+    loop:
+        when i >= lv.n:
+            break
+        let p: Ptr = *(ptr_add(lv.items, i * 8) as *Ptr)
+        bp_split_poly(p, nv.nx, nv.ny, nv.nz, nv.d, front, back, front, back)
+        i = i + 1
+    bp_list_free(inlist)
+    when nv.front != 0 as Ptr:
+        front = bp_clip_polygons(nv.front, front)
+    when nv.back != 0 as Ptr:
+        back = bp_clip_polygons(nv.back, back)
+    else:
+        bp_list_free_polys(back)
+        back = bp_list_new(4 as I32)
+    bp_list_append(front, back)
+    bp_list_free(back)
+    return front
+
+fn bp_clip_to(nd: Ptr, bsp: Ptr) -> Void:
+    when nd == 0 as Ptr || bsp == 0 as Ptr:
+        return
+    let nv: BpNode = *(nd as *BpNode)
+    nv.polys = bp_clip_polygons(bsp, nv.polys)
+    *(nd as *BpNode) = nv
+    when nv.front != 0 as Ptr:
+        bp_clip_to(nv.front, bsp)
+    when nv.back != 0 as Ptr:
+        bp_clip_to(nv.back, bsp)
+
+fn bp_invert(nd: Ptr) -> Void:
+    when nd == 0 as Ptr:
+        return
+    let nv: BpNode = *(nd as *BpNode)
+    let lv: BpList = *(nv.polys as *BpList)
+    let i: I32 = 0
+    loop:
+        when i >= lv.n:
+            break
+        bp_poly_flip(*(ptr_add(lv.items, i * 8) as *Ptr))
+        i = i + 1
+    nv.nx = 0.0 as F64 - nv.nx
+    nv.ny = 0.0 as F64 - nv.ny
+    nv.nz = 0.0 as F64 - nv.nz
+    nv.d = 0.0 as F64 - nv.d
+    let f: Ptr = nv.front
+    let b: Ptr = nv.back
+    nv.front = b
+    nv.back = f
+    *(nd as *BpNode) = nv
+    when f != 0 as Ptr:
+        bp_invert(f)
+    when b != 0 as Ptr:
+        bp_invert(b)
+
+fn bp_add_polygons(nd: Ptr, list: Ptr) -> Void:
+    when nd == 0 as Ptr || list == 0 as Ptr:
+        when list != 0 as Ptr:
+            bp_list_free_polys(list)
+        return
+    let nv: BpNode = *(nd as *BpNode)
+    let front: Ptr = bp_list_new(8 as I32)
+    let back: Ptr = bp_list_new(8 as I32)
+    let lv: BpList = *(list as *BpList)
+    let i: I32 = 0
+    loop:
+        when i >= lv.n:
+            break
+        let p: Ptr = *(ptr_add(lv.items, i * 8) as *Ptr)
+        bp_split_poly(p, nv.nx, nv.ny, nv.nz, nv.d, front, back, nv.polys, nv.polys)
+        i = i + 1
+    bp_list_free(list)
+    when front != 0 as Ptr:
+        let fl: BpList = *(front as *BpList)
+        when fl.n > 0:
+            when nv.front == 0 as Ptr:
+                nv.front = bp_build_node(front)
+            else:
+                bp_add_polygons(nv.front, front)
+        else:
+            bp_list_free(front)
+    when back != 0 as Ptr:
+        let bl: BpList = *(back as *BpList)
+        when bl.n > 0:
+            when nv.back == 0 as Ptr:
+                nv.back = bp_build_node(back)
+            else:
+                bp_add_polygons(nv.back, back)
+        else:
+            bp_list_free(back)
+    *(nd as *BpNode) = nv
+
+fn bp_all_polygons(nd: Ptr, out: Ptr) -> Void:
+    when nd == 0 as Ptr || out == 0 as Ptr:
+        return
+    let nv: BpNode = *(nd as *BpNode)
+    let lv: BpList = *(nv.polys as *BpList)
+    let i: I32 = 0
+    loop:
+        when i >= lv.n:
+            break
+        bp_list_push(out, *(ptr_add(lv.items, i * 8) as *Ptr))
+        i = i + 1
+    lv.n = 0
+    *(nv.polys as *BpList) = lv
+    when nv.front != 0 as Ptr:
+        bp_all_polygons(nv.front, out)
+    when nv.back != 0 as Ptr:
+        bp_all_polygons(nv.back, out)
+
+fn bp_mesh_to_list(m: Ptr) -> Ptr:
+    let l: Ptr = bp_list_new(64 as I32)
+    when l == 0 as Ptr || m == 0 as Ptr:
+        return l
+    let nt: I32 = hub_mesh_tri_count(m)
+    let bpv: Ptr = ptr_calloc(1 as U64, 36 as U64)
+    let bpt: Ptr = ptr_calloc(1 as U64, 12 as U64)
+    when bpv == 0 as Ptr || bpt == 0 as Ptr:
+        when bpv != 0 as Ptr:
+            ptr_free(bpv)
+        when bpt != 0 as Ptr:
+            ptr_free(bpt)
+        return l
+    let ti: I32 = 0
+    loop:
+        when ti >= nt:
+            break
+        hub_mesh_tri(m, ti, bpt)
+        let k: I32 = 0
+        loop:
+            when k >= 3:
+                break
+            let vi: I32 = ptr_read_u32(ptr_add(bpt, k * 4)) as I32
+            let f32p: Ptr = ptr_add(bpv, k * 12)
+            hub_mesh_vertex(m, vi, f32p)
+            k = k + 1
+        let p: Ptr = ptr_calloc(1 as U64, 72 as U64)
+        when p != 0 as Ptr:
+            *(p as *F64) = *(bpv as *F32) as F64
+            *(ptr_add(p, 8) as *F64) = *(ptr_add(bpv, 4) as *F32) as F64
+            *(ptr_add(p, 16) as *F64) = *(ptr_add(bpv, 8) as *F32) as F64
+            *(ptr_add(p, 24) as *F64) = *(ptr_add(bpv, 12) as *F32) as F64
+            *(ptr_add(p, 32) as *F64) = *(ptr_add(bpv, 16) as *F32) as F64
+            *(ptr_add(p, 40) as *F64) = *(ptr_add(bpv, 20) as *F32) as F64
+            *(ptr_add(p, 48) as *F64) = *(ptr_add(bpv, 24) as *F32) as F64
+            *(ptr_add(p, 56) as *F64) = *(ptr_add(bpv, 28) as *F32) as F64
+            *(ptr_add(p, 64) as *F64) = *(ptr_add(bpv, 32) as *F32) as F64
+            let poly: Ptr = bp_poly_from_tri(p, ptr_add(p, 24), ptr_add(p, 48))
+            ptr_free(p)
+            when poly != 0 as Ptr:
+                bp_list_push(l, poly)
+        ti = ti + 1
+    ptr_free(bpv)
+    ptr_free(bpt)
+    return l
+
+# 三角网格 BSP 布尔：op 0=union 1=difference 2=intersection；返回新网格（已焊接），失败返回 0。
+fn hub_step_boolean(ma: Ptr, mb: Ptr, op: I32) -> Ptr:
+    when ma == 0 as Ptr || mb == 0 as Ptr || op < 0 || op > 2:
+        return 0 as Ptr
+    let la: Ptr = bp_mesh_to_list(ma)
+    let lb: Ptr = bp_mesh_to_list(mb)
+    when la == 0 as Ptr || lb == 0 as Ptr:
+        when la != 0 as Ptr:
+            bp_list_free_polys(la)
+        when lb != 0 as Ptr:
+            bp_list_free_polys(lb)
+        return 0 as Ptr
+    when ptr_read_i32(ptr_add(la, 8)) <= 0 || ptr_read_i32(ptr_add(lb, 8)) <= 0:
+        bp_list_free_polys(la)
+        bp_list_free_polys(lb)
+        return 0 as Ptr
+    let a: Ptr = bp_build_node(la)
+    let b: Ptr = bp_build_node(lb)
+    when a == 0 as Ptr || b == 0 as Ptr:
+        bp_node_release(a)
+        bp_node_release(b)
+        return 0 as Ptr
+    when op == 0:
+        bp_clip_to(a, b)
+        bp_clip_to(b, a)
+        bp_invert(b)
+        bp_clip_to(b, a)
+        bp_invert(b)
+        let res1: Ptr = bp_list_new(64 as I32)
+        bp_all_polygons(b, res1)
+        bp_node_release(b)
+        bp_add_polygons(a, res1)
+        let resa: Ptr = bp_list_new(64 as I32)
+        bp_all_polygons(a, resa)
+        bp_node_release(a)
+        return bp_list_to_mesh(resa)
+    when op == 1:
+        bp_invert(a)
+        bp_clip_to(a, b)
+        bp_clip_to(b, a)
+        bp_invert(b)
+        bp_clip_to(b, a)
+        bp_invert(b)
+        let res2: Ptr = bp_list_new(64 as I32)
+        bp_all_polygons(b, res2)
+        bp_node_release(b)
+        bp_add_polygons(a, res2)
+        bp_invert(a)
+        let resb: Ptr = bp_list_new(64 as I32)
+        bp_all_polygons(a, resb)
+        bp_node_release(a)
+        return bp_list_to_mesh(resb)
+    bp_invert(a)
+    bp_clip_to(b, a)
+    bp_invert(b)
+    bp_clip_to(a, b)
+    bp_clip_to(b, a)
+    let res3: Ptr = bp_list_new(64 as I32)
+    bp_all_polygons(b, res3)
+    bp_node_release(b)
+    bp_add_polygons(a, res3)
+    bp_invert(a)
+    let resc: Ptr = bp_list_new(64 as I32)
+    bp_all_polygons(a, resc)
+    bp_node_release(a)
+    return bp_list_to_mesh(resc)
+
+# 在三角形边上插入已存在顶点，消除 CSG 多边形分裂产生的 T 形接缝。
+fn bp_find_on_edge(vc: Ptr, nv: I32, ia: I32, ib: I32, ic: I32) -> I32:
+    let ax: F64 = *(ptr_add(vc, ia * 24) as *F64)
+    let ay: F64 = *(ptr_add(vc, ia * 24 + 8) as *F64)
+    let az: F64 = *(ptr_add(vc, ia * 24 + 16) as *F64)
+    let bx: F64 = *(ptr_add(vc, ib * 24) as *F64)
+    let by: F64 = *(ptr_add(vc, ib * 24 + 8) as *F64)
+    let bz: F64 = *(ptr_add(vc, ib * 24 + 16) as *F64)
+    let dx: F64 = bx - ax
+    let dy: F64 = by - ay
+    let dz: F64 = bz - az
+    let l2: F64 = dx * dx + dy * dy + dz * dz
+    when l2 < 0.000000000001 as F64:
+        return 0 - 1
+    let eps: F64 = 0.0005 as F64
+    let eps2: F64 = eps * eps
+    let k: I32 = 0
+    loop:
+        when k >= nv:
+            break
+        when k != ia && k != ib && k != ic:
+            let px: F64 = *(ptr_add(vc, k * 24) as *F64)
+            let py: F64 = *(ptr_add(vc, k * 24 + 8) as *F64)
+            let pz: F64 = *(ptr_add(vc, k * 24 + 16) as *F64)
+            let t: F64 = ((px - ax) * dx + (py - ay) * dy + (pz - az) * dz) / l2
+            when t > 0.00001 as F64 && t < 0.99999 as F64:
+                let qx: F64 = ax + dx * t
+                let qy: F64 = ay + dy * t
+                let qz: F64 = az + dz * t
+                let ddx: F64 = px - qx
+                let ddy: F64 = py - qy
+                let ddz: F64 = pz - qz
+                when ddx * ddx + ddy * ddy + ddz * ddz <= eps2:
+                    return k
+        k = k + 1
+    return 0 - 1
+
+fn bp_emit_split(nm: Ptr, vc: Ptr, nv: I32, ia: I32, ib: I32, ic: I32, splits: Ptr, depth: I32) -> Void:
+    when depth > 128:
+        hub_mesh_add_tri(nm, ia, ib, ic)
+        return
+    let k: I32 = bp_find_on_edge(vc, nv, ia, ib, ic)
+    when k >= 0 as I32:
+        ptr_write_i32(splits, ptr_read_i32(splits) + 1)
+        bp_emit_split(nm, vc, nv, ia, k, ic, splits, depth + 1)
+        bp_emit_split(nm, vc, nv, k, ib, ic, splits, depth + 1)
+        return
+    k = bp_find_on_edge(vc, nv, ib, ic, ia)
+    when k >= 0 as I32:
+        ptr_write_i32(splits, ptr_read_i32(splits) + 1)
+        bp_emit_split(nm, vc, nv, ib, k, ia, splits, depth + 1)
+        bp_emit_split(nm, vc, nv, k, ic, ia, splits, depth + 1)
+        return
+    k = bp_find_on_edge(vc, nv, ic, ia, ib)
+    when k >= 0 as I32:
+        ptr_write_i32(splits, ptr_read_i32(splits) + 1)
+        bp_emit_split(nm, vc, nv, ic, k, ib, splits, depth + 1)
+        bp_emit_split(nm, vc, nv, k, ia, ib, splits, depth + 1)
+        return
+    hub_mesh_add_tri(nm, ia, ib, ic)
+
+fn bp_tfix_once(m: Ptr, splits: Ptr) -> Ptr:
+    let nv: I32 = hub_mesh_vert_count(m)
+    let nt: I32 = hub_mesh_tri_count(m)
+    let vc: Ptr = ptr_calloc(nv as U64, 24 as U64)
+    let nm: Ptr = hub_mesh_new()
+    let vb: Ptr = ptr_calloc(1 as U64, 12 as U64)
+    let tb: Ptr = ptr_calloc(1 as U64, 12 as U64)
+    when vc == 0 as Ptr || nm == 0 as Ptr || vb == 0 as Ptr || tb == 0 as Ptr:
+        when vc != 0 as Ptr:
+            ptr_free(vc)
+        when nm != 0 as Ptr:
+            hub_mesh_free(nm)
+        when vb != 0 as Ptr:
+            ptr_free(vb)
+        when tb != 0 as Ptr:
+            ptr_free(tb)
+        return 0 as Ptr
+    let vi: I32 = 0
+    loop:
+        when vi >= nv:
+            break
+        hub_mesh_vertex(m, vi, vb)
+        let fx: F64 = hub_ptr_read_f32(vb) as F64
+        let fy: F64 = hub_ptr_read_f32(ptr_add(vb, 4)) as F64
+        let fz: F64 = hub_ptr_read_f32(ptr_add(vb, 8)) as F64
+        *(ptr_add(vc, vi * 24) as *F64) = fx
+        *(ptr_add(vc, vi * 24 + 8) as *F64) = fy
+        *(ptr_add(vc, vi * 24 + 16) as *F64) = fz
+        hub_mesh_add_vertex(nm, fx as F32, fy as F32, fz as F32)
+        vi = vi + 1
+    let ti: I32 = 0
+    loop:
+        when ti >= nt:
+            break
+        hub_mesh_tri(m, ti, tb)
+        let i0: I32 = ptr_read_u32(tb) as I32
+        let i1: I32 = ptr_read_u32(ptr_add(tb, 4)) as I32
+        let i2: I32 = ptr_read_u32(ptr_add(tb, 8)) as I32
+        bp_emit_split(nm, vc, nv, i0, i1, i2, splits, 0)
+        ti = ti + 1
+    ptr_free(vc)
+    ptr_free(vb)
+    ptr_free(tb)
+    return nm
+
+fn bp_fix_tjunctions(m: Ptr) -> Ptr:
+    when m == 0 as Ptr:
+        return 0 as Ptr
+    let cur: Ptr = m
+    let sp: Ptr = ptr_calloc(1 as U64, 4 as U64)
+    when sp == 0 as Ptr:
+        return m
+    let pass: I32 = 0
+    loop:
+        when pass >= 4:
+            break
+        ptr_write_i32(sp, 0)
+        let nm: Ptr = bp_tfix_once(cur, sp)
+        when nm == 0 as Ptr:
+            break
+        hub_mesh_free(cur)
+        cur = nm
+        let ns: I32 = ptr_read_i32(sp)
+        hub_step_mesh_weld(cur, 0.00001 as F64)
+        when ns == 0:
+            break
+        pass = pass + 1
+    ptr_free(sp)
+    return cur
+
+fn bp_list_to_mesh(l: Ptr) -> Ptr:
+    when l == 0 as Ptr:
+        return 0 as Ptr
+    let res: Ptr = hub_mesh_new()
+    when res == 0 as Ptr:
+        bp_list_free_polys(l)
+        return 0 as Ptr
+    let lv: BpList = *(l as *BpList)
+    let i: I32 = 0
+    loop:
+        when i >= lv.n:
+            break
+        let p: Ptr = *(ptr_add(lv.items, i * 8) as *Ptr)
+        let pv: BpPoly = *(p as *BpPoly)
+        when pv.n >= 3:
+            let base: I32 = hub_mesh_vert_count(res)
+            let k: I32 = 0
+            loop:
+                when k >= pv.n:
+                    break
+                let vp: Ptr = ptr_add(pv.verts, k * 24)
+                hub_mesh_add_vertex(res, *(vp as *F64) as F32, *(ptr_add(vp, 8) as *F64) as F32, *(ptr_add(vp, 16) as *F64) as F32)
+                k = k + 1
+            k = 1
+            loop:
+                when k >= pv.n - 1:
+                    break
+                hub_mesh_add_tri(res, base, base + k, base + k + 1)
+                k = k + 1
+        bp_poly_free(p)
+        i = i + 1
+    bp_list_free(l)
+    hub_step_mesh_weld(res, 0.00001 as F64)
+    let fixed: Ptr = bp_fix_tjunctions(res)
+    when fixed != 0 as Ptr && fixed != res:
+        hub_mesh_free(res)
+        return fixed
+    return res
+
+extern fn atan2(y: F64, x: F64) -> F64
+
+fn bpr_bf(low: Bool, a: F64, b: F64) -> F64:
+    when low == true:
+        return a
+    return b
+
+fn bpr_bi(low: Bool, a: I32, b: I32) -> I32:
+    when low == true:
+        return a
+    return b
+
+fn bpr_face(out: Ptr, vv: Ptr, idx: Ptr, cnt: I32, nx: F64, ny: F64, nz: F64) -> Void:
+    when cnt < 3:
+        return
+    let cx: F64 = 0.0 as F64
+    let cy: F64 = 0.0 as F64
+    let cz: F64 = 0.0 as F64
+    let i: I32 = 0
+    loop:
+        when i >= cnt:
+            break
+        let v: I32 = ptr_read_i32(ptr_add(idx, i * 4))
+        cx = cx + *(ptr_add(vv, v * 24) as *F64)
+        cy = cy + *(ptr_add(vv, v * 24 + 8) as *F64)
+        cz = cz + *(ptr_add(vv, v * 24 + 16) as *F64)
+        i = i + 1
+    cx = cx / cnt as F64
+    cy = cy / cnt as F64
+    cz = cz / cnt as F64
+    let ax: F64 = 1.0 as F64
+    let ay: F64 = 0.0 as F64
+    let az: F64 = 0.0 as F64
+    let an: F64 = nx
+    when an < 0.0 as F64:
+        an = 0.0 as F64 - an
+    when an > 0.9 as F64:
+        ax = 0.0 as F64
+        ay = 1.0 as F64
+    let ux0: F64 = ay * nz - az * ny
+    let uy0: F64 = az * nx - ax * nz
+    let uz0: F64 = ax * ny - ay * nx
+    let ul: F64 = hub_sqrt(ux0 * ux0 + uy0 * uy0 + uz0 * uz0)
+    when ul < 0.000000000001 as F64:
+        return
+    let ux: F64 = ux0 / ul
+    let uy: F64 = uy0 / ul
+    let uz: F64 = uz0 / ul
+    let vx: F64 = ny * uz - nz * uy
+    let vy: F64 = nz * ux - nx * uz
+    let vz: F64 = nx * uy - ny * ux
+    let ang: Ptr = ptr_calloc(cnt as U64, 8 as U64)
+    when ang == 0 as Ptr:
+        return
+    i = 0
+    loop:
+        when i >= cnt:
+            break
+        let v: I32 = ptr_read_i32(ptr_add(idx, i * 4))
+        let rx: F64 = *(ptr_add(vv, v * 24) as *F64) - cx
+        let ry: F64 = *(ptr_add(vv, v * 24 + 8) as *F64) - cy
+        let rz: F64 = *(ptr_add(vv, v * 24 + 16) as *F64) - cz
+        *(ptr_add(ang, i * 8) as *F64) = atan2(rx * vx + ry * vy + rz * vz, rx * ux + ry * uy + rz * uz)
+        i = i + 1
+    let bj: I32 = 0
+    loop:
+        when bj >= cnt:
+            break
+        let mini: I32 = bj
+        let mj: I32 = bj + 1
+        loop:
+            when mj >= cnt:
+                break
+            when *(ptr_add(ang, mj * 8) as *F64) < *(ptr_add(ang, mini * 8) as *F64):
+                mini = mj
+            mj = mj + 1
+        let ti: I32 = ptr_read_i32(ptr_add(idx, bj * 4))
+        ptr_write_i32(ptr_add(idx, bj * 4), ptr_read_i32(ptr_add(idx, mini * 4)))
+        ptr_write_i32(ptr_add(idx, mini * 4), ti)
+        let ta: F64 = *(ptr_add(ang, bj * 8) as *F64)
+        *(ptr_add(ang, bj * 8) as *F64) = *(ptr_add(ang, mini * 8) as *F64)
+        *(ptr_add(ang, mini * 8) as *F64) = ta
+        bj = bj + 1
+    let z: I32 = 1
+    loop:
+        when z >= cnt - 1:
+            break
+        hub_mesh_add_tri(out, ptr_read_i32(ptr_add(idx, 0)), ptr_read_i32(ptr_add(idx, z * 4)), ptr_read_i32(ptr_add(idx, (z + 1) * 4)))
+        z = z + 1
+    ptr_free(ang)
+
+fn bpr_is_box(mesh: Ptr, x0: F64, y0: F64, z0: F64, x1: F64, y1: F64, z1: F64, eps: F64) -> Bool:
+    let nv: I32 = hub_mesh_vert_count(mesh)
+    let vb: Ptr = ptr_calloc(1 as U64, 12 as U64)
+    when vb == 0 as Ptr:
+        return false
+    let i: I32 = 0
+    loop:
+        when i >= nv:
+            break
+        hub_mesh_vertex(mesh, i, vb)
+        let x: F64 = hub_ptr_read_f32(vb) as F64
+        let y: F64 = hub_ptr_read_f32(ptr_add(vb, 4)) as F64
+        let z: F64 = hub_ptr_read_f32(ptr_add(vb, 8)) as F64
+        let okx: Bool = (x - x0 < eps && x0 - x < eps) || (x - x1 < eps && x1 - x < eps)
+        let oky: Bool = (y - y0 < eps && y0 - y < eps) || (y - y1 < eps && y1 - y < eps)
+        let okz: Bool = (z - z0 < eps && z0 - z < eps) || (z - z1 < eps && z1 - z < eps)
+        when okx == false || oky == false || okz == false:
+            ptr_free(vb)
+            return false
+        i = i + 1
+    ptr_free(vb)
+    return true
+
+# 轴对齐盒倒角：显式构造 26 面（6 方形 + 12 矩形 + 8 三角）。
+fn hub_step_mesh_chamfer_box(mesh: Ptr, size: F64) -> Ptr:
+    when mesh == 0 as Ptr || size <= 0.000000000001 as F64:
+        return 0 as Ptr
+    let bb: Ptr = ptr_calloc(1 as U64, 24 as U64)
+    when bb == 0 as Ptr:
+        return 0 as Ptr
+    hub_mesh_bounds(mesh, bb)
+    let x0: F64 = hub_ptr_read_f32(bb) as F64
+    let y0: F64 = hub_ptr_read_f32(ptr_add(bb, 4)) as F64
+    let z0: F64 = hub_ptr_read_f32(ptr_add(bb, 8)) as F64
+    let x1: F64 = hub_ptr_read_f32(ptr_add(bb, 12)) as F64
+    let y1: F64 = hub_ptr_read_f32(ptr_add(bb, 16)) as F64
+    let z1: F64 = hub_ptr_read_f32(ptr_add(bb, 20)) as F64
+    ptr_free(bb)
+    let eps: F64 = 0.0001 as F64 * (x1 - x0 + y1 - y0 + z1 - z0) + 0.000001 as F64
+    when bpr_is_box(mesh, x0, y0, z0, x1, y1, z1, eps) == false:
+        return 0 as Ptr
+    let vv: Ptr = ptr_calloc(24 as U64, 24 as U64)
+    let out: Ptr = hub_mesh_new()
+    when vv == 0 as Ptr || out == 0 as Ptr:
+        when vv != 0 as Ptr:
+            ptr_free(vv)
+        when out != 0 as Ptr:
+            hub_mesh_free(out)
+        return 0 as Ptr
+    let c: I32 = 0
+    loop:
+        when c >= 8:
+            break
+        let xv: F64 = x0
+        let sx: F64 = 1.0 as F64
+        when (c & 1) != 0:
+            xv = x1
+            sx = 0.0 as F64 - 1.0 as F64
+        let yv: F64 = y0
+        let sy: F64 = 1.0 as F64
+        when (c & 2) != 0:
+            yv = y1
+            sy = 0.0 as F64 - 1.0 as F64
+        let zv: F64 = z0
+        let sz: F64 = 1.0 as F64
+        when (c & 4) != 0:
+            zv = z1
+            sz = 0.0 as F64 - 1.0 as F64
+        # 0: on x face, 1: on y face, 2: on z face
+        *(ptr_add(vv, (c * 3 + 0) * 24) as *F64) = xv
+        *(ptr_add(vv, (c * 3 + 0) * 24 + 8) as *F64) = yv + sy * size
+        *(ptr_add(vv, (c * 3 + 0) * 24 + 16) as *F64) = zv + sz * size
+        *(ptr_add(vv, (c * 3 + 1) * 24) as *F64) = xv + sx * size
+        *(ptr_add(vv, (c * 3 + 1) * 24 + 8) as *F64) = yv
+        *(ptr_add(vv, (c * 3 + 1) * 24 + 16) as *F64) = zv + sz * size
+        *(ptr_add(vv, (c * 3 + 2) * 24) as *F64) = xv + sx * size
+        *(ptr_add(vv, (c * 3 + 2) * 24 + 8) as *F64) = yv + sy * size
+        *(ptr_add(vv, (c * 3 + 2) * 24 + 16) as *F64) = zv
+        hub_mesh_add_vertex(out, *(ptr_add(vv, (c * 3 + 0) * 24) as *F64) as F32, *(ptr_add(vv, (c * 3 + 0) * 24 + 8) as *F64) as F32, *(ptr_add(vv, (c * 3 + 0) * 24 + 16) as *F64) as F32)
+        hub_mesh_add_vertex(out, *(ptr_add(vv, (c * 3 + 1) * 24) as *F64) as F32, *(ptr_add(vv, (c * 3 + 1) * 24 + 8) as *F64) as F32, *(ptr_add(vv, (c * 3 + 1) * 24 + 16) as *F64) as F32)
+        hub_mesh_add_vertex(out, *(ptr_add(vv, (c * 3 + 2) * 24) as *F64) as F32, *(ptr_add(vv, (c * 3 + 2) * 24 + 8) as *F64) as F32, *(ptr_add(vv, (c * 3 + 2) * 24 + 16) as *F64) as F32)
+        c = c + 1
+    let idx: Ptr = ptr_calloc(8 as U64, 4 as U64)
+    when idx == 0 as Ptr:
+        ptr_free(vv)
+        hub_mesh_free(out)
+        return 0 as Ptr
+    # x low / high faces
+    let ci: I32 = 0
+    loop:
+        when ci >= 2:
+            break
+        let low: Bool = ci == 0
+        let c0: I32 = 0
+        let c1: I32 = 2
+        let c2: I32 = 6
+        let c3: I32 = 4
+        when low == false:
+            c0 = 1
+            c1 = 3
+            c2 = 7
+            c3 = 5
+        ptr_write_i32(ptr_add(idx, 0 * 4), c0 * 3)
+        ptr_write_i32(ptr_add(idx, 1 * 4), c1 * 3)
+        ptr_write_i32(ptr_add(idx, 2 * 4), c2 * 3)
+        ptr_write_i32(ptr_add(idx, 3 * 4), c3 * 3)
+        bpr_face(out, vv, idx, 4 as I32, bpr_bf(low, -1.0 as F64, 1.0 as F64), 0.0 as F64, 0.0 as F64)
+        ci = ci + 1
+    ci = 0
+    loop:
+        when ci >= 2:
+            break
+        let low: Bool = ci == 0
+        let c0: I32 = 0
+        let c1: I32 = 1
+        let c2: I32 = 5
+        let c3: I32 = 4
+        when low == false:
+            c0 = 2
+            c1 = 3
+            c2 = 7
+            c3 = 6
+        ptr_write_i32(ptr_add(idx, 0 * 4), c0 * 3 + 1)
+        ptr_write_i32(ptr_add(idx, 1 * 4), c1 * 3 + 1)
+        ptr_write_i32(ptr_add(idx, 2 * 4), c2 * 3 + 1)
+        ptr_write_i32(ptr_add(idx, 3 * 4), c3 * 3 + 1)
+        bpr_face(out, vv, idx, 4 as I32, 0.0 as F64, bpr_bf(low, -1.0 as F64, 1.0 as F64), 0.0 as F64)
+        ci = ci + 1
+    ci = 0
+    loop:
+        when ci >= 2:
+            break
+        let low: Bool = ci == 0
+        let c0: I32 = 0
+        let c1: I32 = 1
+        let c2: I32 = 3
+        let c3: I32 = 2
+        when low == false:
+            c0 = 4
+            c1 = 5
+            c2 = 7
+            c3 = 6
+        ptr_write_i32(ptr_add(idx, 0 * 4), c0 * 3 + 2)
+        ptr_write_i32(ptr_add(idx, 1 * 4), c1 * 3 + 2)
+        ptr_write_i32(ptr_add(idx, 2 * 4), c2 * 3 + 2)
+        ptr_write_i32(ptr_add(idx, 3 * 4), c3 * 3 + 2)
+        bpr_face(out, vv, idx, 4 as I32, 0.0 as F64, 0.0 as F64, bpr_bf(low, -1.0 as F64, 1.0 as F64))
+        ci = ci + 1
+    # 12 条棱倒角
+    let yi: I32 = 0
+    loop:
+        when yi >= 2:
+            break
+        let zi: I32 = 0
+        loop:
+            when zi >= 2:
+                break
+            let cl: I32 = bpr_bi(yi == 1, 2 as I32, 0 as I32) + bpr_bi(zi == 1, 4 as I32, 0 as I32)
+            let ch: I32 = cl + 1
+            ptr_write_i32(ptr_add(idx, 0 * 4), cl * 3 + 1)
+            ptr_write_i32(ptr_add(idx, 1 * 4), ch * 3 + 1)
+            ptr_write_i32(ptr_add(idx, 2 * 4), ch * 3 + 2)
+            ptr_write_i32(ptr_add(idx, 3 * 4), cl * 3 + 2)
+            bpr_face(out, vv, idx, 4 as I32, 0.0 as F64, bpr_bf(yi == 1, 1.0 as F64, -1.0 as F64), bpr_bf(zi == 1, 1.0 as F64, -1.0 as F64))
+            zi = zi + 1
+        yi = yi + 1
+    let xi: I32 = 0
+    loop:
+        when xi >= 2:
+            break
+        let zi2: I32 = 0
+        loop:
+            when zi2 >= 2:
+                break
+            let cl2: I32 = bpr_bi(xi == 1, 1 as I32, 0 as I32) + bpr_bi(zi2 == 1, 4 as I32, 0 as I32)
+            let ch2: I32 = cl2 + 2
+            ptr_write_i32(ptr_add(idx, 0 * 4), cl2 * 3 + 0)
+            ptr_write_i32(ptr_add(idx, 1 * 4), ch2 * 3 + 0)
+            ptr_write_i32(ptr_add(idx, 2 * 4), ch2 * 3 + 2)
+            ptr_write_i32(ptr_add(idx, 3 * 4), cl2 * 3 + 2)
+            bpr_face(out, vv, idx, 4 as I32, bpr_bf(xi == 1, 1.0 as F64, -1.0 as F64), 0.0 as F64, bpr_bf(zi2 == 1, 1.0 as F64, -1.0 as F64))
+            zi2 = zi2 + 1
+        xi = xi + 1
+    let xj: I32 = 0
+    loop:
+        when xj >= 2:
+            break
+        let yj: I32 = 0
+        loop:
+            when yj >= 2:
+                break
+            let cl3: I32 = bpr_bi(xj == 1, 1 as I32, 0 as I32) + bpr_bi(yj == 1, 2 as I32, 0 as I32)
+            let ch3: I32 = cl3 + 4
+            ptr_write_i32(ptr_add(idx, 0 * 4), cl3 * 3 + 0)
+            ptr_write_i32(ptr_add(idx, 1 * 4), ch3 * 3 + 0)
+            ptr_write_i32(ptr_add(idx, 2 * 4), ch3 * 3 + 1)
+            ptr_write_i32(ptr_add(idx, 3 * 4), cl3 * 3 + 1)
+            bpr_face(out, vv, idx, 4 as I32, bpr_bf(xj == 1, 1.0 as F64, -1.0 as F64), bpr_bf(yj == 1, 1.0 as F64, -1.0 as F64), 0.0 as F64)
+            yj = yj + 1
+        xj = xj + 1
+    # 8 角三角形
+    let ck: I32 = 0
+    loop:
+        when ck >= 8:
+            break
+        ptr_write_i32(ptr_add(idx, 0), ck * 3 + 0)
+        ptr_write_i32(ptr_add(idx, 4), ck * 3 + 1)
+        ptr_write_i32(ptr_add(idx, 8), ck * 3 + 2)
+        bpr_face(out, vv, idx, 3 as I32, bpr_bf((ck & 1) == 0, -1.0 as F64, 1.0 as F64), bpr_bf((ck & 2) == 0, -1.0 as F64, 1.0 as F64), bpr_bf((ck & 4) == 0, -1.0 as F64, 1.0 as F64))
+        ck = ck + 1
+    ptr_free(idx)
+    ptr_free(vv)
+    return out
+
+# 轴对齐盒圆角：面矩形 + 12 条 1/4 圆柱边 + 8 个球面八分角，接缝点一致，焊接封闭。
+# 按凸体外部方向自动纠正三角形绕序后写入网格
+fn bpr_fillet_tri(out: Ptr, ax: F64, ay: F64, az: F64, bx: F64, by: F64, bz: F64, cx: F64, cy: F64, cz: F64, mcx: F64, mcy: F64, mcz: F64, ix: F64, iy: F64, iz: F64) -> Void:
+    let gx: F64 = (ax + bx + cx) / 3.0 as F64
+    let gy: F64 = (ay + by + cy) / 3.0 as F64
+    let gz: F64 = (az + bz + cz) / 3.0 as F64
+    let qx: F64 = hub_math_clamp_f64(gx, mcx - ix, mcx + ix)
+    let qy: F64 = hub_math_clamp_f64(gy, mcy - iy, mcy + iy)
+    let qz: F64 = hub_math_clamp_f64(gz, mcz - iz, mcz + iz)
+    let ox: F64 = gx - qx
+    let oy: F64 = gy - qy
+    let oz: F64 = gz - qz
+    let ux: F64 = bx - ax
+    let uy: F64 = by - ay
+    let uz: F64 = bz - az
+    let vx: F64 = cx - ax
+    let vy: F64 = cy - ay
+    let vz: F64 = cz - az
+    let nx: F64 = uy * vz - uz * vy
+    let ny: F64 = uz * vx - ux * vz
+    let nz: F64 = ux * vy - uy * vx
+    let n0: I32 = hub_mesh_vert_count(out)
+    when nx * ox + ny * oy + nz * oz >= 0.0 as F64:
+        hub_mesh_add_vertex(out, ax as F32, ay as F32, az as F32)
+        hub_mesh_add_vertex(out, bx as F32, by as F32, bz as F32)
+        hub_mesh_add_vertex(out, cx as F32, cy as F32, cz as F32)
+    else:
+        hub_mesh_add_vertex(out, ax as F32, ay as F32, az as F32)
+        hub_mesh_add_vertex(out, cx as F32, cy as F32, cz as F32)
+        hub_mesh_add_vertex(out, bx as F32, by as F32, bz as F32)
+    hub_mesh_add_tri(out, n0, n0 + 1, n0 + 2)
+
+# 按 axis 写入三分量：axis 分量取 a，其余两轴按 (axis+1, axis+2) 取 b、c
+fn bpr_fillet_xyz(out: Ptr, axis: I32, mcx: F64, mcy: F64, mcz: F64, a: F64, b: F64, c: F64) -> Void:
+    *(out as *F64) = mcx
+    *(ptr_add(out, 8) as *F64) = mcy
+    *(ptr_add(out, 16) as *F64) = mcz
+    *(ptr_add(out, axis * 8) as *F64) = *(ptr_add(out, axis * 8) as *F64) + a
+    let u: I32 = (axis + 1) % 3
+    let v: I32 = (axis + 2) % 3
+    *(ptr_add(out, u * 8) as *F64) = *(ptr_add(out, u * 8) as *F64) + b
+    *(ptr_add(out, v * 8) as *F64) = *(ptr_add(out, v * 8) as *F64) + c
+
+fn hub_step_mesh_fillet_box(mesh: Ptr, size: F64) -> Ptr:
+    when mesh == 0 as Ptr || size <= 0.000000000001 as F64:
+        return 0 as Ptr
+    let bb: Ptr = ptr_calloc(1 as U64, 24 as U64)
+    when bb == 0 as Ptr:
+        return 0 as Ptr
+    hub_mesh_bounds(mesh, bb)
+    let x0: F64 = hub_ptr_read_f32(bb) as F64
+    let y0: F64 = hub_ptr_read_f32(ptr_add(bb, 4)) as F64
+    let z0: F64 = hub_ptr_read_f32(ptr_add(bb, 8)) as F64
+    let x1: F64 = hub_ptr_read_f32(ptr_add(bb, 12)) as F64
+    let y1: F64 = hub_ptr_read_f32(ptr_add(bb, 16)) as F64
+    let z1: F64 = hub_ptr_read_f32(ptr_add(bb, 20)) as F64
+    ptr_free(bb)
+    let eps: F64 = 0.0001 as F64 * (x1 - x0 + y1 - y0 + z1 - z0) + 0.000001 as F64
+    when bpr_is_box(mesh, x0, y0, z0, x1, y1, z1, eps) == false:
+        return 0 as Ptr
+    let mcx: F64 = (x0 + x1) * 0.5 as F64
+    let mcy: F64 = (y0 + y1) * 0.5 as F64
+    let mcz: F64 = (z0 + z1) * 0.5 as F64
+    let hx: F64 = (x1 - x0) * 0.5 as F64
+    let hy: F64 = (y1 - y0) * 0.5 as F64
+    let hz: F64 = (z1 - z0) * 0.5 as F64
+    let minh: F64 = hx
+    when hy < minh:
+        minh = hy
+    when hz < minh:
+        minh = hz
+    let r: F64 = size
+    when r > minh * 0.999 as F64:
+        r = minh * 0.999 as F64
+    when r <= 0.000000000001 as F64:
+        return 0 as Ptr
+    let ix: F64 = hx - r
+    let iy: F64 = hy - r
+    let iz: F64 = hz - r
+    let out: Ptr = hub_mesh_new()
+    when out == 0 as Ptr:
+        return 0 as Ptr
+    let q0: Ptr = ptr_calloc(1 as U64, 24 as U64)
+    let q1: Ptr = ptr_calloc(1 as U64, 24 as U64)
+    let q2: Ptr = ptr_calloc(1 as U64, 24 as U64)
+    let q3: Ptr = ptr_calloc(1 as U64, 24 as U64)
+    when q0 == 0 as Ptr || q1 == 0 as Ptr || q2 == 0 as Ptr || q3 == 0 as Ptr:
+        when q0 != 0 as Ptr:
+            ptr_free(q0)
+        when q1 != 0 as Ptr:
+            ptr_free(q1)
+        when q2 != 0 as Ptr:
+            ptr_free(q2)
+        when q3 != 0 as Ptr:
+            ptr_free(q3)
+        hub_mesh_free(out)
+        return 0 as Ptr
+    let half_pi: F64 = 1.5707963267948966 as F64
+    let seg: I32 = 12
+    # 面矩形
+    let f: I32 = 0
+    loop:
+        when f >= 6:
+            break
+        let axis: I32 = f / 2
+        let s: F64 = 1.0 as F64
+        when (f - axis * 2) == 1:
+            s = 0.0 as F64 - 1.0 as F64
+        let ha: F64 = hx
+        when axis == 1:
+            ha = hy
+        when axis == 2:
+            ha = hz
+        let ib: F64 = iy
+        let ic: F64 = iz
+        when axis == 1:
+            ib = iz
+            ic = ix
+        when axis == 2:
+            ib = ix
+            ic = iy
+        bpr_fillet_xyz(q0, axis, mcx, mcy, mcz, s * ha, 0.0 as F64 - ib, 0.0 as F64 - ic)
+        bpr_fillet_xyz(q1, axis, mcx, mcy, mcz, s * ha, ib, 0.0 as F64 - ic)
+        bpr_fillet_xyz(q2, axis, mcx, mcy, mcz, s * ha, ib, ic)
+        bpr_fillet_xyz(q3, axis, mcx, mcy, mcz, s * ha, 0.0 as F64 - ib, ic)
+        bpr_fillet_tri(out, *(q0 as *F64), *(ptr_add(q0, 8) as *F64), *(ptr_add(q0, 16) as *F64), *(q1 as *F64), *(ptr_add(q1, 8) as *F64), *(ptr_add(q1, 16) as *F64), *(q2 as *F64), *(ptr_add(q2, 8) as *F64), *(ptr_add(q2, 16) as *F64), mcx, mcy, mcz, ix, iy, iz)
+        bpr_fillet_tri(out, *(q0 as *F64), *(ptr_add(q0, 8) as *F64), *(ptr_add(q0, 16) as *F64), *(q2 as *F64), *(ptr_add(q2, 8) as *F64), *(ptr_add(q2, 16) as *F64), *(q3 as *F64), *(ptr_add(q3, 8) as *F64), *(ptr_add(q3, 16) as *F64), mcx, mcy, mcz, ix, iy, iz)
+        f = f + 1
+    # 12 条 1/4 圆柱边
+    let ea: I32 = 0
+    loop:
+        when ea >= 3:
+            break
+        let ha: F64 = hx
+        let hb: F64 = hy
+        let hc: F64 = hz
+        let ia: F64 = ix
+        let ib: F64 = iy
+        let ic: F64 = iz
+        when ea == 1:
+            ha = hy
+            hb = hz
+            hc = hx
+            ia = iy
+            ib = iz
+            ic = ix
+        when ea == 2:
+            ha = hz
+            hb = hx
+            hc = hy
+            ia = iz
+            ib = ix
+            ic = iy
+        let sb: F64 = 1.0 as F64
+        let sc: F64 = 1.0 as F64
+        let sgn: I32 = 0
+        loop:
+            when sgn >= 4:
+                break
+            sb = 1.0 as F64
+            when (sgn & 1) != 0:
+                sb = 0.0 as F64 - 1.0 as F64
+            sc = 1.0 as F64
+            when (sgn & 2) != 0:
+                sc = 0.0 as F64 - 1.0 as F64
+            let k: I32 = 0
+            loop:
+                when k >= seg:
+                    break
+                let th0: F64 = half_pi * k as F64 / seg as F64
+                let th1: F64 = half_pi * (k + 1) as F64 / seg as F64
+                let c0: F64 = hub_cos(th0)
+                let s0: F64 = hub_sin(th0)
+                let c1: F64 = hub_cos(th1)
+                let s1: F64 = hub_sin(th1)
+                bpr_fillet_xyz(q0, ea, mcx, mcy, mcz, 0.0 as F64 - ia, sb * (hb - r + r * c0), sc * (hc - r + r * s0))
+                bpr_fillet_xyz(q1, ea, mcx, mcy, mcz, ia, sb * (hb - r + r * c0), sc * (hc - r + r * s0))
+                bpr_fillet_xyz(q2, ea, mcx, mcy, mcz, ia, sb * (hb - r + r * c1), sc * (hc - r + r * s1))
+                bpr_fillet_xyz(q3, ea, mcx, mcy, mcz, 0.0 as F64 - ia, sb * (hb - r + r * c1), sc * (hc - r + r * s1))
+                bpr_fillet_tri(out, *(q0 as *F64), *(ptr_add(q0, 8) as *F64), *(ptr_add(q0, 16) as *F64), *(q1 as *F64), *(ptr_add(q1, 8) as *F64), *(ptr_add(q1, 16) as *F64), *(q2 as *F64), *(ptr_add(q2, 8) as *F64), *(ptr_add(q2, 16) as *F64), mcx, mcy, mcz, ix, iy, iz)
+                bpr_fillet_tri(out, *(q0 as *F64), *(ptr_add(q0, 8) as *F64), *(ptr_add(q0, 16) as *F64), *(q2 as *F64), *(ptr_add(q2, 8) as *F64), *(ptr_add(q2, 16) as *F64), *(q3 as *F64), *(ptr_add(q3, 8) as *F64), *(ptr_add(q3, 16) as *F64), mcx, mcy, mcz, ix, iy, iz)
+                k = k + 1
+            sgn = sgn + 1
+        ea = ea + 1
+    # 8 个球面八分角
+    let ck: I32 = 0
+    loop:
+        when ck >= 8:
+            break
+        let sx: F64 = 1.0 as F64
+        when (ck & 1) != 0:
+            sx = 0.0 as F64 - 1.0 as F64
+        let sy: F64 = 1.0 as F64
+        when (ck & 2) != 0:
+            sy = 0.0 as F64 - 1.0 as F64
+        let sz: F64 = 1.0 as F64
+        when (ck & 4) != 0:
+            sz = 0.0 as F64 - 1.0 as F64
+        let ccx: F64 = mcx + sx * ix
+        let ccy: F64 = mcy + sy * iy
+        let ccz: F64 = mcz + sz * iz
+        let ai: I32 = 1
+        loop:
+            when ai > seg:
+                break
+            let al0: F64 = half_pi * (ai - 1) as F64 / seg as F64
+            let al1: F64 = half_pi * ai as F64 / seg as F64
+            let bj: I32 = 0
+            loop:
+                when bj >= seg:
+                    break
+                let be0: F64 = half_pi * bj as F64 / seg as F64
+                let be1: F64 = half_pi * (bj + 1) as F64 / seg as F64
+                let p0x: F64 = ccx + sx * r * hub_sin(al0) * hub_cos(be0)
+                let p0y: F64 = ccy + sy * r * hub_sin(al0) * hub_sin(be0)
+                let p0z: F64 = ccz + sz * r * hub_cos(al0)
+                let p1x: F64 = ccx + sx * r * hub_sin(al1) * hub_cos(be0)
+                let p1y: F64 = ccy + sy * r * hub_sin(al1) * hub_sin(be0)
+                let p1z: F64 = ccz + sz * r * hub_cos(al1)
+                let p2x: F64 = ccx + sx * r * hub_sin(al1) * hub_cos(be1)
+                let p2y: F64 = ccy + sy * r * hub_sin(al1) * hub_sin(be1)
+                let p2z: F64 = ccz + sz * r * hub_cos(al1)
+                let p3x: F64 = ccx + sx * r * hub_sin(al0) * hub_cos(be1)
+                let p3y: F64 = ccy + sy * r * hub_sin(al0) * hub_sin(be1)
+                let p3z: F64 = ccz + sz * r * hub_cos(al0)
+                bpr_fillet_tri(out, p0x, p0y, p0z, p1x, p1y, p1z, p2x, p2y, p2z, mcx, mcy, mcz, ix, iy, iz)
+                when ai >= 2:
+                    bpr_fillet_tri(out, p0x, p0y, p0z, p2x, p2y, p2z, p3x, p3y, p3z, mcx, mcy, mcz, ix, iy, iz)
+                bj = bj + 1
+            ai = ai + 1
+        ck = ck + 1
+    ptr_free(q0)
+    ptr_free(q1)
+    ptr_free(q2)
+    ptr_free(q3)
+    hub_step_mesh_weld(out, 0.00001 as F64)
+    when hub_step_mesh_volume(out) < 0.0 as F64:
+        let fl: Ptr = sm_mesh_flip_tris(out)
+        when fl != 0 as Ptr:
+            hub_mesh_free(out)
+            out = fl
+    return out

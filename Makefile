@@ -2,7 +2,7 @@
 # ByteStream — 构建入口
 # 产物: bin/bscc (C版引导编译器) + 自举产物 bin/bshost / bin/bslsp /
 #       bin/bsagent / bin/bsclientgui / bin/bsagentgui / bin/bsclient
-#       + MCP 交付件 bin/sdfmcp / bin/imagemcp / bin/audiomcp / bin/videomcp / bin/guimcp / bin/gismcp / bin/binmcp / bin/docmcp / bin/cadmcp（make mcp）
+#       + MCP 交付件 bin/sdfmcp / bin/imagemcp / bin/audiomcp / bin/videomcp / bin/guimcp / bin/gismcp / bin/binmcp / bin/docmcp / bin/cadmcp / bin/stepmcp（make mcp）
 #
 # 平台：Linux（原开发环境）与 Windows / MinGW-w64。
 # Windows 上用 mingw32-make：   mingw32-make
@@ -15,7 +15,7 @@
 #   make ci         # CI 入口（默认快档 ≈1 分钟；CI_MODE=--full/--gates 切全量，见 tests/ci.sh）
 #   make hooks      # 启用 .githooks/pre-push（推送前自动跑 scan + 健壮性）
 #   make demo       # 示例件渲染（gui_demo_tabs → out/gui_demo/）
-#   make mcp        # MCP 交付件九个服务端（sdfmcp / imagemcp / audiomcp / videomcp / guimcp / gismcp / binmcp / docmcp / cadmcp）
+#   make mcp        # MCP 交付件十个服务端（sdfmcp / imagemcp / audiomcp / videomcp / guimcp / gismcp / binmcp / docmcp / cadmcp / stepmcp）
 #   make dist       # 产物打 tar.gz（dist/）
 #   make clean
 #
@@ -155,7 +155,7 @@ ifeq ($(OS),Windows_NT)
 else
   PLATFORM := linux-$(shell uname -m 2>/dev/null || echo unknown)
 endif
-.PHONY: all deps bootstrap bshost bslsp bsagent bsclientgui asan test gates ci hooks clean test-win quick impact mcp sdfmcp imagemcp audiomcp videomcp guimcp gismcp binmcp docmcp cadmcp sfx sfxstub sfxpack install
+.PHONY: all deps bootstrap bshost bslsp bsagent bsclientgui asan test gates ci hooks clean test-win quick impact mcp sdfmcp imagemcp audiomcp videomcp guimcp gismcp binmcp docmcp cadmcp stepmcp sfx sfxstub sfxpack install
 
 all: deps $(BSCC) bootstrap
 
@@ -286,17 +286,21 @@ $(eval $(call BS_MCP_RULE,bin/binmcp,L6-app/agent/mcp/binmcp.bs))
 #   make docmcp（或 make mcp）→ bin/docmcp
 #   协议与工具在 L6-app/agent/mcp/docmcp_lib.bs；交互设计见 docs/docmcp.md。
 $(eval $(call BS_MCP_RULE,bin/docmcp,L6-app/agent/mcp/docmcp.bs))
-# MCP 交付件（CAD/STEP 侧）：StepMcp 查看 STEP 实体/产品/单位/包围盒。
+# MCP 交付件（CAD 建模侧）：CadMcp JSON 特征树建模/渲染/可编辑 STEP 导出。
 #   make cadmcp（或 make mcp）→ bin/cadmcp
 #   协议与工具在 L6-app/agent/mcp/cadmcp_lib.bs；交互设计见 docs/cadmcp.md。
 $(eval $(call BS_MCP_RULE,bin/cadmcp,L6-app/agent/mcp/cadmcp.bs))
+# MCP 交付件（STEP 底层内核侧）：StepMcp 解析/查看/测量/渲染/网格运算。
+#   make stepmcp（或 make mcp）→ bin/stepmcp
+#   协议与工具在 L6-app/agent/mcp/stepmcp_lib.bs；交互设计见 docs/stepmcp.md。
+$(eval $(call BS_MCP_RULE,bin/stepmcp,L6-app/agent/mcp/stepmcp.bs))
 
 # `make bootstrap`：一次造齐全部 .bs 侧交付物（等价于原 README 里没有的那一步）
 bootstrap: bin/bshost bin/bslsp bin/bsagent bin/bs bin/bsclientgui bin/bsagentgui bin/bsclient
 	@echo "[bootstrap] 完成：bshost / bslsp / bsagent / bs / bsclientgui / bsagentgui / bsclient"
 
 # ---- 单独重建的别名（对应 tests/bshost_only_rebuild.sh 的「交付物」口径）----
-mcp: bin/sdfmcp bin/imagemcp bin/audiomcp bin/videomcp bin/guimcp bin/gismcp bin/binmcp bin/docmcp bin/cadmcp
+mcp: bin/sdfmcp bin/imagemcp bin/audiomcp bin/videomcp bin/guimcp bin/gismcp bin/binmcp bin/docmcp bin/cadmcp bin/stepmcp
 sdfmcp: bin/sdfmcp
 imagemcp: bin/imagemcp
 audiomcp: bin/audiomcp
@@ -306,6 +310,7 @@ gismcp: bin/gismcp
 binmcp: bin/binmcp
 docmcp: bin/docmcp
 cadmcp: bin/cadmcp
+stepmcp: bin/stepmcp
 sfx: bin/sfxstub bin/sfxpack
 sfxstub: bin/sfxstub
 sfxpack: bin/sfxpack
@@ -409,14 +414,14 @@ hooks:
 # 只打 bin/ —— Windows 的 libtcc.dll 已在 make 阶段复制进去（见 NEED_DLL）。
 # dist 要打的是**全部**交付件：九个 MCP 服务端也是独立产品，不能只带 sdfmcp
 # 而让 tarball 里的其余三件是上一次构建的残留（或根本没建）。
-dist: bootstrap bin/sdfmcp bin/imagemcp bin/audiomcp bin/videomcp bin/guimcp bin/gismcp bin/binmcp bin/docmcp bin/cadmcp
+dist: bootstrap bin/sdfmcp bin/imagemcp bin/audiomcp bin/videomcp bin/guimcp bin/gismcp bin/binmcp bin/docmcp bin/cadmcp bin/stepmcp
 	@mkdir -p dist
 	tar -czf dist/bshubit-$(VER)-$(PLATFORM).tar.gz bin/
 	@echo "[dist] dist/bshubit-$(VER)-$(PLATFORM).tar.gz"
 
 # 安装 MCP 交付件：make install [PREFIX=/usr/local] [DESTDIR=...]
 PREFIX ?= /usr/local
-install: bin/sdfmcp bin/imagemcp bin/audiomcp bin/videomcp bin/guimcp bin/gismcp bin/binmcp bin/docmcp bin/cadmcp
+install: bin/sdfmcp bin/imagemcp bin/audiomcp bin/videomcp bin/guimcp bin/gismcp bin/binmcp bin/docmcp bin/cadmcp bin/stepmcp
 	@mkdir -p $(DESTDIR)$(PREFIX)/bin
 	install -m 755 bin/sdfmcp $(DESTDIR)$(PREFIX)/bin/sdfmcp
 	install -m 755 bin/imagemcp $(DESTDIR)$(PREFIX)/bin/imagemcp
@@ -427,12 +432,13 @@ install: bin/sdfmcp bin/imagemcp bin/audiomcp bin/videomcp bin/guimcp bin/gismcp
 	install -m 755 bin/binmcp $(DESTDIR)$(PREFIX)/bin/binmcp
 	install -m 755 bin/docmcp $(DESTDIR)$(PREFIX)/bin/docmcp
 	install -m 755 bin/cadmcp $(DESTDIR)$(PREFIX)/bin/cadmcp
-	@echo "[install] $(DESTDIR)$(PREFIX)/bin/sdfmcp $(DESTDIR)$(PREFIX)/bin/imagemcp $(DESTDIR)$(PREFIX)/bin/audiomcp $(DESTDIR)$(PREFIX)/bin/videomcp $(DESTDIR)$(PREFIX)/bin/guimcp $(DESTDIR)$(PREFIX)/bin/gismcp $(DESTDIR)$(PREFIX)/bin/binmcp $(DESTDIR)$(PREFIX)/bin/docmcp $(DESTDIR)$(PREFIX)/bin/cadmcp"
+	install -m 755 bin/stepmcp $(DESTDIR)$(PREFIX)/bin/stepmcp
+	@echo "[install] $(DESTDIR)$(PREFIX)/bin/sdfmcp $(DESTDIR)$(PREFIX)/bin/imagemcp $(DESTDIR)$(PREFIX)/bin/audiomcp $(DESTDIR)$(PREFIX)/bin/videomcp $(DESTDIR)$(PREFIX)/bin/guimcp $(DESTDIR)$(PREFIX)/bin/gismcp $(DESTDIR)$(PREFIX)/bin/binmcp $(DESTDIR)$(PREFIX)/bin/docmcp $(DESTDIR)$(PREFIX)/bin/cadmcp $(DESTDIR)$(PREFIX)/bin/stepmcp"
 
 clean:
 ifeq ($(OS),Windows_NT)
 	-@del /Q $(subst /,\,$(BSCC)) $(subst /,\,$(BSCC_EXE)) bin\bscc-asan.exe 2>NUL
-	-@del /Q bin\bshost.exe bin\bshost bin\bslsp.exe bin\bslsp bin\bsagent.exe bin\bsagent bin\bsclientgui.exe bin\bsclientgui bin\bsagentgui.exe bin\bsagentgui bin\bsclient.exe bin\bsclient bin\gui_demo_tabs.exe bin\gui_demo_tabs bin\sdfmcp.exe bin\sdfmcp bin\imagemcp.exe bin\imagemcp bin\audiomcp.exe bin\audiomcp bin\videomcp.exe bin\videomcp bin\guimcp.exe bin\guimcp bin\gismcp.exe bin\gismcp bin\binmcp.exe bin\binmcp bin\docmcp.exe bin\docmcp bin\cadmcp.exe bin\cadmcp bin\sfxstub.exe bin\sfxstub bin\sfxpack.exe bin\sfxpack 2>NUL
+	-@del /Q bin\bshost.exe bin\bshost bin\bslsp.exe bin\bslsp bin\bsagent.exe bin\bsagent bin\bsclientgui.exe bin\bsclientgui bin\bsagentgui.exe bin\bsagentgui bin\bsclient.exe bin\bsclient bin\gui_demo_tabs.exe bin\gui_demo_tabs bin\sdfmcp.exe bin\sdfmcp bin\imagemcp.exe bin\imagemcp bin\audiomcp.exe bin\audiomcp bin\videomcp.exe bin\videomcp bin\guimcp.exe bin\guimcp bin\gismcp.exe bin\gismcp bin\binmcp.exe bin\binmcp bin\docmcp.exe bin\docmcp bin\cadmcp.exe bin\cadmcp bin\stepmcp.exe bin\stepmcp bin\sfxstub.exe bin\sfxstub bin\sfxpack.exe bin\sfxpack 2>NUL
 else
-	rm -f $(BSCC) bin/bscc-asan bin/bshost bin/bslsp bin/bsagent bin/bsclientgui bin/bsagentgui bin/bsclient bin/gui_demo_tabs bin/sdfmcp bin/imagemcp bin/audiomcp bin/videomcp bin/guimcp bin/gismcp bin/binmcp bin/docmcp bin/cadmcp bin/sfxstub bin/sfxpack
+	rm -f $(BSCC) bin/bscc-asan bin/bshost bin/bslsp bin/bsagent bin/bsclientgui bin/bsagentgui bin/bsclient bin/gui_demo_tabs bin/sdfmcp bin/imagemcp bin/audiomcp bin/videomcp bin/guimcp bin/gismcp bin/binmcp bin/docmcp bin/cadmcp bin/stepmcp bin/sfxstub bin/sfxpack
 endif
