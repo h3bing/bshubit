@@ -1,10 +1,18 @@
 # bshubit — bsAgentClient ⇄ bsAgent
 
-> 仓库：<https://gitee.com/h3bing/bshubit> · 版本 **0.1.0**（预发布）· 许可 **MIT + 内嵌 TCC（LGPL-2.1）**
+> 仓库：主仓库 <https://github.com/h3bing/bshubit>（GitHub）· 国内镜像 <https://gitee.com/h3bing/bshubit>（Gitee）· 版本 **0.1.0**（预发布）· 许可 **MIT + 内嵌 TCC（LGPL-2.1）**
 
 **一句话：本仓库最终交付一个智能体产品——客户端 `bsAgentClient` 经一条 ACP 通道对接智能体 `bsAgent`；语言、编译器、支持库 hub 全部是为它铺的地基。**
 
 bshubit 没有给现有语言挂一个 AI 插件，而是反过来问：如果「编程」的主体从人变成大模型，承载它的语言、编译器、界面与工作流该长什么样？为此它选择把整套地基自己手搓。设计依据见 [`AI编程范式.md`](AI编程范式.md)，完整体系总纲（1400+ 行，即原 README）见 [`docs/总纲.md`](docs/总纲.md)。
+
+**仓库与镜像**：**GitHub 是主仓库**（提交、Issue、发布以它为准）；**Gitee 是国内镜像**，供国内环境克隆与下载。两边内容应保持一致；同步时先推主仓库、再推镜像（本地 remote 名分别为 `github` / `gitee`）：
+
+```bash
+git clone git@github.com:h3bing/bshubit.git       # 主仓库
+git clone https://gitee.com/h3bing/bshubit.git     # 国内镜像
+git push github master && git push gitee master    # 同步两端
+```
 
 ---
 
