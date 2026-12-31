@@ -60,7 +60,7 @@ trust = S/A → yes（可信任，非必要不动）
 # @score: doc=4 fn=3 perf=1 test=4 avg=3.00 grade=A trust=yes  # 证据：tests/cases/hub_text.bs；perf 未测
 ```
 
-**382 个 hub 模块都已写这一行**（2026-12-30 批量初始化：`doc/fn/test` 用 `module_score.py` 的复算值，`perf` 按 `@complexity`/基准脚本复算）。`--check` 以 **100% 覆盖**为基线；新增模块必须在首次提交前补 `@score`，否则门禁红。
+**394 个 hub 模块都已写这一行**（2026-12-30 批量初始化：`doc/fn/test` 用 `module_score.py` 的复算值，`perf` 按 `@complexity`/基准脚本复算；同日新增 GIS/MCP 五只后 382→387；再加 binmcp 后 389、sfx 三只后 392、docmcp 两只后 394）。`--check` 以 **100% 覆盖**为基线；新增模块必须在首次提交前补 `@score`，否则门禁红。
 
 ---
 
@@ -99,7 +99,7 @@ bash tests/module_score_gate.sh
 - `tests/module_score_gate.sh` 已进 `tests/all_gates.sh`。
 - 试点名单：`tests/data/module_score_pilot.txt`（全量覆盖的子集，保留作回归样本）。
 - 覆盖基线：`--check` 要求未评分模块数为 0；`--report` 的 `unscored` 行是新增模块的待办队列。
-- `perf` 证据：`tests/hot_bench.sh` 目前覆盖 59 个热点模块（基础/结构 9 + 图像/容器 8 + 音视频 9 + 文档/数据 17 + ML/推理 6 + 其他 6 + hub_sdf/hub_fmt），其余 323 个模块仍是 `perf=2`（只有 `@complexity`，没有按模块测量）。
+- `perf` 证据：`tests/hot_bench.sh` 目前覆盖 59 个热点模块（基础/结构 9 + 图像/容器 8 + 音视频 9 + 文档/数据 17 + ML/推理 6 + 其他 6 + hub_sdf/hub_fmt），其余 335 个模块仍是 `perf=2`（只有 `@complexity`，没有按模块测量）。
 - 专属案识别：测试文件名等于模块名、包含模块名，或 `hub_` 前缀模块的不带前缀同名案（`orc.bs` / `ssh_auth.bs`）都算专属案；`test>=4` 还要求该案含 `neg/reject/inject/mutate` 痕迹。
 - 试点 10 个保留人工评分，`--refresh` 不覆盖；其余模块是复算值，`--report` 会同时列声明值与复算值。
 
@@ -108,9 +108,9 @@ bash tests/module_score_gate.sh
 ## 五·一、perf 完成口径（2026-12-30）
 
 - **perf=3**：`tests/hot_bench.sh` 里 59 个热点模块，每条有既有用例 + 3–5 倍上限；
-- **perf=2**：其余 323 个模块。它们大多是 getter、thin wrapper、draft 或没有可分离负载的工具模块；
+- **perf=2**：其余 335 个模块。它们大多是 getter、thin wrapper、draft 或没有可分离负载的工具模块；
   对这些模块硬编一个 bench 只会量到函数调用开销，不会产生可信的回归信号。
-- 因此 **perf 的完成口径是“热点有实测 + 上限，非热点不伪造基准”**，不是 382/382 都有 bench。
+- 因此 **perf 的完成口径是“热点有实测 + 上限，非热点不伪造基准”**，不是 394/394 都有 bench。
 - 若某模块后来变成热点，加入 `hot_bench.sh` 后重跑 `--refresh` 即可升到 3；有明确上限和记录数再升 4。
 
 ## 六、与本仓其他机制的关系

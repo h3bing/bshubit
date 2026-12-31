@@ -1,0 +1,629 @@
+# ================================================================
+# @title: BinMcpLib — 二进制格式分析的 MCP 服务端
+# @layer: L6-app/agent
+# @category: agent
+# @description: 把 hub_binary / hub_binfmt 的 ELF / PE / Mach-O 解析结果按 MCP 工具暴露给
+#   任意工作台：help（手册）、info（容器/平台/依赖/符号计数）、sections（节表）、
+#   symbols（符号/导入/导出/动态依赖筛选）、deps（ELF 动态依赖 + PE 导入模块）。
+#   只读，不执行、不加载、不反汇编；价值是给模型一张二进制结构地图。
+# @related: L4-domain/binary/hub_binary.bs, L4-domain/binary/hub_binfmt.bs, L6-app/agent/mcp/binmcp.bs, docs/binmcp.md
+# @ai_keywords: mcp, binary, elf, pe, macho, symbols, dependencies, 二进制, 解析, 工作台
+# @usage: binmcp_handle(一行 JSON-RPC) → 一行响应；main 循环见 binmcp.bs
+# @complexity: high
+# @score: doc=4 fn=4 perf=2 test=2 avg=3.00 grade=A trust=yes
+# ================================================================
+#
+# 边界（如实）：
+#   · 只读容器/符号/依赖元数据；不做指令解码、反汇编、反编译、加载执行、签名验证。
+#   · 路径由调用方给；本服务不限制在工作区（MCP 客户端自己管权限）。
+#   · 大文件上限 256 MiB；超过直接 isError，不 mmap/不流式。
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_text.bs"
+import "L2-structure/hub_slice.bs"
+import "L6-app/agent/mcp/mcp_common.bs"
+import "L2-structure/hub_ir.bs"
+import "L4-domain/codec/document/json.bs"
+import "L4-domain/system/hub_file.bs"
+import "L4-domain/binary/hub_binary.bs"
+import "L4-domain/binary/hub_binfmt.bs"
+
+const BINM_PROTO = "2024-11-05"
+const BINM_VERSION = "0.1.0"
+const BINM_MAX_FILE: I64 = 268435456 as I64   # 256 MiB
+const BINM_DEF_LIMIT: I32 = 200
+
+let BINM_LOG: I32 = 0
+let BINM_LOG_TOOL: Ptr = 0 as Ptr
+
+fn binm_init() -> I32:
+    BINM_LOG = mcp_env_flag("BINMCP_LOG" as Ptr)
+    return 0
+
+fn binm_load(path: Ptr) -> Ptr:
+    when path == 0 as Ptr || hub_strlen(path) == 0:
+        return 0 as Ptr
+    let sz: I64 = hub_file_size(path)
+    when sz <= 0 as I64 || sz > BINM_MAX_FILE:
+        return 0 as Ptr
+    let np: Ptr = ptr_calloc(1, 4 as U64)
+    when np == 0 as Ptr:
+        return 0 as Ptr
+    let data: Ptr = hub_file_read_all(path, sz as I32, np)
+    when data == 0 as Ptr:
+        ptr_free(np)
+        return 0 as Ptr
+    let n: I32 = ptr_read_i32(np)
+    ptr_free(np)
+    when n <= 0:
+        ptr_free(data)
+        return 0 as Ptr
+    let b: Ptr = hub_binfmt_parse(data, n)
+    ptr_free(data)
+    return b
+
+fn binm_fmt_name(f: U8) -> Ptr:
+    when f == HUB_BINFMT_ELF:
+        return "ELF" as Ptr
+    when f == HUB_BINFMT_PE:
+        return "PE" as Ptr
+    when f == HUB_BINFMT_MACHO:
+        return "Mach-O" as Ptr
+    return "unknown" as Ptr
+
+fn binm_kind_name(k: U8) -> Ptr:
+    when k == HUB_BIN_KIND_UNKNOWN || k > HUB_BIN_KIND_DLL:
+        return "unknown" as Ptr
+    when k == HUB_BIN_KIND_EXEC:
+        return "executable" as Ptr
+    when k == HUB_BIN_KIND_SHARED:
+        return "shared" as Ptr
+    when k == HUB_BIN_KIND_REL:
+        return "relocatable" as Ptr
+    when k == HUB_BIN_KIND_CORE:
+        return "core" as Ptr
+    when k == HUB_BIN_KIND_DLL:
+        return "dll" as Ptr
+    return "unknown" as Ptr
+
+fn binm_push_hex(out: HubSlice, v: U64) -> Void:
+    hub_slice_puts(out, hub_format("0x%llx" as Ptr, v) as Ptr)
+
+fn binm_has(hay: Ptr, needle: Ptr) -> Bool:
+    when hay == 0 as Ptr:
+        return false
+    when needle == 0 as Ptr || hub_strlen(needle) == 0:
+        return true
+    return hub_text_find(hay, needle) >= 0
+
+fn binm_tool_help(s: HubSlice, a: Ptr, idh: U64, ah: U64) -> Ptr:
+    let out: HubSlice = slice_create(1, 2048)
+    mcp_help_line(out, "binmcp 0.1.0 - ELF / PE / Mach-O structure inspector (hub_binary)" as Ptr)
+    mcp_help_line(out, "Project: https://gitee.com/h3bing/bshubit" as Ptr)
+    mcp_help_line(out, "Tools: help, info, sections, symbols, deps. Read-only; never executes or loads the file." as Ptr)
+    mcp_help_line(out, "" as Ptr)
+    mcp_help_line(out, "Workflow: info -> sections/symbols/deps -> answer with counts, offsets and names." as Ptr)
+    mcp_help_line(out, "  info      {path}  container/platform/dependency/symbol counts + build-id/PDB/SFX" as Ptr)
+    mcp_help_line(out, "  sections  {path, limit?}  section table: name/type/flags/addr/off/size/align" as Ptr)
+    mcp_help_line(out, "  symbols   {path, kind=all|symbol|import|export|dep, filter?, limit?}" as Ptr)
+    mcp_help_line(out, "  deps      {path}  ELF DT_NEEDED/SONAME/RPATH/RUNPATH + PE import modules" as Ptr)
+    mcp_help_line(out, "" as Ptr)
+    mcp_help_line(out, "Boundaries: no disassembly, no decompilation, no loading/execution, no signature verification." as Ptr)
+    mcp_help_line(out, " PE resources are counted, not decoded; PDB is the CodeView path string only." as Ptr)
+    slice_wbyte(out, 0)
+    let ov: HubSlice = out
+    let r: Ptr = mcp_tool_text(s, a, idh, ov.data, 0)
+    slice_free(out)
+    return r
+
+# 自解压尾部（hub_sfx）：非 SFX 回 null；命中则把 payload/entry/desc 一起回给工作台。
+fn binm_sfx_json(out: HubSlice, b: Ptr) -> Void:
+    let v: HubBinary = *(b as *HubBinary)
+    hub_slice_puts(out, ",\"sfx\":" as Ptr)
+    when v.sfx_flags == 0 as U32:
+        hub_slice_puts(out, "null" as Ptr)
+        return
+    hub_slice_puts(out, "{\"version\":" as Ptr)
+    mcp_push_i32(out, v.sfx_version as I32)
+    hub_slice_puts(out, ",\"method\":" as Ptr)
+    mcp_push_i32(out, v.sfx_method as I32)
+    hub_slice_puts(out, ",\"payload_off\":" as Ptr)
+    mcp_push_i64(out, v.sfx_payload_off as I64)
+    hub_slice_puts(out, ",\"payload_len\":" as Ptr)
+    mcp_push_i64(out, v.sfx_payload_len as I64)
+    hub_slice_puts(out, ",\"crc32\":\"" as Ptr)
+    hub_slice_puts(out, hub_format("%08x" as Ptr, v.sfx_crc) as Ptr)
+    hub_slice_puts(out, "\",\"desc\":" as Ptr)
+    when v.sfx_desc != 0 as Ptr:
+        json_write_quoted(out, v.sfx_desc)
+    else:
+        hub_slice_puts(out, "\"\"" as Ptr)
+    hub_slice_puts(out, ",\"entry\":" as Ptr)
+    when v.sfx_entry != 0 as Ptr:
+        json_write_quoted(out, v.sfx_entry)
+    else:
+        hub_slice_puts(out, "\"\"" as Ptr)
+    hub_slice_puts(out, "}" as Ptr)
+    return
+
+fn binm_tool_info(s: HubSlice, a: Ptr, idh: U64, ah: U64) -> Ptr:
+    let path: Ptr = hub_ir_map_text(a, ah, "path" as Ptr)
+    let b: Ptr = binm_load(path)
+    when b == 0 as Ptr:
+        return mcp_tool_err_json(s, a, idh, "info: cannot read or parse path" as Ptr)
+    let v: HubBinary = *(b as *HubBinary)
+    let out: HubSlice = slice_create(1, 1024)
+    hub_slice_puts(out, "{\"ok\":true,\"path\":" as Ptr)
+    json_write_quoted(out, path)
+    hub_slice_puts(out, ",\"source_size\":" as Ptr)
+    mcp_push_i32(out, v.source_size)
+    hub_slice_puts(out, ",\"format\":" as Ptr)
+    json_write_quoted(out, binm_fmt_name(v.format))
+    hub_slice_puts(out, ",\"bits\":" as Ptr)
+    mcp_push_i32(out, v.bits as I32)
+    hub_slice_puts(out, ",\"endian\":" as Ptr)
+    when v.endian == HUB_BIN_BE:
+        json_write_quoted(out, "BE" as Ptr)
+    else:
+        json_write_quoted(out, "LE" as Ptr)
+    hub_slice_puts(out, ",\"kind\":" as Ptr)
+    json_write_quoted(out, binm_kind_name(v.kind))
+    hub_slice_puts(out, ",\"machine\":" as Ptr)
+    mcp_push_i32(out, v.machine as I32)
+    hub_slice_puts(out, ",\"entry\":" as Ptr)
+    binm_push_hex(out, v.entry)
+    hub_slice_puts(out, ",\"image_base\":" as Ptr)
+    binm_push_hex(out, v.image_base)
+    hub_slice_puts(out, ",\"image_size\":" as Ptr)
+    mcp_push_i64(out, v.image_size as I64)
+    hub_slice_puts(out, ",\"header_size\":" as Ptr)
+    mcp_push_i32(out, v.header_size as I32)
+    hub_slice_puts(out, ",\"timestamp\":" as Ptr)
+    mcp_push_i64(out, v.timestamp as I64)
+    hub_slice_puts(out, ",\"subsystem\":" as Ptr)
+    mcp_push_i32(out, v.subsystem as I32)
+    hub_slice_puts(out, ",\"counts\":{\"segments\":" as Ptr)
+    mcp_push_i32(out, v.segments.len as I32)
+    hub_slice_puts(out, ",\"sections\":" as Ptr)
+    mcp_push_i32(out, v.sections.len as I32)
+    hub_slice_puts(out, ",\"symbols\":" as Ptr)
+    mcp_push_i32(out, v.symbols.len as I32)
+    hub_slice_puts(out, ",\"imports\":" as Ptr)
+    mcp_push_i32(out, v.imports.len as I32)
+    hub_slice_puts(out, ",\"exports\":" as Ptr)
+    mcp_push_i32(out, v.exports.len as I32)
+    hub_slice_puts(out, ",\"deps\":" as Ptr)
+    mcp_push_i32(out, v.deps.len as I32)
+    hub_slice_puts(out, ",\"dirs\":" as Ptr)
+    mcp_push_i32(out, v.dirs.len as I32)
+    hub_slice_puts(out, ",\"notes\":" as Ptr)
+    mcp_push_i32(out, v.notes.len as I32)
+    hub_slice_puts(out, ",\"resources\":" as Ptr)
+    mcp_push_i32(out, v.resource_count)
+    hub_slice_puts(out, ",\"reloc_blocks\":" as Ptr)
+    mcp_push_i32(out, v.reloc_blocks)
+    hub_slice_puts(out, ",\"debug_entries\":" as Ptr)
+    mcp_push_i32(out, v.debug_entries)
+    hub_slice_puts(out, "},\"build_id\":" as Ptr)
+    when v.build_id != 0 as Ptr:
+        json_write_quoted(out, v.build_id)
+    else:
+        hub_slice_puts(out, "null" as Ptr)
+    hub_slice_puts(out, ",\"comment\":" as Ptr)
+    when v.comment != 0 as Ptr:
+        json_write_quoted(out, v.comment)
+    else:
+        hub_slice_puts(out, "null" as Ptr)
+    hub_slice_puts(out, ",\"pdb\":" as Ptr)
+    when v.pdb != 0 as Ptr:
+        json_write_quoted(out, v.pdb)
+    else:
+        hub_slice_puts(out, "null" as Ptr)
+    binm_sfx_json(out, b)
+    hub_slice_puts(out, "}" as Ptr)
+    slice_wbyte(out, 0)
+    let ov: HubSlice = out
+    let r: Ptr = mcp_tool_text(s, a, idh, ov.data, 0)
+    slice_free(out)
+    hub_binary_free(b)
+    return r
+
+fn binm_tool_sections(s: HubSlice, a: Ptr, idh: U64, ah: U64) -> Ptr:
+    let path: Ptr = hub_ir_map_text(a, ah, "path" as Ptr)
+    let b: Ptr = binm_load(path)
+    when b == 0 as Ptr:
+        return mcp_tool_err_json(s, a, idh, "sections: cannot read or parse path" as Ptr)
+    let v: HubBinary = *(b as *HubBinary)
+    let lim: I32 = hub_ir_map_int(a, ah, "limit" as Ptr, BINM_DEF_LIMIT)
+    when lim <= 0:
+        lim = BINM_DEF_LIMIT
+    let filt: Ptr = hub_ir_map_text(a, ah, "filter" as Ptr)
+    let n: I32 = v.sections.len as I32
+    when lim > 0 && n > lim:
+        n = lim
+    let out: HubSlice = slice_create(1, 1024)
+    hub_slice_puts(out, "{\"ok\":true,\"count\":" as Ptr)
+    mcp_push_i32(out, n)
+    hub_slice_puts(out, ",\"sections\":[" as Ptr)
+    let i: I32 = 0
+    let w: I32 = 0
+    loop:
+        when i >= v.sections.len as I32:
+            break
+        let sp: Ptr = bin_slice_ptr(v.sections, i)
+        when sp != 0 as Ptr:
+            let nm: Ptr = (sp as HubBinSection).name
+            when binm_has(nm, filt):
+                when w > 0:
+                    hub_slice_puts(out, "," as Ptr)
+                hub_slice_puts(out, "{\"index\":" as Ptr)
+                mcp_push_i32(out, i)
+                hub_slice_puts(out, ",\"name\":" as Ptr)
+                when nm != 0 as Ptr:
+                    json_write_quoted(out, nm)
+                else:
+                    hub_slice_puts(out, "\"\"" as Ptr)
+                hub_slice_puts(out, ",\"type\":" as Ptr)
+                mcp_push_i32(out, (sp as HubBinSection).type as I32)
+                hub_slice_puts(out, ",\"flags\":" as Ptr)
+                mcp_push_i64(out, (sp as HubBinSection).flags as I64)
+                hub_slice_puts(out, ",\"addr\":" as Ptr)
+                binm_push_hex(out, (sp as HubBinSection).addr)
+                hub_slice_puts(out, ",\"offset\":" as Ptr)
+                mcp_push_i64(out, (sp as HubBinSection).offset as I64)
+                hub_slice_puts(out, ",\"size\":" as Ptr)
+                mcp_push_i64(out, (sp as HubBinSection).size as I64)
+                hub_slice_puts(out, ",\"mem_size\":" as Ptr)
+                mcp_push_i64(out, (sp as HubBinSection).mem_size as I64)
+                hub_slice_puts(out, ",\"align\":" as Ptr)
+                mcp_push_i64(out, (sp as HubBinSection).align as I64)
+                hub_slice_puts(out, ",\"link\":" as Ptr)
+                mcp_push_i32(out, (sp as HubBinSection).link as I32)
+                hub_slice_puts(out, ",\"info\":" as Ptr)
+                mcp_push_i32(out, (sp as HubBinSection).info as I32)
+                hub_slice_puts(out, "}" as Ptr)
+                w = w + 1
+                when w >= lim:
+                    break
+        i = i + 1
+    hub_slice_puts(out, "]}" as Ptr)
+    slice_wbyte(out, 0)
+    let ov: HubSlice = out
+    let r: Ptr = mcp_tool_text(s, a, idh, ov.data, 0)
+    slice_free(out)
+    hub_binary_free(b)
+    return r
+
+fn binm_sym_item(out: HubSlice, kind: Ptr, sp: Ptr) -> Void:
+    hub_slice_puts(out, "{\"kind\":" as Ptr)
+    json_write_quoted(out, kind)
+    hub_slice_puts(out, ",\"index\":" as Ptr)
+    mcp_push_i32(out, (sp as HubBinSymbol).index as I32)
+    hub_slice_puts(out, ",\"name\":" as Ptr)
+    when (sp as HubBinSymbol).name != 0 as Ptr:
+        json_write_quoted(out, (sp as HubBinSymbol).name)
+    else:
+        hub_slice_puts(out, "\"\"" as Ptr)
+    hub_slice_puts(out, ",\"value\":" as Ptr)
+    binm_push_hex(out, (sp as HubBinSymbol).value)
+    hub_slice_puts(out, ",\"size\":" as Ptr)
+    mcp_push_i64(out, (sp as HubBinSymbol).size as I64)
+    hub_slice_puts(out, ",\"bind\":" as Ptr)
+    mcp_push_i32(out, (sp as HubBinSymbol).bind as I32)
+    hub_slice_puts(out, ",\"visibility\":" as Ptr)
+    mcp_push_i32(out, (sp as HubBinSymbol).visibility as I32)
+    hub_slice_puts(out, ",\"defined\":" as Ptr)
+    mcp_push_i32(out, (sp as HubBinSymbol).defined as I32)
+    hub_slice_puts(out, ",\"sym_kind\":" as Ptr)
+    mcp_push_i32(out, (sp as HubBinSymbol).kind as I32)
+    hub_slice_puts(out, ",\"shndx\":" as Ptr)
+    mcp_push_i32(out, (sp as HubBinSymbol).shndx as I32)
+    hub_slice_puts(out, "}" as Ptr)
+    return
+
+fn binm_imp_item(out: HubSlice, ip: Ptr) -> Void:
+    hub_slice_puts(out, "{\"kind\":\"import\",\"index\":" as Ptr)
+    mcp_push_i32(out, (ip as HubBinImport).index as I32)
+    hub_slice_puts(out, ",\"module\":" as Ptr)
+    when (ip as HubBinImport).module != 0 as Ptr:
+        json_write_quoted(out, (ip as HubBinImport).module)
+    else:
+        hub_slice_puts(out, "\"\"" as Ptr)
+    hub_slice_puts(out, ",\"name\":" as Ptr)
+    when (ip as HubBinImport).name != 0 as Ptr:
+        json_write_quoted(out, (ip as HubBinImport).name)
+    else:
+        hub_slice_puts(out, "\"\"" as Ptr)
+    hub_slice_puts(out, ",\"by_ordinal\":" as Ptr)
+    mcp_push_i32(out, (ip as HubBinImport).by_ordinal as I32)
+    hub_slice_puts(out, ",\"ordinal\":" as Ptr)
+    mcp_push_i32(out, (ip as HubBinImport).ordinal as I32)
+    hub_slice_puts(out, ",\"hint\":" as Ptr)
+    mcp_push_i32(out, (ip as HubBinImport).hint as I32)
+    hub_slice_puts(out, ",\"iat\":" as Ptr)
+    binm_push_hex(out, (ip as HubBinImport).iat)
+    hub_slice_puts(out, "}" as Ptr)
+    return
+
+fn binm_exp_item(out: HubSlice, ep: Ptr) -> Void:
+    hub_slice_puts(out, "{\"kind\":\"export\",\"index\":" as Ptr)
+    mcp_push_i32(out, (ep as HubBinExport).index as I32)
+    hub_slice_puts(out, ",\"name\":" as Ptr)
+    when (ep as HubBinExport).name != 0 as Ptr:
+        json_write_quoted(out, (ep as HubBinExport).name)
+    else:
+        hub_slice_puts(out, "\"\"" as Ptr)
+    hub_slice_puts(out, ",\"ordinal\":" as Ptr)
+    mcp_push_i32(out, (ep as HubBinExport).ordinal as I32)
+    hub_slice_puts(out, ",\"rva\":" as Ptr)
+    binm_push_hex(out, (ep as HubBinExport).rva)
+    hub_slice_puts(out, ",\"forwarder\":" as Ptr)
+    when (ep as HubBinExport).forwarder != 0 as Ptr:
+        json_write_quoted(out, (ep as HubBinExport).forwarder)
+    else:
+        hub_slice_puts(out, "null" as Ptr)
+    hub_slice_puts(out, "}" as Ptr)
+    return
+
+fn binm_dep_item(out: HubSlice, dp: Ptr) -> Void:
+    hub_slice_puts(out, "{\"kind\":\"dep\",\"index\":" as Ptr)
+    mcp_push_i32(out, (dp as HubBinDep).index as I32)
+    hub_slice_puts(out, ",\"name\":" as Ptr)
+    when (dp as HubBinDep).name != 0 as Ptr:
+        json_write_quoted(out, (dp as HubBinDep).name)
+    else:
+        hub_slice_puts(out, "\"\"" as Ptr)
+    hub_slice_puts(out, ",\"dep_kind\":" as Ptr)
+    mcp_push_i32(out, (dp as HubBinDep).kind as I32)
+    hub_slice_puts(out, "}" as Ptr)
+    return
+
+fn binm_tool_symbols(s: HubSlice, a: Ptr, idh: U64, ah: U64) -> Ptr:
+    let path: Ptr = hub_ir_map_text(a, ah, "path" as Ptr)
+    let b: Ptr = binm_load(path)
+    when b == 0 as Ptr:
+        return mcp_tool_err_json(s, a, idh, "symbols: cannot read or parse path" as Ptr)
+    let v: HubBinary = *(b as *HubBinary)
+    let kind: Ptr = hub_ir_map_text(a, ah, "kind" as Ptr)
+    let filt: Ptr = hub_ir_map_text(a, ah, "filter" as Ptr)
+    let lim: I32 = hub_ir_map_int(a, ah, "limit" as Ptr, BINM_DEF_LIMIT)
+    when lim <= 0:
+        lim = BINM_DEF_LIMIT
+    let do_sym: I32 = 1
+    let do_imp: I32 = 1
+    let do_exp: I32 = 1
+    let do_dep: I32 = 1
+    when kind != 0 as Ptr:
+        do_sym = 0
+        do_imp = 0
+        do_exp = 0
+        do_dep = 0
+        when hub_str_eq(kind, "symbol" as Ptr) == true: do_sym = 1
+        when hub_str_eq(kind, "import" as Ptr) == true: do_imp = 1
+        when hub_str_eq(kind, "export" as Ptr) == true: do_exp = 1
+        when hub_str_eq(kind, "dep" as Ptr) == true: do_dep = 1
+    let out: HubSlice = slice_create(1, 1024)
+    hub_slice_puts(out, "{\"ok\":true,\"items\":[" as Ptr)
+    let w: I32 = 0
+    let i: I32 = 0
+    loop:
+        when i >= v.symbols.len as I32 || w >= lim:
+            break
+        let sp: Ptr = bin_slice_ptr(v.symbols, i)
+        when do_sym != 0 && sp != 0 as Ptr && binm_has((sp as HubBinSymbol).name, filt):
+            when w > 0:
+                hub_slice_puts(out, "," as Ptr)
+            binm_sym_item(out, "symbol" as Ptr, sp)
+            w = w + 1
+        i = i + 1
+    i = 0
+    loop:
+        when i >= v.imports.len as I32 || w >= lim:
+            break
+        let ip: Ptr = bin_slice_ptr(v.imports, i)
+        when do_imp != 0 && ip != 0 as Ptr && binm_has((ip as HubBinImport).name, filt):
+            when w > 0:
+                hub_slice_puts(out, "," as Ptr)
+            binm_imp_item(out, ip)
+            w = w + 1
+        i = i + 1
+    i = 0
+    loop:
+        when i >= v.exports.len as I32 || w >= lim:
+            break
+        let ep: Ptr = bin_slice_ptr(v.exports, i)
+        when do_exp != 0 && ep != 0 as Ptr && binm_has((ep as HubBinExport).name, filt):
+            when w > 0:
+                hub_slice_puts(out, "," as Ptr)
+            binm_exp_item(out, ep)
+            w = w + 1
+        i = i + 1
+    i = 0
+    loop:
+        when i >= v.deps.len as I32 || w >= lim:
+            break
+        let dp: Ptr = bin_slice_ptr(v.deps, i)
+        when do_dep != 0 && dp != 0 as Ptr && binm_has((dp as HubBinDep).name, filt):
+            when w > 0:
+                hub_slice_puts(out, "," as Ptr)
+            binm_dep_item(out, dp)
+            w = w + 1
+        i = i + 1
+    hub_slice_puts(out, "],\"count\":" as Ptr)
+    mcp_push_i32(out, w)
+    hub_slice_puts(out, "}" as Ptr)
+    slice_wbyte(out, 0)
+    let ov: HubSlice = out
+    let r: Ptr = mcp_tool_text(s, a, idh, ov.data, 0)
+    slice_free(out)
+    hub_binary_free(b)
+    return r
+
+fn binm_tool_deps(s: HubSlice, a: Ptr, idh: U64, ah: U64) -> Ptr:
+    let path: Ptr = hub_ir_map_text(a, ah, "path" as Ptr)
+    let b: Ptr = binm_load(path)
+    when b == 0 as Ptr:
+        return mcp_tool_err_json(s, a, idh, "deps: cannot read or parse path" as Ptr)
+    let v: HubBinary = *(b as *HubBinary)
+    let out: HubSlice = slice_create(1, 1024)
+    hub_slice_puts(out, "{\"ok\":true,\"deps\":[" as Ptr)
+    let i: I32 = 0
+    let w: I32 = 0
+    loop:
+        when i >= v.deps.len as I32:
+            break
+        let dp: Ptr = bin_slice_ptr(v.deps, i)
+        when dp != 0 as Ptr:
+            when w > 0:
+                hub_slice_puts(out, "," as Ptr)
+            binm_dep_item(out, dp)
+            w = w + 1
+        i = i + 1
+    hub_slice_puts(out, "],\"modules\":[" as Ptr)
+    let j: I32 = 0
+    let m: I32 = 0
+    loop:
+        when j >= v.imports.len as I32:
+            break
+        let ip: Ptr = bin_slice_ptr(v.imports, j)
+        when ip != 0 as Ptr && (ip as HubBinImport).module != 0 as Ptr:
+            when m > 0:
+                hub_slice_puts(out, "," as Ptr)
+            json_write_quoted(out, (ip as HubBinImport).module)
+            m = m + 1
+        j = j + 1
+    hub_slice_puts(out, "]}" as Ptr)
+    slice_wbyte(out, 0)
+    let ov: HubSlice = out
+    let r: Ptr = mcp_tool_text(s, a, idh, ov.data, 0)
+    slice_free(out)
+    hub_binary_free(b)
+    return r
+
+fn binm_call_tool(s: HubSlice, a: Ptr, idh: U64, root: U64) -> Ptr:
+    let nm: Ptr = mcp_tool_name(a, root)
+    let ah: U64 = mcp_tool_args(a, root)
+    when nm == 0 as Ptr:
+        return mcp_err(s, a, idh, 0 - 32602, "missing params or tool name" as Ptr)
+    BINM_LOG_TOOL = nm
+    when hub_str_eq(nm, "help" as Ptr) == true:
+        return binm_tool_help(s, a, idh, ah)
+    when hub_str_eq(nm, "info" as Ptr) == true:
+        return binm_tool_info(s, a, idh, ah)
+    when hub_str_eq(nm, "sections" as Ptr) == true:
+        return binm_tool_sections(s, a, idh, ah)
+    when hub_str_eq(nm, "symbols" as Ptr) == true:
+        return binm_tool_symbols(s, a, idh, ah)
+    when hub_str_eq(nm, "deps" as Ptr) == true:
+        return binm_tool_deps(s, a, idh, ah)
+    return mcp_err(s, a, idh, 0 - 32602, "unknown tool" as Ptr)
+
+fn binm_handle(line: Ptr) -> Ptr:
+    let t0: I64 = hub_time_now()
+    BINM_LOG_TOOL = 0 as Ptr
+    let s: HubSlice = slice_create(1, 1024)
+    when line == 0 as Ptr || hub_strlen(line) == 0:
+        slice_free(s)
+        return 0 as Ptr
+    let m: Ptr = json_decode(line, hub_strlen(line))
+    when m == 0 as Ptr:
+        hub_slice_puts(s, "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"parse error\"}}" as Ptr)
+        return hub_slice_finish(s)
+    let ar: Ptr = ir_model_arena(m)
+    let rt: U64 = ir_model_root(m)
+    let idh: U64 = ir_map_find(ar, rt, "id" as Ptr)
+    let notify: I32 = 0
+    when idh == 0 as U64:
+        notify = 1
+    let mh: U64 = ir_map_find(ar, rt, "method" as Ptr)
+    let out: Ptr = 0 as Ptr
+    when mh != 0 as U64 && ir_kind(ar, mh) == IR_KIND_TEXT:
+        let meth: Ptr = ir_text_of(ar, mh)
+        when hub_str_eq(meth, "initialize" as Ptr) == true:
+            out = mcp_result(s, ar, idh, BINM_INIT_JSON as Ptr)
+        else when hub_str_eq(meth, "tools/list" as Ptr) == true:
+            out = mcp_result(s, ar, idh, BINM_TOOLS_JSON as Ptr)
+        else when hub_str_eq(meth, "tools/call" as Ptr) == true:
+            out = binm_call_tool(s, ar, idh, rt)
+        else when hub_str_eq(meth, "ping" as Ptr) == true:
+            out = mcp_result(s, ar, idh, "{}" as Ptr)
+        else when hub_str_eq(meth, "resources/list" as Ptr) == true:
+            out = mcp_result(s, ar, idh, BINM_RES_LIST as Ptr)
+        else when hub_str_eq(meth, "resources/read" as Ptr) == true:
+            out = binm_read_resource(s, ar, idh, rt)
+        else when hub_str_eq(meth, "prompts/list" as Ptr) == true:
+            out = mcp_result(s, ar, idh, BINM_PROMPTS_LIST as Ptr)
+        else when hub_str_eq(meth, "prompts/get" as Ptr) == true:
+            out = binm_get_prompt(s, ar, idh, rt)
+        else:
+            when idh != 0 as U64:
+                out = mcp_err(s, ar, idh, 0 - 32601, "method not found" as Ptr)
+    else:
+        out = mcp_err(s, ar, idh, 0 - 32600, "invalid request" as Ptr)
+    when notify != 0:
+        when out != 0 as Ptr:
+            ptr_free(out)
+        out = 0 as Ptr
+    when BINM_LOG != 0:
+        let meth2: Ptr = "-" as Ptr
+        when mh != 0 as U64 && ir_kind(ar, mh) == IR_KIND_TEXT:
+            meth2 = ir_text_of(ar, mh)
+        let tool2: Ptr = BINM_LOG_TOOL
+        when tool2 == 0 as Ptr:
+            tool2 = "-" as Ptr
+        hub_fprintf(hub_stderr(), "binmcp method=%s tool=%s ms=%lld\n" as Ptr, meth2, tool2, hub_time_now() - t0)
+        hub_fflush(hub_stderr())
+    ir_model_free(m)
+    ptr_free(m)
+    return out
+
+const BINM_INIT_JSON = "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{},\"resources\":{},\"prompts\":{}},\"serverInfo\":{\"name\":\"binmcp\",\"version\":\"0.1.0\",\"websiteUrl\":\"https://gitee.com/h3bing/bshubit\"},\"instructions\":\"binmcp (https://gitee.com/h3bing/bshubit) is a read-only ELF/PE/Mach-O structure inspector for LLM workbenches. Call help first. info gives container/platform/dependency/symbol counts; sections lists section headers; symbols filters symbols/imports/exports/deps; deps gives ELF dynamic dependencies and PE import modules. It never executes or loads the file.\"}"
+
+const BINM_TOOLS_JSON = "{\"tools\":[{\"name\":\"help\",\"description\":\"Start here. binmcp manual and tool shapes.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"topic\":{\"type\":\"string\"}}}},{\"name\":\"info\",\"description\":\"Inspect a binary: format/bits/endian/kind/machine/entry/image base/counts plus build-id/comment/PDB and the SFX self-extracting trailer (desc/entry/payload). Read-only.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}},{\"name\":\"sections\",\"description\":\"List section headers (name/type/flags/addr/offset/size/mem_size/align/link/info). path required; limit default 200; filter is a case-sensitive substring of the section name.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"},\"filter\":{\"type\":\"string\"}},\"required\":[\"path\"]}},{\"name\":\"symbols\",\"description\":\"List symbols, imports, exports or ELF dynamic dependencies. kind=all|symbol|import|export|dep; filter is a case-sensitive substring of the name; limit default 200.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"kind\":{\"type\":\"string\"},\"filter\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"}},\"required\":[\"path\"]}},{\"name\":\"deps\",\"description\":\"Return ELF dynamic dependencies (DT_NEEDED/SONAME/RPATH/RUNPATH) and PE import module names. path required.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}}]}"
+
+const BINM_RES_LIST = "{\"resources\":[{\"uri\":\"binmcp://help\",\"name\":\"binmcp manual\",\"mimeType\":\"text/plain\"}]}"
+const BINM_PROMPTS_LIST = "{\"prompts\":[{\"name\":\"binary_review\",\"description\":\"Review a binary structure with binmcp\",\"arguments\":[{\"name\":\"question\",\"description\":\"what to check\",\"required\":true}]}]}"
+
+fn binm_read_resource(s: HubSlice, a: Ptr, idh: U64, root: U64) -> Ptr:
+    let ph: U64 = ir_map_find(a, root, "params" as Ptr)
+    when ph == 0 as U64:
+        return mcp_err(s, a, idh, 0 - 32602, "missing params" as Ptr)
+    let uh: U64 = ir_map_find(a, ph, "uri" as Ptr)
+    when uh == 0 as U64 || ir_kind(a, uh) != IR_KIND_TEXT:
+        return mcp_err(s, a, idh, 0 - 32602, "missing uri" as Ptr)
+    let uri: Ptr = ir_text_of(a, uh)
+    when hub_str_eq(uri, "binmcp://help" as Ptr) != true:
+        return mcp_err(s, a, idh, 0 - 32602, "unknown resource uri" as Ptr)
+    let tmp: HubSlice = slice_create(1, 512)
+    mcp_help_line(tmp, "binmcp: help / info / sections / symbols / deps; read-only ELF/PE/Mach-O inspector." as Ptr)
+    slice_wbyte(tmp, 0)
+    let tv: HubSlice = tmp
+    let r: Ptr = mcp_resource_text(s, a, idh, uri, tv.data)
+    slice_free(tmp)
+    return r
+
+fn binm_get_prompt(s: HubSlice, a: Ptr, idh: U64, root: U64) -> Ptr:
+    let ph: U64 = ir_map_find(a, root, "params" as Ptr)
+    when ph == 0 as U64:
+        return mcp_err(s, a, idh, 0 - 32602, "missing params" as Ptr)
+    let nh: U64 = ir_map_find(a, ph, "name" as Ptr)
+    when nh == 0 as U64 || ir_kind(a, nh) != IR_KIND_TEXT:
+        return mcp_err(s, a, idh, 0 - 32602, "missing prompt name" as Ptr)
+    when hub_str_eq(ir_text_of(a, nh), "binary_review" as Ptr) != true:
+        return mcp_err(s, a, idh, 0 - 32602, "unknown prompt" as Ptr)
+    let q: Ptr = "a binary file" as Ptr
+    let argh: U64 = ir_map_find(a, ph, "arguments" as Ptr)
+    when argh != 0 as U64:
+        let qh: U64 = ir_map_find(a, argh, "question" as Ptr)
+        when qh != 0 as U64 && ir_kind(a, qh) == IR_KIND_TEXT:
+            q = ir_text_of(a, qh)
+    let text: Ptr = hub_format("Review this with binmcp: %s. Call help, then info/sections/symbols/deps. Report format, dependencies, symbols and any PDB/build-id evidence from real receipts." as Ptr, q) as Ptr
+    let resp: HubSlice = slice_create(1, 512)
+    hub_slice_puts(resp, "{\"jsonrpc\":\"2.0\",\"id\":" as Ptr)
+    mcp_push_id(resp, a, idh)
+    hub_slice_puts(resp, ",\"result\":{\"description\":\"review a binary with binmcp\",\"messages\":[{\"role\":\"user\",\"content\":{\"type\":\"text\",\"text\":" as Ptr)
+    json_write_quoted(resp, text)
+    hub_slice_puts(resp, "}}]}}" as Ptr)
+    hub_free(text)
+    return hub_slice_finish(resp)

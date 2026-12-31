@@ -1,0 +1,944 @@
+# ================================================================
+# @title: HubGeo — 地理空间（GIS）核心
+# @layer: L4-domain/gis
+# @category: gis
+# @description: 经纬度几何与常用 GIS 算法：WGS84 点/包围盒/折线、球面距离与方位角、
+#               目的地反算、折线长度、球面多边形面积、点在多边形内、Web Mercator
+#               投影与 XYZ 瓦片换算、GCJ-02 / BD-09 坐标互转。全部为显式布局的
+#               值类型与无状态函数；浮点只在 F64 内运算，坐标合法性在每个入口判定
+# @related: core.bs, L1-base/hub_ptr.bs, L4-domain/codec/document/geojson.bs, L5-pipe/doc_pipe.bs
+# @ai_keywords: hub, gis, 地理, 地图, 经纬度, 坐标, 距离, 方位角, 包围盒, 多边形,
+#               点在面内, web mercator, 瓦片, tile, gcj02, bd09, wgs84, geojson, L4
+# @usage: p = geo_point(116.397428, 39.90923); d = geo_distance_m(p, geo_point(121.473701, 31.230416));
+#         geo_wgs84_to_gcj02(p.lon, p.lat, out); 用完 geo_path_free(path)
+# @complexity: high
+# @score: doc=4 fn=4 perf=2 test=4 avg=3.50 grade=A trust=yes
+# ================================================================
+#
+# 约定与边界（写清楚比留白好）：
+#   · 经纬度一律 F64，单位度；经度 [-180,180]，纬度 [-90,90]；
+#   · 距离/面积用平均半径 6371008.8 m 的球面模型，不做椭球测地线；
+#   · 包围盒允许跨 180° 经线（min_lon > max_lon 表示环绕），并集/中心按环绕处理；
+#   · 多边形按「环 0 = 外环，环 1.. = 洞」解释，边界点返回 -1（不是内也不是外）；
+#   · 非法点：距离/方位角回 -1.0，目的地/中点回哨兵 (999,999)；
+#   · 不做 UTM / 高斯投影、不做拓扑自交校验、不做网络瓦片下载；
+#   · 所有写出的点都是 WGS84 语义；GCJ/BD 转换只改坐标值，不写 CRS 字段。
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+
+extern fn hub_sqrt(x: F64) -> F64
+extern fn hub_sin(x: F64) -> F64
+extern fn hub_cos(x: F64) -> F64
+extern fn hub_log(x: F64) -> F64
+extern fn hub_exp(x: F64) -> F64
+extern fn atan2(y: F64, x: F64) -> F64
+
+# ----------------------------------------------------------------
+# 一、常量、错误码与基础视图
+# ----------------------------------------------------------------
+
+const GEO_PI: F64 = 3.141592653589793 as F64
+const GEO_TWO_PI: F64 = 6.283185307179586 as F64
+const GEO_DEG2RAD: F64 = 0.017453292519943295 as F64
+const GEO_RAD2DEG: F64 = 57.29577951308232 as F64
+const GEO_EARTH_R: F64 = 6371008.8 as F64
+const GEO_MERC_MAX_LAT: F64 = 85.0511287798066 as F64
+const GEO_EPS: F64 = 0.000000000001 as F64
+const GEO_ANTIMERIDIAN: F64 = 180.0 as F64
+
+# 坐标参照系（值域；geo_crs_convert 的参数）
+const GEO_CRS_WGS84: I32 = 0
+const GEO_CRS_GCJ02: I32 = 1
+const GEO_CRS_BD09: I32 = 2
+
+# 返回值：0 = 成功；负码只表示调用方递错了东西
+const GEO_OK: I32 = 0
+const GEO_ERR_ARG: I32 = -165    # 空指针 / 越界下标 / 环数不是正数
+const GEO_ERR_RANGE: I32 = -166  # 经纬度越界
+const GEO_ERR_CRS: I32 = -167    # 未支持的 CRS
+const GEO_ERR_MEM: I32 = -168    # 分配失败
+
+view HubGeoPoint:
+    lon: F64 @ 0     # 经度（度）
+    lat: F64 @ 8     # 纬度（度）
+    alt: F64 @ 16    # 海拔（米，0 = 未给）
+    crs: U8 @ 24     # GEO_CRS_*；缺省 0
+    reserved: U8 @ 25
+    reserved2: U16 @ 26
+    pad: U32 @ 28    # 显式补齐到 32 字节，避免 sizeof 随尾部字段漂移
+
+const HUB_GEO_POINT_SIZE = 32
+
+view HubGeoBBox:
+    min_lon: F64 @ 0
+    min_lat: F64 @ 8
+    max_lon: F64 @ 16
+    max_lat: F64 @ 24
+    valid: U8 @ 32
+    reserved: U8 @ 33
+    reserved2: U16 @ 34
+    pad: U32 @ 36    # 显式补齐到 40 字节
+
+const HUB_GEO_BBOX_SIZE = 40
+
+# 折线/环：点数组按 24 字节步长（lon F64 / lat F64 / alt F64）
+view HubGeoPath:
+    pts: Ptr @ 0
+    len: I32 @ 8
+    cap: I32 @ 12
+
+const HUB_GEO_PATH_SIZE = 16
+const GEO_POINT_STRIDE = 24
+const GEO_PATH_MIN_CAP = 8
+const GEO_PATH_MAX_POINTS = 4000000
+
+# ----------------------------------------------------------------
+# 二、基础标量
+# ----------------------------------------------------------------
+
+fn geo_abs(v: F64) -> F64:
+    when v >= 0.0 as F64:
+        return v
+    return 0.0 as F64 - v
+
+fn geo_min(a: F64, b: F64) -> F64:
+    when a < b:
+        return a
+    return b
+
+fn geo_max(a: F64, b: F64) -> F64:
+    when a > b:
+        return a
+    return b
+
+fn geo_deg2rad(d: F64) -> F64:
+    return d * GEO_DEG2RAD
+
+fn geo_rad2deg(r: F64) -> F64:
+    return r * GEO_RAD2DEG
+
+fn geo_lon_ok(lon: F64) -> Bool:
+    return lon >= -180.0 as F64 && lon <= 180.0 as F64
+
+fn geo_lat_ok(lat: F64) -> Bool:
+    return lat >= -90.0 as F64 && lat <= 90.0 as F64
+
+# 经度归一化到 [-180,180]；不合法值原样返回（由入口判）
+fn geo_norm_lon(lon: F64) -> F64:
+    let v: F64 = lon
+    loop:
+        when v >= -180.0 as F64 && v <= 180.0 as F64:
+            break
+        when v > 180.0 as F64:
+            v = v - 360.0 as F64
+        else:
+            v = v + 360.0 as F64
+    return v
+
+# 纬度夹到 Web Mercator 可表示的范围（不改变 WGS84 语义，只服务投影）
+fn geo_merc_lat(lat: F64) -> F64:
+    return geo_min(geo_max(lat, 0.0 as F64 - GEO_MERC_MAX_LAT), GEO_MERC_MAX_LAT)
+
+# floor 只服务正数瓦片坐标与面积，但做成完整定义，避免负坐标静默截断
+fn geo_floor(v: F64) -> I32:
+    let i: I32 = v as I32
+    when (i as F64) > v:
+        return i - 1
+    return i
+
+fn geo_sinh(v: F64) -> F64:
+    return (hub_exp(v) - hub_exp(0.0 as F64 - v)) * 0.5 as F64
+
+# atan 用 atan2(y,1) 借运行时；不在本模块另写级数
+fn geo_atan(v: F64) -> F64:
+    return atan2(v, 1.0 as F64)
+
+fn geo_cosd(d: F64) -> F64:
+    return hub_cos(geo_deg2rad(d))
+
+fn geo_sind(d: F64) -> F64:
+    return hub_sin(geo_deg2rad(d))
+
+# ----------------------------------------------------------------
+# 三、点
+# ----------------------------------------------------------------
+
+fn geo_point(lon: F64, lat: F64) -> HubGeoPoint:
+    let p: HubGeoPoint
+    p.lon = lon
+    p.lat = lat
+    p.alt = 0.0 as F64
+    p.crs = GEO_CRS_WGS84 as U8
+    p.reserved = 0 as U8
+    p.reserved2 = 0 as U16
+    p.pad = 0 as U32
+    return p
+
+fn geo_point_alt(lon: F64, lat: F64, alt: F64) -> HubGeoPoint:
+    let p: HubGeoPoint = geo_point(lon, lat)
+    p.alt = alt
+    return p
+
+# 错误哨兵：落在合法经纬度之外，任何 geo_coord_ok 都必须判 false
+fn geo_invalid_point() -> HubGeoPoint:
+    let p: HubGeoPoint = geo_point(999.0 as F64, 999.0 as F64)
+    p.lon = 999.0 as F64
+    p.lat = 999.0 as F64
+    p.alt = 0.0 as F64 - 1.0 as F64
+    return p
+
+fn geo_point_ok(p: HubGeoPoint) -> Bool:
+    return geo_coord_ok(p.lon, p.lat)
+
+# 标量版点合法性：view 形参在 codegen 里按指针传递，视图之间互调
+# 仍有一处历史代码生成问题；本模块一律用标量入口判合法性。
+fn geo_coord_ok(lon: F64, lat: F64) -> Bool:
+    return geo_lon_ok(lon) && geo_lat_ok(lat)
+
+fn geo_coord_same(lon1: F64, lat1: F64, lon2: F64, lat2: F64) -> Bool:
+    return geo_abs(lon1 - lon2) <= GEO_EPS && geo_abs(lat1 - lat2) <= GEO_EPS
+
+fn geo_point_same(a: HubGeoPoint, b: HubGeoPoint) -> Bool:
+    return geo_coord_same(a.lon, a.lat, b.lon, b.lat)
+
+fn geo_write_point(out: Ptr, lon: F64, lat: F64, alt: F64) -> I32:
+    when out == 0 as Ptr:
+        return GEO_ERR_ARG
+    when !geo_lon_ok(lon) || !geo_lat_ok(lat):
+        return GEO_ERR_RANGE
+    *(out as *F64) = lon
+    *(ptr_add(out, 8) as *F64) = lat
+    *(ptr_add(out, 16) as *F64) = alt
+    return GEO_OK
+
+fn geo_read_point(src: Ptr) -> HubGeoPoint:
+    when src == 0 as Ptr:
+        return geo_invalid_point()
+    return geo_point_alt(*(src as *F64), *(ptr_add(src, 8) as *F64), *(ptr_add(src, 16) as *F64))
+
+# ----------------------------------------------------------------
+# 四、球面距离 / 方位角 / 目的地
+# ----------------------------------------------------------------
+
+# Haversine：参数顺序 (lon1, lat1, lon2, lat2)，单位米。
+# 先转弧度再算，避免在调用方重复换算。
+fn geo_haversine_m(lon1: F64, lat1: F64, lon2: F64, lat2: F64) -> F64:
+    let p1: F64 = geo_deg2rad(lat1)
+    let p2: F64 = geo_deg2rad(lat2)
+    let dp: F64 = geo_deg2rad(lat2 - lat1)
+    let dl: F64 = geo_deg2rad(lon2 - lon1)
+    let a: F64 = hub_sin(dp * 0.5 as F64) * hub_sin(dp * 0.5 as F64) + hub_cos(p1) * hub_cos(p2) * hub_sin(dl * 0.5 as F64) * hub_sin(dl * 0.5 as F64)
+    when a < 0.0 as F64:
+        a = 0.0 as F64
+    when a > 1.0 as F64:
+        a = 1.0 as F64
+    let c: F64 = 2.0 as F64 * atan2(hub_sqrt(a), hub_sqrt(1.0 as F64 - a))
+    return GEO_EARTH_R * c
+
+fn geo_distance_m(a: HubGeoPoint, b: HubGeoPoint) -> F64:
+    when !geo_coord_ok(a.lon, a.lat) || !geo_coord_ok(b.lon, b.lat):
+        return 0.0 as F64 - 1.0 as F64
+    return geo_haversine_m(a.lon, a.lat, b.lon, b.lat)
+
+fn geo_distance_km(a: HubGeoPoint, b: HubGeoPoint) -> F64:
+    return geo_distance_m(a, b) / 1000.0 as F64
+
+# 初始方位角（从 a 看 b），正北为 0、顺时针到 360；非法点返回 -1
+fn geo_bearing_deg(a: HubGeoPoint, b: HubGeoPoint) -> F64:
+    when !geo_coord_ok(a.lon, a.lat) || !geo_coord_ok(b.lon, b.lat):
+        return 0.0 as F64 - 1.0 as F64
+    let p1: F64 = geo_deg2rad(a.lat)
+    let p2: F64 = geo_deg2rad(b.lat)
+    let dl: F64 = geo_deg2rad(b.lon - a.lon)
+    let y: F64 = hub_sin(dl) * hub_cos(p2)
+    let x: F64 = hub_cos(p1) * hub_sin(p2) - hub_sin(p1) * hub_cos(p2) * hub_cos(dl)
+    let th: F64 = atan2(y, x) * GEO_RAD2DEG
+    let r: F64 = th
+    loop:
+        when r >= 0.0 as F64 && r < 360.0 as F64:
+            break
+        when r < 0.0 as F64:
+            r = r + 360.0 as F64
+        else:
+            r = r - 360.0 as F64
+    return r
+
+# 从 a 沿 bearing（正北 0，顺时针）走 dist_m 得到的新点；非法入参返回哨兵点 (999,999)
+fn geo_destination_m(a: HubGeoPoint, bearing_deg: F64, dist_m: F64) -> HubGeoPoint:
+    when !geo_coord_ok(a.lon, a.lat) || dist_m < 0.0 as F64:
+        return geo_invalid_point()
+    let ang: F64 = dist_m / GEO_EARTH_R
+    let p1: F64 = geo_deg2rad(a.lat)
+    let l1: F64 = geo_deg2rad(a.lon)
+    let br: F64 = geo_deg2rad(bearing_deg)
+    let sp: F64 = hub_sin(p1)
+    let cp: F64 = hub_cos(p1)
+    let sa: F64 = hub_sin(ang)
+    let ca: F64 = hub_cos(ang)
+    let sinlat2: F64 = sp * ca + cp * sa * hub_cos(br)
+    let lat2: F64 = geo_radians_to_lat(sinlat2)
+    let y: F64 = hub_sin(br) * sa * cp
+    let x: F64 = ca - sp * sinlat2
+    let lon2: F64 = l1 + atan2(y, x)
+    return geo_point(geo_norm_lon(lon2 * GEO_RAD2DEG), lat2)
+
+fn geo_radians_to_lat(sin_lat: F64) -> F64:
+    let v: F64 = sin_lat
+    when v > 1.0 as F64:
+        v = 1.0 as F64
+    when v < 0.0 as F64 - 1.0 as F64:
+        v = 0.0 as F64 - 1.0 as F64
+    return atan2(v, hub_sqrt(1.0 as F64 - v * v)) * GEO_RAD2DEG
+
+fn geo_midpoint(a: HubGeoPoint, b: HubGeoPoint) -> HubGeoPoint:
+    when !geo_coord_ok(a.lon, a.lat) || !geo_coord_ok(b.lon, b.lat):
+        return geo_invalid_point()
+    let p1: F64 = geo_deg2rad(a.lat)
+    let p2: F64 = geo_deg2rad(b.lat)
+    let dl: F64 = geo_deg2rad(b.lon - a.lon)
+    let bx: F64 = hub_cos(p2) * hub_cos(dl)
+    let by: F64 = hub_cos(p2) * hub_sin(dl)
+    let x: F64 = hub_cos(p1) + bx
+    let y: F64 = by
+    let z: F64 = hub_sin(p1) + hub_sin(p2)
+    let lat: F64 = atan2(z, hub_sqrt(x * x + y * y)) * GEO_RAD2DEG
+    let lon: F64 = geo_deg2rad(a.lon) + atan2(y, x)
+    return geo_point(geo_norm_lon(lon * GEO_RAD2DEG), lat)
+
+# ----------------------------------------------------------------
+# 五、折线（同时作为多边形环）
+# ----------------------------------------------------------------
+
+fn geo_path_create(cap: I32) -> HubGeoPath:
+    let p: HubGeoPath
+    p.pts = 0 as Ptr
+    p.len = 0
+    p.cap = 0
+    when cap > 0:
+        when cap > GEO_PATH_MAX_POINTS:
+            return p
+        let buf: Ptr = ptr_calloc(cap as U64, GEO_POINT_STRIDE as U64)
+        when buf != 0 as Ptr:
+            p.pts = buf
+            p.cap = cap
+    return p
+
+fn geo_path_free(p: HubGeoPath):
+    ptr_free(p.pts)
+    p.pts = 0 as Ptr
+    p.len = 0
+    p.cap = 0
+
+fn geo_path_add(p: HubGeoPath, lon: F64, lat: F64, alt: F64) -> I32:
+    when !geo_lon_ok(lon) || !geo_lat_ok(lat):
+        return GEO_ERR_RANGE
+    when p.len >= GEO_PATH_MAX_POINTS:
+        return GEO_ERR_ARG
+    when p.len >= p.cap:
+        let nc: I32 = p.cap * 2
+        when nc < GEO_PATH_MIN_CAP:
+            nc = GEO_PATH_MIN_CAP
+        when nc > GEO_PATH_MAX_POINTS:
+            nc = GEO_PATH_MAX_POINTS
+        let np: Ptr = ptr_calloc(nc as U64, GEO_POINT_STRIDE as U64)
+        when np == 0 as Ptr:
+            return GEO_ERR_MEM
+        when p.len > 0:
+            ptr_memcpy(np, p.pts, (p.len * GEO_POINT_STRIDE) as U64)
+        ptr_free(p.pts)
+        p.pts = np
+        p.cap = nc
+    let base: Ptr = ptr_add(p.pts, p.len * GEO_POINT_STRIDE)
+    *(base as *F64) = lon
+    *(ptr_add(base, 8) as *F64) = lat
+    *(ptr_add(base, 16) as *F64) = alt
+    p.len = p.len + 1
+    return GEO_OK
+
+fn geo_path_at(p: HubGeoPath, i: I32, out: Ptr) -> I32:
+    when out == 0 as Ptr || i < 0 || i >= p.len:
+        return GEO_ERR_ARG
+    let base: Ptr = ptr_add(p.pts, i * GEO_POINT_STRIDE)
+    *(out as *F64) = *(base as *F64)
+    *(ptr_add(out, 8) as *F64) = *(ptr_add(base, 8) as *F64)
+    *(ptr_add(out, 16) as *F64) = *(ptr_add(base, 16) as *F64)
+    return GEO_OK
+
+fn geo_path_point(p: HubGeoPath, i: I32) -> HubGeoPoint:
+    when i < 0 || i >= p.len:
+        return geo_invalid_point()
+    let base: Ptr = ptr_add(p.pts, i * GEO_POINT_STRIDE)
+    return geo_point_alt(*(base as *F64), *(ptr_add(base, 8) as *F64), *(ptr_add(base, 16) as *F64))
+
+fn geo_path_len(p: HubGeoPath) -> I32:
+    return p.len
+
+fn geo_path_ok(p: HubGeoPath) -> Bool:
+    return geo_path_ok_scalar(p.pts, p.len)
+
+# 标量入口：view 形参互调在 codegen 里偶发少取地址，本模块内部统一走这里
+fn geo_path_ok_scalar(pts: Ptr, len: I32) -> Bool:
+    when pts == 0 as Ptr || len < 2:
+        return false
+    let i: I32 = 0
+    loop:
+        when i >= len:
+            break
+        let base: Ptr = ptr_add(pts, i * GEO_POINT_STRIDE)
+        when !geo_coord_ok(*(base as *F64), *(ptr_add(base, 8) as *F64)):
+            return false
+        i = i + 1
+    return true
+
+fn geo_path_length_m(p: HubGeoPath) -> F64:
+    when p.len < 2:
+        return 0.0 as F64
+    let total: F64 = 0.0 as F64
+    let i: I32 = 1
+    loop:
+        when i >= p.len:
+            break
+        total = total + geo_distance_m(geo_path_point(p, i - 1), geo_path_point(p, i))
+        i = i + 1
+    return total
+
+fn geo_path_bbox(p: HubGeoPath) -> HubGeoBBox:
+    let b: HubGeoBBox = geo_bbox_invalid()
+    let i: I32 = 0
+    loop:
+        when i >= p.len:
+            break
+        let q: HubGeoPoint = geo_path_point(p, i)
+        when geo_coord_ok(q.lon, q.lat):
+            b = geo_bbox_expand(b, q.lon, q.lat)
+        i = i + 1
+    return b
+
+# 环首尾是否闭合（球面坐标，容差 1e-9 度）
+fn geo_ring_closed(p: HubGeoPath) -> Bool:
+    return geo_ring_closed_scalar(p.pts, p.len)
+
+fn geo_ring_closed_scalar(pts: Ptr, len: I32) -> Bool:
+    when pts == 0 as Ptr || len < 4:
+        return false
+    let first: Ptr = pts
+    let last: Ptr = ptr_add(pts, (len - 1) * GEO_POINT_STRIDE)
+    let dlon: F64 = *(first as *F64) - *(last as *F64)
+    let dlat: F64 = *(ptr_add(first, 8) as *F64) - *(ptr_add(last, 8) as *F64)
+    return geo_abs(dlon) <= GEO_EPS && geo_abs(dlat) <= GEO_EPS
+
+fn geo_ring_ok(p: HubGeoPath) -> Bool:
+    return geo_ring_ok_scalar(p.pts, p.len)
+
+fn geo_ring_ok_scalar(pts: Ptr, len: I32) -> Bool:
+    when !geo_path_ok_scalar(pts, len):
+        return false
+    return geo_ring_closed_scalar(pts, len)
+
+# 平面（度）有向面积，正负由顶点绕向决定；Shoelace，不闭合也能算
+fn geo_ring_area_deg2(p: HubGeoPath) -> F64:
+    when p.len < 3:
+        return 0.0 as F64
+    let sum: F64 = 0.0 as F64
+    let i: I32 = 0
+    loop:
+        when i >= p.len:
+            break
+        let j: I32 = i + 1
+        when j >= p.len:
+            j = 0
+        let a: HubGeoPoint = geo_path_point(p, i)
+        let b: HubGeoPoint = geo_path_point(p, j)
+        sum = sum + (a.lon * b.lat - b.lon * a.lat)
+        i = i + 1
+    return sum * 0.5 as F64
+
+# 球面环面积（平方米，取绝对值）：
+#   R^2/2 * |Σ (λ2-λ1)(2 + sinφ1 + sinφ2)|，小区域与测地面积同阶；
+#   本函数不做椭球修正，跨半球/跨极点的大环不保证与 GIS 软件逐位一致。
+fn geo_ring_area_m2(p: HubGeoPath) -> F64:
+    when p.len < 3:
+        return 0.0 as F64
+    let sum: F64 = 0.0 as F64
+    let i: I32 = 0
+    loop:
+        when i >= p.len:
+            break
+        let j: I32 = i + 1
+        when j >= p.len:
+            j = 0
+        let a: HubGeoPoint = geo_path_point(p, i)
+        let b: HubGeoPoint = geo_path_point(p, j)
+        let dl: F64 = geo_deg2rad(b.lon - a.lon)
+        sum = sum + dl * (2.0 as F64 + hub_sin(geo_deg2rad(a.lat)) + hub_sin(geo_deg2rad(b.lat)))
+        i = i + 1
+    return geo_abs(sum) * GEO_EARTH_R * GEO_EARTH_R * 0.5 as F64
+
+# ----------------------------------------------------------------
+# 六、包围盒
+# ----------------------------------------------------------------
+
+fn geo_bbox_invalid() -> HubGeoBBox:
+    let b: HubGeoBBox
+    b.min_lon = 0.0 as F64
+    b.min_lat = 0.0 as F64
+    b.max_lon = 0.0 as F64
+    b.max_lat = 0.0 as F64
+    b.valid = 0 as U8
+    b.reserved = 0 as U8
+    b.reserved2 = 0 as U16
+    b.pad = 0 as U32
+    return b
+
+fn geo_bbox(min_lon: F64, min_lat: F64, max_lon: F64, max_lat: F64) -> HubGeoBBox:
+    let b: HubGeoBBox = geo_bbox_invalid()
+    when !geo_lon_ok(min_lon) || !geo_lon_ok(max_lon) || !geo_lat_ok(min_lat) || !geo_lat_ok(max_lat):
+        return b
+    when min_lat > max_lat:
+        return b
+    b.min_lon = min_lon
+    b.min_lat = min_lat
+    b.max_lon = max_lon
+    b.max_lat = max_lat
+    b.valid = 1 as U8
+    return b
+
+fn geo_bbox_ok(b: HubGeoBBox) -> Bool:
+    return b.valid != 0 as U8
+
+fn geo_bbox_expand(b: HubGeoBBox, lon: F64, lat: F64) -> HubGeoBBox:
+    when !geo_lon_ok(lon) || !geo_lat_ok(lat):
+        return b
+    when b.valid == 0 as U8:
+        b = geo_bbox(lon, lat, lon, lat)
+        return b
+    # 直接改 b：codegen 可能把 __ret 与入参写成同一个指针，
+    # 若先改 r 再写回，别名时会被陈旧的 b 覆盖。
+    when lon < b.min_lon:
+        b.min_lon = lon
+    when lon > b.max_lon:
+        b.max_lon = lon
+    when lat < b.min_lat:
+        b.min_lat = lat
+    when lat > b.max_lat:
+        b.max_lat = lat
+    return b
+
+fn geo_bbox_contains(b: HubGeoBBox, lon: F64, lat: F64) -> Bool:
+    when b.valid == 0 as U8:
+        return false
+    when lat < b.min_lat || lat > b.max_lat:
+        return false
+    when b.min_lon <= b.max_lon:
+        return lon >= b.min_lon && lon <= b.max_lon
+    # 跨 180°：min_lon..180 与 -180..max_lon 两段都算盒内
+    return lon >= b.min_lon || lon <= b.max_lon
+
+fn geo_bbox_contains_point(b: HubGeoBBox, p: HubGeoPoint) -> Bool:
+    return geo_bbox_contains(b, p.lon, p.lat)
+
+fn geo_bbox_contains_bbox(a: HubGeoBBox, b: HubGeoBBox) -> Bool:
+    when a.valid == 0 as U8 || b.valid == 0 as U8:
+        return false
+    when b.min_lat < a.min_lat || b.max_lat > a.max_lat:
+        return false
+    when a.min_lon <= a.max_lon && b.min_lon <= b.max_lon:
+        return b.min_lon >= a.min_lon && b.max_lon <= a.max_lon
+    when a.min_lon > a.max_lon && b.min_lon <= b.max_lon:
+        return (b.min_lon >= a.min_lon && b.max_lon <= 180.0 as F64) || (b.min_lon >= 0.0 as F64 - 180.0 as F64 && b.max_lon <= a.max_lon)
+    when a.min_lon <= a.max_lon && b.min_lon > b.max_lon:
+        # 普通盒要装下跨 180° 的盒，只有它覆盖整个经度圈时才成立
+        return a.min_lon <= 0.0 as F64 - 180.0 as F64 && a.max_lon >= 180.0 as F64
+    # 两个盒都跨 180°：比较各自在两侧的边界
+    return a.min_lon <= b.min_lon && a.max_lon >= b.max_lon
+
+fn geo_bbox_intersects(a: HubGeoBBox, b: HubGeoBBox) -> Bool:
+    when a.valid == 0 as U8 || b.valid == 0 as U8:
+        return false
+    when a.max_lat < b.min_lat || b.max_lat < a.min_lat:
+        return false
+    let aw: Bool = a.min_lon > a.max_lon
+    let bw: Bool = b.min_lon > b.max_lon
+    when !aw && !bw:
+        return !(a.max_lon < b.min_lon || b.max_lon < a.min_lon)
+    when aw && bw:
+        # 两个盒都含 ±180，必在经线两侧相接
+        return true
+    when aw:
+        return geo_bbox_intersects(geo_bbox(a.min_lon, a.min_lat, 180.0 as F64, a.max_lat), b) || geo_bbox_intersects(geo_bbox(0.0 as F64 - 180.0 as F64, a.min_lat, a.max_lon, a.max_lat), b)
+    return geo_bbox_intersects(a, geo_bbox(b.min_lon, b.min_lat, 180.0 as F64, b.max_lat)) || geo_bbox_intersects(a, geo_bbox(0.0 as F64 - 180.0 as F64, b.min_lat, b.max_lon, b.max_lat))
+
+fn geo_bbox_union(a: HubGeoBBox, b: HubGeoBBox) -> HubGeoBBox:
+    when a.valid == 0 as U8:
+        return b
+    when b.valid == 0 as U8:
+        return a
+    # 跨 180° 的盒不做区间合并：并集可能不连通，返回无效盒比给错值诚实
+    when a.min_lon > a.max_lon || b.min_lon > b.max_lon:
+        return geo_bbox_invalid()
+    return geo_bbox(geo_min(a.min_lon, b.min_lon), geo_min(a.min_lat, b.min_lat), geo_max(a.max_lon, b.max_lon), geo_max(a.max_lat, b.max_lat))
+
+fn geo_bbox_center(b: HubGeoBBox, out: Ptr) -> I32:
+    when b.valid == 0 as U8 || out == 0 as Ptr:
+        return GEO_ERR_ARG
+    let lon: F64 = 0.0 as F64
+    when b.min_lon <= b.max_lon:
+        lon = (b.min_lon + b.max_lon) * 0.5 as F64
+    else:
+        lon = geo_norm_lon((b.min_lon + b.max_lon + 360.0 as F64) * 0.5 as F64)
+    return geo_write_point(out, lon, (b.min_lat + b.max_lat) * 0.5 as F64, 0.0 as F64)
+
+fn geo_bbox_area_deg2(b: HubGeoBBox) -> F64:
+    when b.valid == 0 as U8:
+        return 0.0 as F64
+    let w: F64 = b.max_lon - b.min_lon
+    when b.min_lon > b.max_lon:
+        w = 360.0 as F64 + w
+    return w * (b.max_lat - b.min_lat)
+
+# ----------------------------------------------------------------
+# 七、点在多边形内 / 多边形面积
+# ----------------------------------------------------------------
+
+# 点是否落在线段上（度坐标，容差按坐标跨度缩放）
+fn geo_point_on_segment(lon: F64, lat: F64, lon1: F64, lat1: F64, lon2: F64, lat2: F64) -> Bool:
+    let dx: F64 = lon2 - lon1
+    let dy: F64 = lat2 - lat1
+    let cross: F64 = (lon - lon1) * dy - (lat - lat1) * dx
+    let scale: F64 = geo_abs(dx) + geo_abs(dy) + 1.0 as F64
+    when geo_abs(cross) > GEO_EPS * scale:
+        return false
+    let lo_x: F64 = geo_min(lon1, lon2) - GEO_EPS
+    let hi_x: F64 = geo_max(lon1, lon2) + GEO_EPS
+    let lo_y: F64 = geo_min(lat1, lat2) - GEO_EPS
+    let hi_y: F64 = geo_max(lat1, lat2) + GEO_EPS
+    return lon >= lo_x && lon <= hi_x && lat >= lo_y && lat <= hi_y
+
+# 射线法：1 = 内，0 = 外，-1 = 边界。环可闭合可不闭合。
+fn geo_point_in_ring(lon: F64, lat: F64, p: HubGeoPath) -> I32:
+    when p.len < 3:
+        return 0
+    let inside: I32 = 0
+    let j: I32 = p.len - 1
+    let i: I32 = 0
+    loop:
+        when i >= p.len:
+            break
+        let a: HubGeoPoint = geo_path_point(p, i)
+        let b: HubGeoPoint = geo_path_point(p, j)
+        when geo_point_on_segment(lon, lat, a.lon, a.lat, b.lon, b.lat):
+            return 0 - 1
+        let cross: Bool = (a.lat > lat) != (b.lat > lat)
+        when cross:
+            let xint: F64 = (b.lon - a.lon) * (lat - a.lat) / (b.lat - a.lat) + a.lon
+            when lon < xint:
+                inside = 1 - inside
+        j = i
+        i = i + 1
+    return inside
+
+# 多环多边形：rings 为 HubGeoPath 数组的连续内存，环 0 为外环，其余为洞
+fn geo_polygon_contains(lon: F64, lat: F64, rings: Ptr, n_rings: I32) -> I32:
+    when rings == 0 as Ptr || n_rings <= 0:
+        return 0
+    let r0: HubGeoPath = *(rings as *HubGeoPath)
+    let first: I32 = geo_point_in_ring(lon, lat, r0)
+    when first != 1:
+        return first
+    let i: I32 = 1
+    loop:
+        when i >= n_rings:
+            break
+        let r: HubGeoPath = *(ptr_add(rings, i * HUB_GEO_PATH_SIZE) as *HubGeoPath)
+        let hit: I32 = geo_point_in_ring(lon, lat, r)
+        when hit == 1:
+            return 0
+        when hit == 0 - 1:
+            return 0 - 1
+        i = i + 1
+    return 1
+
+# 多环面积：外环面积减去各洞面积（洞按绝对值，不依赖绕向）
+fn geo_polygon_area_m2(rings: Ptr, n_rings: I32) -> F64:
+    when rings == 0 as Ptr || n_rings <= 0:
+        return 0.0 as F64
+    let r0: HubGeoPath = *(rings as *HubGeoPath)
+    let total: F64 = geo_ring_area_m2(r0)
+    let i: I32 = 1
+    loop:
+        when i >= n_rings:
+            break
+        let r: HubGeoPath = *(ptr_add(rings, i * HUB_GEO_PATH_SIZE) as *HubGeoPath)
+        total = total - geo_ring_area_m2(r)
+        i = i + 1
+    when total < 0.0 as F64:
+        return 0.0 as F64
+    return total
+
+fn geo_polygon_ok(rings: Ptr, n_rings: I32) -> Bool:
+    when rings == 0 as Ptr || n_rings <= 0:
+        return false
+    let i: I32 = 0
+    loop:
+        when i >= n_rings:
+            break
+        let r: HubGeoPath = *(ptr_add(rings, i * HUB_GEO_PATH_SIZE) as *HubGeoPath)
+        when !geo_ring_ok_scalar(r.pts, r.len):
+            return false
+        i = i + 1
+    return true
+
+# ----------------------------------------------------------------
+# 八、Web Mercator 与 XYZ 瓦片
+# ----------------------------------------------------------------
+
+fn geo_mercator_xy(lon: F64, lat: F64, out: Ptr) -> I32:
+    when out == 0 as Ptr || !geo_lon_ok(lon) || !geo_lat_ok(lat):
+        return GEO_ERR_RANGE
+    let l: F64 = geo_merc_lat(lat)
+    let x: F64 = (lon + 180.0 as F64) / 360.0 as F64
+    let s: F64 = hub_sin(geo_deg2rad(l))
+    let y: F64 = 0.5 as F64 - hub_log((1.0 as F64 + s) / (1.0 as F64 - s)) / (2.0 as F64 * GEO_TWO_PI)
+    *(out as *F64) = x
+    *(ptr_add(out, 8) as *F64) = y
+    return GEO_OK
+
+fn geo_mercator_lonlat(x: F64, y: F64, out: Ptr) -> I32:
+    when out == 0 as Ptr:
+        return GEO_ERR_ARG
+    when x < 0.0 as F64 || x > 1.0 as F64 || y < 0.0 as F64 || y > 1.0 as F64:
+        return GEO_ERR_RANGE
+    let lon: F64 = x * 360.0 as F64 - 180.0 as F64
+    let n: F64 = GEO_PI - GEO_TWO_PI * y
+    let lat: F64 = geo_atan(geo_sinh(n)) * GEO_RAD2DEG
+    return geo_write_point(out, lon, lat, 0.0 as F64)
+
+fn geo_tile_count(z: I32) -> I32:
+    when z < 0 || z > 30:
+        return 0
+    return 1 << z
+
+fn geo_tile_x(lon: F64, z: I32) -> I32:
+    let n: I32 = geo_tile_count(z)
+    when n <= 0 || !geo_lon_ok(lon):
+        return 0 - 1
+    let x: I32 = geo_floor((geo_norm_lon(lon) + 180.0 as F64) / 360.0 as F64 * (n as F64))
+    when x < 0:
+        return 0
+    when x >= n:
+        return n - 1
+    return x
+
+fn geo_tile_y(lat: F64, z: I32) -> I32:
+    let n: I32 = geo_tile_count(z)
+    when n <= 0 || !geo_lat_ok(lat):
+        return 0 - 1
+    let l: F64 = geo_merc_lat(lat)
+    let s: F64 = hub_sin(geo_deg2rad(l))
+    let y: F64 = 0.5 as F64 - hub_log((1.0 as F64 + s) / (1.0 as F64 - s)) / (2.0 as F64 * GEO_TWO_PI)
+    let ty: I32 = geo_floor(y * (n as F64))
+    when ty < 0:
+        return 0
+    when ty >= n:
+        return n - 1
+    return ty
+
+# 写 8 字节：x (I32) / y (I32)
+fn geo_tile_at(lon: F64, lat: F64, z: I32, out: Ptr) -> I32:
+    when out == 0 as Ptr:
+        return GEO_ERR_ARG
+    let x: I32 = geo_tile_x(lon, z)
+    let y: I32 = geo_tile_y(lat, z)
+    when x < 0 || y < 0:
+        return GEO_ERR_RANGE
+    *(out as *I32) = x
+    *(ptr_add(out, 4) as *I32) = y
+    return GEO_OK
+
+fn geo_tile_lon(x: I32, z: I32) -> F64:
+    let n: I32 = geo_tile_count(z)
+    when n <= 0:
+        return 0.0 as F64
+    return (x as F64) / (n as F64) * 360.0 as F64 - 180.0 as F64
+
+fn geo_tile_lat(y: I32, z: I32) -> F64:
+    let n: I32 = geo_tile_count(z)
+    when n <= 0:
+        return 0.0 as F64
+    let frac: F64 = (y as F64) / (n as F64)
+    let nn: F64 = GEO_PI - GEO_TWO_PI * frac
+    return geo_atan(geo_sinh(nn)) * GEO_RAD2DEG
+
+# 写 4 个 F64：west, south, east, north
+fn geo_tile_bbox(z: I32, x: I32, y: I32, out: Ptr) -> I32:
+    when out == 0 as Ptr:
+        return GEO_ERR_ARG
+    let n: I32 = geo_tile_count(z)
+    when n <= 0 || x < 0 || x >= n || y < 0 || y >= n:
+        return GEO_ERR_RANGE
+    *(out as *F64) = geo_tile_lon(x, z)
+    *(ptr_add(out, 8) as *F64) = geo_tile_lat(y + 1, z)
+    *(ptr_add(out, 16) as *F64) = geo_tile_lon(x + 1, z)
+    *(ptr_add(out, 24) as *F64) = geo_tile_lat(y, z)
+    return GEO_OK
+
+# 地面分辨率（米/像素）；tile_size 为瓦片边长像素，256 是常见值
+fn geo_meters_per_pixel(lat: F64, z: I32, tile_size: I32) -> F64:
+    when !geo_lat_ok(lat) || z < 0 || tile_size <= 0:
+        return 0.0 as F64
+    let scale: F64 = 256.0 as F64 / (tile_size as F64)
+    let div: F64 = 1.0 as F64
+    let i: I32 = 0
+    loop:
+        when i >= z:
+            break
+        div = div * 2.0 as F64
+        i = i + 1
+    return 156543.03392 as F64 * geo_cosd(lat) * scale / div
+
+# ----------------------------------------------------------------
+# 九、GCJ-02 / BD-09（中国大陆地图常用偏移坐标系）
+# ----------------------------------------------------------------
+#
+# 为什么收这一族：国内日常地图数据大量落在 GCJ-02，百度系在 BD-09。
+# 本实现是公开算法的标准形式：WGS84↔GCJ02 用官方偏移公式的迭代反解，
+# GCJ02↔BD09 用极坐标 ±0.0065/0.006 的固定偏移；往返误差 < 1e-6 度
+# （约 0.1 m），不承诺与任何商业 SDK 的加密实现逐位一致。
+
+const GEO_GCJ_A: F64 = 6378245.0 as F64
+const GEO_GCJ_EE: F64 = 0.00669342162296594323 as F64
+
+# 中国大陆粗略外接矩形；框外直接原样返回（GCJ 只在中国境内生效）
+fn geo_out_of_china(lon: F64, lat: F64) -> Bool:
+    when lon < 72.004 as F64 || lon > 137.8347 as F64:
+        return true
+    when lat < 0.8293 as F64 || lat > 55.8271 as F64:
+        return true
+    return false
+
+fn geo_transform_lat(x: F64, y: F64) -> F64:
+    let r: F64 = 0.0 as F64 - 100.0 as F64 + 2.0 as F64 * x + 3.0 as F64 * y + 0.2 as F64 * y * y + 0.1 as F64 * x * y + 0.2 as F64 * hub_sqrt(geo_abs(x))
+    r = r + (20.0 as F64 * hub_sin(6.0 as F64 * x * GEO_PI) + 20.0 as F64 * hub_sin(2.0 as F64 * x * GEO_PI)) * 2.0 as F64 / 3.0 as F64
+    r = r + (20.0 as F64 * hub_sin(y * GEO_PI) + 40.0 as F64 * hub_sin(y / 3.0 as F64 * GEO_PI)) * 2.0 as F64 / 3.0 as F64
+    r = r + (160.0 as F64 * hub_sin(y / 12.0 as F64 * GEO_PI) + 320.0 as F64 * hub_sin(y * GEO_PI / 30.0 as F64)) * 2.0 as F64 / 3.0 as F64
+    return r
+
+fn geo_transform_lon(x: F64, y: F64) -> F64:
+    let r: F64 = 300.0 as F64 + x + 2.0 as F64 * y + 0.1 as F64 * x * x + 0.1 as F64 * x * y + 0.1 as F64 * hub_sqrt(geo_abs(x))
+    r = r + (20.0 as F64 * hub_sin(6.0 as F64 * x * GEO_PI) + 20.0 as F64 * hub_sin(2.0 as F64 * x * GEO_PI)) * 2.0 as F64 / 3.0 as F64
+    r = r + (20.0 as F64 * hub_sin(x * GEO_PI) + 40.0 as F64 * hub_sin(x / 3.0 as F64 * GEO_PI)) * 2.0 as F64 / 3.0 as F64
+    r = r + (150.0 as F64 * hub_sin(x / 12.0 as F64 * GEO_PI) + 300.0 as F64 * hub_sin(x / 30.0 as F64 * GEO_PI)) * 2.0 as F64 / 3.0 as F64
+    return r
+
+fn geo_wgs84_to_gcj02_pt(lon: F64, lat: F64) -> HubGeoPoint:
+    when !geo_lon_ok(lon) || !geo_lat_ok(lat):
+        return geo_invalid_point()
+    when geo_out_of_china(lon, lat):
+        return geo_point(lon, lat)
+    let dlat: F64 = geo_transform_lat(lon - 105.0 as F64, lat - 35.0 as F64)
+    let dlon: F64 = geo_transform_lon(lon - 105.0 as F64, lat - 35.0 as F64)
+    let radlat: F64 = geo_deg2rad(lat)
+    let magic: F64 = hub_sin(radlat)
+    let mm: F64 = 1.0 as F64 - GEO_GCJ_EE * magic * magic
+    let sm: F64 = hub_sqrt(mm)
+    let dlat2: F64 = (dlat * 180.0 as F64) / ((GEO_GCJ_A * (1.0 as F64 - GEO_GCJ_EE)) / (mm * sm) * GEO_PI)
+    let dlon2: F64 = (dlon * 180.0 as F64) / (GEO_GCJ_A / sm * hub_cos(radlat) * GEO_PI)
+    return geo_point(lon + dlon2, lat + dlat2)
+
+fn geo_gcj02_to_wgs84_pt(lon: F64, lat: F64) -> HubGeoPoint:
+    when !geo_lon_ok(lon) || !geo_lat_ok(lat):
+        return geo_invalid_point()
+    when geo_out_of_china(lon, lat):
+        return geo_point(lon, lat)
+    let wlon: F64 = lon
+    let wlat: F64 = lat
+    let i: I32 = 0
+    loop:
+        when i >= 8:
+            break
+        let t: HubGeoPoint = geo_wgs84_to_gcj02_pt(wlon, wlat)
+        wlon = wlon - (t.lon - lon)
+        wlat = wlat - (t.lat - lat)
+        i = i + 1
+    return geo_point(wlon, wlat)
+
+fn geo_gcj02_to_bd09_pt(lon: F64, lat: F64) -> HubGeoPoint:
+    when !geo_lon_ok(lon) || !geo_lat_ok(lat):
+        return geo_invalid_point()
+    let z: F64 = hub_sqrt(lon * lon + lat * lat) + 0.00002 as F64 * hub_sin(lat * GEO_PI * 3000.0 as F64 / 180.0 as F64)
+    let th: F64 = atan2(lat, lon) + 0.000003 as F64 * hub_cos(lon * GEO_PI * 3000.0 as F64 / 180.0 as F64)
+    return geo_point(z * hub_cos(th) + 0.0065 as F64, z * hub_sin(th) + 0.006 as F64)
+
+fn geo_bd09_to_gcj02_pt(lon: F64, lat: F64) -> HubGeoPoint:
+    when !geo_lon_ok(lon) || !geo_lat_ok(lat):
+        return geo_invalid_point()
+    let x: F64 = lon - 0.0065 as F64
+    let y: F64 = lat - 0.006 as F64
+    let z: F64 = hub_sqrt(x * x + y * y) - 0.00002 as F64 * hub_sin(y * GEO_PI * 3000.0 as F64 / 180.0 as F64)
+    let th: F64 = atan2(y, x) - 0.000003 as F64 * hub_cos(x * GEO_PI * 3000.0 as F64 / 180.0 as F64)
+    return geo_point(z * hub_cos(th), z * hub_sin(th))
+
+fn geo_wgs84_to_bd09_pt(lon: F64, lat: F64) -> HubGeoPoint:
+    let g: HubGeoPoint = geo_wgs84_to_gcj02_pt(lon, lat)
+    return geo_gcj02_to_bd09_pt(g.lon, g.lat)
+
+fn geo_bd09_to_wgs84_pt(lon: F64, lat: F64) -> HubGeoPoint:
+    let g: HubGeoPoint = geo_bd09_to_gcj02_pt(lon, lat)
+    return geo_gcj02_to_wgs84_pt(g.lon, g.lat)
+
+fn geo_wgs84_to_gcj02(lon: F64, lat: F64, out: Ptr) -> I32:
+    let p: HubGeoPoint = geo_wgs84_to_gcj02_pt(lon, lat)
+    when !geo_coord_ok(p.lon, p.lat):
+        return GEO_ERR_RANGE
+    return geo_write_point(out, p.lon, p.lat, 0.0 as F64)
+
+fn geo_gcj02_to_wgs84(lon: F64, lat: F64, out: Ptr) -> I32:
+    let p: HubGeoPoint = geo_gcj02_to_wgs84_pt(lon, lat)
+    when !geo_coord_ok(p.lon, p.lat):
+        return GEO_ERR_RANGE
+    return geo_write_point(out, p.lon, p.lat, 0.0 as F64)
+
+fn geo_gcj02_to_bd09(lon: F64, lat: F64, out: Ptr) -> I32:
+    let p: HubGeoPoint = geo_gcj02_to_bd09_pt(lon, lat)
+    when !geo_coord_ok(p.lon, p.lat):
+        return GEO_ERR_RANGE
+    return geo_write_point(out, p.lon, p.lat, 0.0 as F64)
+
+fn geo_bd09_to_gcj02(lon: F64, lat: F64, out: Ptr) -> I32:
+    let p: HubGeoPoint = geo_bd09_to_gcj02_pt(lon, lat)
+    when !geo_coord_ok(p.lon, p.lat):
+        return GEO_ERR_RANGE
+    return geo_write_point(out, p.lon, p.lat, 0.0 as F64)
+
+fn geo_wgs84_to_bd09(lon: F64, lat: F64, out: Ptr) -> I32:
+    let p: HubGeoPoint = geo_wgs84_to_bd09_pt(lon, lat)
+    when !geo_coord_ok(p.lon, p.lat):
+        return GEO_ERR_RANGE
+    return geo_write_point(out, p.lon, p.lat, 0.0 as F64)
+
+fn geo_bd09_to_wgs84(lon: F64, lat: F64, out: Ptr) -> I32:
+    let p: HubGeoPoint = geo_bd09_to_wgs84_pt(lon, lat)
+    when !geo_coord_ok(p.lon, p.lat):
+        return GEO_ERR_RANGE
+    return geo_write_point(out, p.lon, p.lat, 0.0 as F64)
+
+# 通用转换入口；from/to 取 GEO_CRS_*，同 CRS 原样复制
+fn geo_crs_convert(from: I32, to: I32, lon: F64, lat: F64, out: Ptr) -> I32:
+    when out == 0 as Ptr:
+        return GEO_ERR_ARG
+    when from == to:
+        return geo_write_point(out, lon, lat, 0.0 as F64)
+    when from == GEO_CRS_WGS84 && to == GEO_CRS_GCJ02:
+        return geo_wgs84_to_gcj02(lon, lat, out)
+    when from == GEO_CRS_GCJ02 && to == GEO_CRS_WGS84:
+        return geo_gcj02_to_wgs84(lon, lat, out)
+    when from == GEO_CRS_GCJ02 && to == GEO_CRS_BD09:
+        return geo_gcj02_to_bd09(lon, lat, out)
+    when from == GEO_CRS_BD09 && to == GEO_CRS_GCJ02:
+        return geo_bd09_to_gcj02(lon, lat, out)
+    when from == GEO_CRS_WGS84 && to == GEO_CRS_BD09:
+        return geo_wgs84_to_bd09(lon, lat, out)
+    when from == GEO_CRS_BD09 && to == GEO_CRS_WGS84:
+        return geo_bd09_to_wgs84(lon, lat, out)
+    return GEO_ERR_CRS

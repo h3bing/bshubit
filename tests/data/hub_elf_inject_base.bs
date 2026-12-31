@@ -48,6 +48,13 @@ const ELF_SHT_SYMTAB: U32   = 2
 const ELF_SHT_STRTAB: U32   = 3
 const ELF_SHT_NOBITS: U32   = 8
 const ELF_SHT_DYNSYM: U32   = 11
+const ELF_SHT_DYNAMIC: U32  = 6
+const ELF_SHT_NOTE: U32     = 7
+
+const ELF_DT_NEEDED: U64    = 1
+const ELF_DT_SONAME: U64    = 14
+const ELF_DT_RPATH: U64     = 15
+const ELF_DT_RUNPATH: U64   = 29
 
 const ELF_SHN_UNDEF: U32  = 0
 const ELF_SHN_XINDEX: U32 = 65535
@@ -203,6 +210,11 @@ fn elf_add_symbol(b: Ptr, data: Ptr, entry_off: I32, bits: U8, big: Bool, index:
     (o as HubBinSymbol).info = info
     (o as HubBinSymbol).other = other
     (o as HubBinSymbol).kind = (info & 15 as U8)
+    (o as HubBinSymbol).bind = ((info >> 4) & 15) as U8
+    (o as HubBinSymbol).visibility = (other & 3) as U8
+    (o as HubBinSymbol).defined = 0 as U8
+    when shndx != ELF_SHN_UNDEF:
+        (o as HubBinSymbol).defined = 1 as U8
     (o as HubBinSymbol).shndx = shndx
     (o as HubBinSymbol).index = index
     when hub_binary_add_symbol(b, o) < 0:
@@ -267,6 +279,153 @@ fn elf_add_symbol(b: Ptr, data: Ptr, entry_off: I32, bits: U8, big: Bool, index:
             ptr_free(exp)
             return HUB_BIN_ERR_MEM
         ptr_write_i32(exp_total, total2 + 1)
+    return HUB_BIN_OK
+
+# ----------------------------------------------------------------
+# 四·二、动态依赖 / note / .comment（细粒度读数）
+# ----------------------------------------------------------------
+
+fn bin_align4(v: U64) -> U64:
+    return (v + 3 as U64) & (0 as U64 - 4 as U64)
+
+# DT_NEEDED / SONAME / RPATH / RUNPATH → HubBinDep
+fn elf_parse_dynamic(b: Ptr, data: Ptr, n: I32, bits: U8, big: Bool, shnum: I32, shoff: U64, shentsize: U64) -> I32:
+    let i: I32 = 0
+    loop:
+        when i >= shnum:
+            break
+        let sec: Ptr = hub_binary_section_ptr(b, i)
+        when sec != 0 && (sec as HubBinSection).type == ELF_SHT_DYNAMIC:
+            let link: I32 = (sec as HubBinSection).link as I32
+            when link > 0 && link < shnum:
+                let strsec: Ptr = hub_binary_section_ptr(b, link)
+                when strsec != 0 && (strsec as HubBinSection).type == ELF_SHT_STRTAB:
+                    let so: I64 = (strsec as HubBinSection).offset as I64
+                    let ss: I64 = (strsec as HubBinSection).size as I64
+                    when so >= 0 && ss >= 0 && so + ss <= (n as I64):
+                        let base: Ptr = ptr_add(data, so as I32)
+                        let slen: I32 = ss as I32
+                        let need: U64 = 8 as U64
+                        when bits == HUB_BIN_BITS_64:
+                            need = 16 as U64
+                        let ent: U64 = (sec as HubBinSection).entsize
+                        when ent == 0 as U64:
+                            ent = need
+                        let sz: U64 = (sec as HubBinSection).size
+                        let doff: I64 = (sec as HubBinSection).offset as I64
+                        when ent >= need && doff >= 0 && (sz % ent) == 0 as U64 && doff + (sz as I64) <= (n as I64):
+                            let cnt: I32 = (sz / ent) as I32
+                            let q: I32 = 0
+                            loop:
+                                when q >= cnt:
+                                    break
+                                let eo: I32 = doff as I32 + q * (ent as I32)
+                                let tag: U64 = 0 as U64
+                                let val: U64 = 0 as U64
+                                when bits == HUB_BIN_BITS_64:
+                                    tag = bin_u64(data, eo, big)
+                                    val = bin_u64(data, eo + 8, big)
+                                else:
+                                    tag = bin_u32(data, eo, big) as U64
+                                    val = bin_u32(data, eo + 4, big) as U64
+                                let kind: U8 = 0 as U8
+                                when tag == ELF_DT_NEEDED:
+                                    kind = 1 as U8
+                                else when tag == ELF_DT_SONAME:
+                                    kind = 2 as U8
+                                else when tag == ELF_DT_RPATH:
+                                    kind = 3 as U8
+                                else when tag == ELF_DT_RUNPATH:
+                                    kind = 4 as U8
+                                when kind != 0 as U8:
+                                    let nm: Ptr = bin_str_at(base, slen, val as I32, BIN_MAX_NAME)
+                                    when nm != 0:
+                                        let d: Ptr = hub_bin_dep_new()
+                                        when d == 0:
+                                            ptr_free(nm)
+                                            return HUB_BIN_ERR_MEM
+                                        (d as HubBinDep).name = nm
+                                        (d as HubBinDep).kind = kind
+                                        (d as HubBinDep).index = q as U32
+                                        when hub_binary_add_dep(b, d) < 0:
+                                            ptr_free(nm)
+                                            ptr_free(d)
+                                            return HUB_BIN_ERR_MEM
+                                q = q + 1
+        i = i + 1
+    return HUB_BIN_OK
+
+# SHT_NOTE → HubBinNote；GNU build-id（type 3）顺带写 root.build_id
+fn elf_parse_notes(b: Ptr, data: Ptr, n: I32, shnum: I32) -> I32:
+    let i: I32 = 0
+    loop:
+        when i >= shnum:
+            break
+        let sec: Ptr = hub_binary_section_ptr(b, i)
+        when sec != 0 && (sec as HubBinSection).type == ELF_SHT_NOTE:
+            let off: I64 = (sec as HubBinSection).offset as I64
+            let size: I64 = (sec as HubBinSection).size as I64
+            when off >= 0 && size >= 0 && off + size <= (n as I64):
+                let pos: I64 = off
+                let end: I64 = off + size
+                let idx: U32 = 0 as U32
+                loop:
+                    when pos + 12 as I64 > end:
+                        break
+                    let p: I32 = pos as I32
+                    let namesz: U32 = bin_u32(data, p, false)
+                    let descsz: U32 = bin_u32(data, p + 4, false)
+                    let ntype: U32 = bin_u32(data, p + 8, false)
+                    let name_off: U64 = (pos + 12 as I64) as U64
+                    let desc_off: U64 = bin_align4(name_off + (namesz as U64))
+                    let next: U64 = bin_align4(desc_off + (descsz as U64))
+                    when next <= (pos as U64) || desc_off + (descsz as U64) > (end as U64):
+                        break
+                    let name: Ptr = bin_dup_range(data, n, name_off as I32, namesz as I32)
+                    let note: Ptr = hub_bin_note_new()
+                    when note == 0:
+                        when name != 0 as Ptr:
+                            ptr_free(name)
+                        return HUB_BIN_ERR_MEM
+                    (note as HubBinNote).name = name
+                    (note as HubBinNote).type = ntype
+                    (note as HubBinNote).desc_off = desc_off
+                    (note as HubBinNote).desc_size = descsz
+                    (note as HubBinNote).index = idx
+                    when hub_binary_add_note(b, note) < 0:
+                        when name != 0 as Ptr:
+                            ptr_free(name)
+                        ptr_free(note)
+                        return HUB_BIN_ERR_MEM
+                    when ntype == 3 as U32 && name != 0 as Ptr && hub_str_eq(name, "GNU" as Ptr) == true:
+                        when (b as HubBinary).build_id == 0 as Ptr:
+                            let hx: Ptr = bin_hex_dup(data, n, desc_off as I32, descsz as I32)
+                            when hx != 0 as Ptr:
+                                (b as HubBinary).build_id = hx
+                    pos = next as I64
+                    idx = idx + 1
+        i = i + 1
+    return HUB_BIN_OK
+
+# .comment 的第一个 NUL 结尾字符串（构建器/编译器版本）
+fn elf_parse_comment(b: Ptr, data: Ptr, n: I32, shnum: I32) -> I32:
+    let i: I32 = 0
+    loop:
+        when i >= shnum:
+            break
+        let sec: Ptr = hub_binary_section_ptr(b, i)
+        when sec != 0:
+            let nm: Ptr = (sec as HubBinSection).name
+            when nm != 0 && hub_str_eq(nm, ".comment" as Ptr) == true:
+                let off: I64 = (sec as HubBinSection).offset as I64
+                let size: I64 = (sec as HubBinSection).size as I64
+                when off >= 0 && size > 0 && off + size <= (n as I64):
+                    let s: Ptr = bin_dup_range(data, n, off as I32, size as I32)
+                    when s == 0:
+                        return HUB_BIN_ERR_MEM
+                    (b as HubBinary).comment = s
+                    return HUB_BIN_OK
+        i = i + 1
     return HUB_BIN_OK
 
 # ----------------------------------------------------------------
@@ -534,6 +693,19 @@ fn hub_elf_parse(data: Ptr, n: I32) -> Ptr:
             hub_binary_free(b)
             return elf_rej(HUB_BIN_ERR_MEM)
         j = j + 1
+
+    let drc: I32 = elf_parse_dynamic(b, data, n, bits, big, shnum, shoff, shentsize)
+    when drc != HUB_BIN_OK:
+        hub_binary_free(b)
+        return elf_rej(drc)
+    let nrc: I32 = elf_parse_notes(b, data, n, shnum)
+    when nrc != HUB_BIN_OK:
+        hub_binary_free(b)
+        return elf_rej(nrc)
+    let crc: I32 = elf_parse_comment(b, data, n, shnum)
+    when crc != HUB_BIN_OK:
+        hub_binary_free(b)
+        return elf_rej(crc)
 
     # 符号表：有 DYNSYM 时只从 DYNSYM 分类导入/导出；否则从 SYMTAB 分类
     let has_dynsym: Bool = false

@@ -94,6 +94,7 @@
 #   crypto_crosssign.sh      证书链「交叉签名止锚」（2026-11-27 加）：现场合成「链末=被老根签的根 R'、信任库=自签同名根 R」的链，钉住判据 4 第④形（同名同公钥止锚）通过，与同名异键 / 空信任库 / 错主机名三反例拒绝；并与 openssl verify 对账 〔上限 60 秒〕
 #   bslsp_features.sh        bslsp 能力（2026-12-10 加）：definition 使用点→声明点行列逐格、空白处必须 null；completion 顶层声明带 kind（fn=3 / let|const=6）、空文档必须空 items 〔上限 60 秒〕
 #   tls13_con_gate.sh        TLS 1.3 端到端（2026-12-11 加）：对 openssl s_server -tls1_3 真握手 + 应用数据；空信任锚 / 错主机名两负路必须 -9 〔上限 120 秒〕
+#   sfx_gate.sh              SFX 自解压往返（2026-12-30 加）：bshost 编内层程序→sfxpack 目录打 ZIP 追加 32B trailer→运行产物；必须解包/chdir/exec 内层、stdout/argv/退出码对上、资源落盘，裸 stub 必须拒（magic 不符）；机制见 docs/sfx.md 〔上限 120 秒〕
 #
 # ★这两道**共用**夹具单 `tests/diag_utf8_cases.sh`（档数由夹具单现算，全在临时目录里造、不入库）：
 #   `diag_utf8` 判**形状**（诊断文本自己可严格解码），`diag_bytesync` 判**差分**
@@ -360,6 +361,7 @@ GATES=(
   "crypto_crosssign.sh:交叉签名链止锚:60"
   "bslsp_features.sh:LSP 能力:60"
   "tls13_con_gate.sh:TLS 1.3 端到端:120"
+  "sfx_gate.sh:SFX 自解压往返:120"
 )
 # ★默认集的条数（§302）：**在这里**取，不是在 `--full` 追加之后 —— 下面那道逐道比对
 #   靠它区分「该在头部表里有一行」与「全语料那三道、本来不进表」。

@@ -460,6 +460,134 @@ fn pe_parse_coff_symbols(b: Ptr, data: Ptr, n: I32, psym: U32, nsym: U32) -> I32
     return HUB_BIN_OK
 
 # ----------------------------------------------------------------
+# 五·二、数据目录 / 资源 / 重定位 / debug（细粒度读数）
+# ----------------------------------------------------------------
+
+fn pe_parse_dirs(b: Ptr, data: Ptr, n: I32, dir_off: I32, ndir: I32) -> I32:
+    let i: I32 = 0
+    loop:
+        when i >= ndir:
+            break
+        let rva: U32 = bin_u32(data, dir_off + i * 8, false)
+        let sz: U32 = bin_u32(data, dir_off + i * 8 + 4, false)
+        let d: Ptr = hub_bin_dir_new()
+        when d == 0:
+            return HUB_BIN_ERR_MEM
+        (d as HubBinDir).index = i as U32
+        (d as HubBinDir).rva = rva
+        (d as HubBinDir).size = sz
+        (d as HubBinDir).file_off = 0xFFFFFFFF as U32
+        (d as HubBinDir).resolved = 0 as U8
+        when rva != 0 as U32:
+            let out: Ptr = ptr_calloc(1, 4 as U64)
+            when out != 0 as Ptr:
+                when pe_rva_to_off(b, rva, n, out) == 0:
+                    (d as HubBinDir).file_off = ptr_read_u32(out)
+                    (d as HubBinDir).resolved = 1 as U8
+                ptr_free(out)
+        when hub_binary_add_dir(b, d) < 0:
+            ptr_free(d)
+            return HUB_BIN_ERR_MEM
+        i = i + 1
+    return HUB_BIN_OK
+
+# 资源目录是树：叶节点（OffsetToData 不带高位的项）计一次。
+fn pe_count_resources(b: Ptr, data: Ptr, n: I32, base: U64, dir_rel: U32, depth: I32, total: Ptr) -> I32:
+    when depth > 12:
+        return HUB_BIN_ERR_LIMIT
+    let doff: U64 = base + (dir_rel as U64)
+    when doff + 16 as U64 > (n as U64):
+        return HUB_BIN_ERR_RANGE
+    let p: I32 = doff as I32
+    let named: I32 = bin_u16(data, p + 12, false) as I32
+    let ids: I32 = bin_u16(data, p + 14, false) as I32
+    let cnt: I32 = named + ids
+    when cnt < 0 || cnt > BIN_MAX_IMPORTS:
+        return HUB_BIN_ERR_LIMIT
+    let i: I32 = 0
+    loop:
+        when i >= cnt:
+            break
+        let e: I32 = p + 16 + i * 8
+        when (e as I64) + 8 > (n as I64):
+            return HUB_BIN_ERR_RANGE
+        let ofs: U32 = bin_u32(data, e + 4, false)
+        when (ofs & 0x80000000 as U32) != 0 as U32:
+            let sub: U32 = ofs & 0x7FFFFFFF as U32
+            let rc: I32 = pe_count_resources(b, data, n, base, sub, depth + 1, total)
+            when rc != HUB_BIN_OK:
+                return rc
+        else:
+            let de: U64 = base + (ofs as U64)
+            when de + 16 as U64 > (n as U64):
+                return HUB_BIN_ERR_RANGE
+            let t: I32 = ptr_read_i32(total)
+            when t >= BIN_MAX_IMPORTS:
+                return HUB_BIN_ERR_LIMIT
+            ptr_write_i32(total, t + 1)
+        i = i + 1
+    return HUB_BIN_OK
+
+# debug directory：CodeView（type 2）里 RSDS + GUID + age + PDB 路径
+fn pe_parse_debug(b: Ptr, data: Ptr, n: I32, rva: U32, size: U32, total: Ptr) -> I32:
+    when rva == 0 as U32 || size == 0 as U32:
+        return HUB_BIN_OK
+    let out: Ptr = ptr_calloc(1, 4 as U64)
+    when out == 0 as Ptr:
+        return HUB_BIN_ERR_MEM
+    let rc: I32 = pe_rva_to_off(b, rva, n, out)
+    when rc != 0:
+        ptr_free(out)
+        return HUB_BIN_OK
+    let base: U64 = ptr_read_u32(out) as U64
+    ptr_free(out)
+    let nent: I32 = (size / 28 as U32) as I32
+    when nent > BIN_MAX_IMPORTS:
+        nent = BIN_MAX_IMPORTS
+    let i: I32 = 0
+    loop:
+        when i >= nent:
+            break
+        let e: U64 = base + (i * 28) as U64
+        when e + 28 as U64 > (n as U64):
+            break
+        let p: I32 = e as I32
+        let typ: U32 = bin_u32(data, p + 12, false)
+        let dsz: U32 = bin_u32(data, p + 16, false)
+        let praw: U32 = bin_u32(data, p + 24, false)
+        when typ == 2 as U32 && praw != 0 as U32 && (praw as U64) + (dsz as U64) <= (n as U64):
+            when dsz >= 24 as U32:
+                let sig: U32 = bin_u32(data, praw as I32, false)
+                when sig == 0x53445352 as U32:
+                    when (b as HubBinary).pdb == 0 as Ptr:
+                        let s: Ptr = bin_dup_range(data, n, (praw as I32) + 24, (dsz - 24 as U32) as I32)
+                        when s == 0:
+                            return HUB_BIN_ERR_MEM
+                        (b as HubBinary).pdb = s
+        i = i + 1
+    *(total as *I32) = nent
+    return HUB_BIN_OK
+
+# 重定位块数（每块 PageRVA + BlockSize + entries）
+fn pe_count_relocs(data: Ptr, n: I32, base: U64, size: U32) -> I32:
+    let pos: U64 = 0 as U64
+    let cnt: I32 = 0
+    loop:
+        when pos + 8 as U64 > (size as U64):
+            break
+        let p: I32 = (base + pos) as I32
+        when (p as I64) + 8 > (n as I64):
+            break
+        let bs: U32 = bin_u32(data, p + 4, false)
+        when bs < 8 as U32 || pos + (bs as U64) > (size as U64):
+            break
+        cnt = cnt + 1
+        when cnt > BIN_MAX_IMPORTS:
+            break
+        pos = pos + (bs as U64)
+    return cnt
+
+# ----------------------------------------------------------------
 # 六、主入口
 # ----------------------------------------------------------------
 # 拒解统一出口（T-BIN-REJPOLICY）：与 ELF 侧同一条 errno 通道
@@ -597,6 +725,59 @@ fn hub_pe_parse(data: Ptr, n: I32) -> Ptr:
             hub_binary_free(b)
             return pe_rej(HUB_BIN_ERR_MEM)
         i = i + 1
+
+    let drc: I32 = pe_parse_dirs(b, data, n, dir_off, ndir)
+    when drc != HUB_BIN_OK:
+        hub_binary_free(b)
+        return pe_rej(drc)
+    let res_rva: U32 = 0 as U32
+    let res_size: U32 = 0 as U32
+    let rel_rva: U32 = 0 as U32
+    let rel_size: U32 = 0 as U32
+    let dbg_rva: U32 = 0 as U32
+    let dbg_size: U32 = 0 as U32
+    when ndir > 2:
+        res_rva = bin_u32(data, dir_off + 2 * 8, false)
+        res_size = bin_u32(data, dir_off + 2 * 8 + 4, false)
+    when ndir > 5:
+        rel_rva = bin_u32(data, dir_off + 5 * 8, false)
+        rel_size = bin_u32(data, dir_off + 5 * 8 + 4, false)
+    when ndir > 6:
+        dbg_rva = bin_u32(data, dir_off + 6 * 8, false)
+        dbg_size = bin_u32(data, dir_off + 6 * 8 + 4, false)
+    when res_rva != 0 as U32 && res_size != 0 as U32:
+        let ro: Ptr = ptr_calloc(1, 4 as U64)
+        when ro != 0 as Ptr:
+            when pe_rva_to_off(b, res_rva, n, ro) == 0:
+                let base: U64 = ptr_read_u32(ro) as U64
+                let total: Ptr = ptr_calloc(1, 4 as U64)
+                when total != 0 as Ptr:
+                    let rrc: I32 = pe_count_resources(b, data, n, base, 0 as U32, 0, total)
+                    when rrc != HUB_BIN_OK:
+                        ptr_free(total)
+                        ptr_free(ro)
+                        hub_binary_free(b)
+                        return pe_rej(rrc)
+                    (b as HubBinary).resource_count = ptr_read_i32(total)
+                    ptr_free(total)
+            ptr_free(ro)
+    when rel_rva != 0 as U32 && rel_size != 0 as U32:
+        let oo: Ptr = ptr_calloc(1, 4 as U64)
+        when oo != 0 as Ptr:
+            when pe_rva_to_off(b, rel_rva, n, oo) == 0:
+                (b as HubBinary).reloc_blocks = pe_count_relocs(data, n, ptr_read_u32(oo) as U64, rel_size)
+            ptr_free(oo)
+    let dbg_total: Ptr = ptr_calloc(1, 4 as U64)
+    when dbg_total == 0 as Ptr:
+        hub_binary_free(b)
+        return pe_rej(HUB_BIN_ERR_MEM)
+    let dgr: I32 = pe_parse_debug(b, data, n, dbg_rva, dbg_size, dbg_total)
+    when dgr != HUB_BIN_OK:
+        ptr_free(dbg_total)
+        hub_binary_free(b)
+        return pe_rej(dgr)
+    (b as HubBinary).debug_entries = ptr_read_i32(dbg_total)
+    ptr_free(dbg_total)
 
     # 数据目录
     let imp_rva: U32 = 0 as U32

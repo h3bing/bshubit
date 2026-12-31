@@ -2,7 +2,7 @@
 # ByteStream — 构建入口
 # 产物: bin/bscc (C版引导编译器) + 自举产物 bin/bshost / bin/bslsp /
 #       bin/bsagent / bin/bsclientgui / bin/bsagentgui / bin/bsclient
-#       + MCP 交付件 bin/sdfmcp（make mcp）
+#       + MCP 交付件 bin/sdfmcp / bin/imagemcp / bin/audiomcp / bin/videomcp / bin/guimcp / bin/gismcp / bin/binmcp / bin/docmcp（make mcp）
 #
 # 平台：Linux（原开发环境）与 Windows / MinGW-w64。
 # Windows 上用 mingw32-make：   mingw32-make
@@ -15,7 +15,7 @@
 #   make ci         # CI 入口（默认快档 ≈1 分钟；CI_MODE=--full/--gates 切全量，见 tests/ci.sh）
 #   make hooks      # 启用 .githooks/pre-push（推送前自动跑 scan + 健壮性）
 #   make demo       # 示例件渲染（gui_demo_tabs → out/gui_demo/）
-#   make mcp        # MCP 交付件 bin/sdfmcp（SDF 几何内核 MCP，stdio；也可 make sdfmcp）
+#   make mcp        # MCP 交付件八个服务端（sdfmcp / imagemcp / audiomcp / videomcp / guimcp / gismcp / binmcp / docmcp）
 #   make dist       # 产物打 tar.gz（dist/）
 #   make clean
 #
@@ -155,7 +155,7 @@ ifeq ($(OS),Windows_NT)
 else
   PLATFORM := linux-$(shell uname -m 2>/dev/null || echo unknown)
 endif
-.PHONY: all deps bootstrap bshost bslsp bsagent bsclientgui asan test gates ci hooks clean test-win quick impact mcp sdfmcp imagemcp audiomcp videomcp guimcp install
+.PHONY: all deps bootstrap bshost bslsp bsagent bsclientgui asan test gates ci hooks clean test-win quick impact mcp sdfmcp imagemcp audiomcp videomcp guimcp gismcp binmcp docmcp sfx sfxstub sfxpack install
 
 all: deps $(BSCC) bootstrap
 
@@ -247,6 +247,11 @@ $(eval $(call BS_PROG_RULE,bin/bsagentgui,L6-app/gui/bsagent_client.bs))
 # 旧的 bsclientgui（bs_client.bs，stdin 帧渲染）与 bsagentgui（bsagent_client.bs，ACP 真窗口）
 # 职责在此合并；旧入口保留不动（既有门禁仍指向它们）。
 $(eval $(call BS_PROG_RULE,bin/bsclient,L6-app/gui/bsclient.bs))
+# 自解压可执行文件工具链：stub（原生外壳，运行时解包+exec）+ pack（目录→ZIP→追加尾部）。
+#   make sfx（或 make sfxstub / make sfxpack）→ bin/sfxstub + bin/sfxpack
+#   格式见 docs/sfx.md；门禁 tests/sfx_gate.sh。
+$(eval $(call BS_PROG_RULE,bin/sfxstub,L6-app/sfx/sfx_stub.bs))
+$(eval $(call BS_PROG_RULE,bin/sfxpack,L6-app/sfx/sfx_pack.bs))
 # MCP 服务端交付件（独立产品，不并进 bootstrap）：把 hub_sdf 暴露给任意 MCP 客户端。
 #   make mcp / make sdfmcp  → bin/sdfmcp
 #   bin/sdfmcp              → stdio，一行一条 JSON-RPC（initialize / tools/list / tools/call）
@@ -269,18 +274,36 @@ $(eval $(call BS_MCP_RULE,bin/videomcp,L6-app/agent/mcp/videomcp.bs))
 #   make guimcp（或 make mcp）→ bin/guimcp
 #   协议与工具在 L6-app/agent/mcp/guimcp_lib.bs；交互设计见 docs/guimcp.md。
 $(eval $(call BS_MCP_RULE,bin/guimcp,L6-app/agent/mcp/guimcp.bs))
+# MCP 交付件（GIS 侧）：WGS84 量算 + GeoJSON 校验/统计 + 地图 PNG 预览。
+#   make gismcp（或 make mcp）→ bin/gismcp
+#   协议与工具在 L6-app/agent/mcp/gismcp_lib.bs；交互设计见 docs/gismcp.md。
+$(eval $(call BS_MCP_RULE,bin/gismcp,L6-app/agent/mcp/gismcp.bs))
+# MCP 交付件（二进制分析侧）：ELF/PE/Mach-O 结构、符号、依赖的只读查询。
+#   make binmcp（或 make mcp）→ bin/binmcp
+#   协议与工具在 L6-app/agent/mcp/binmcp_lib.bs；交互设计见 docs/binmcp.md。
+$(eval $(call BS_MCP_RULE,bin/binmcp,L6-app/agent/mcp/binmcp.bs))
+# MCP 交付件（文档侧）：doc_pipe 58 格式转换 / 提取 / 渲染（PNG image content）。
+#   make docmcp（或 make mcp）→ bin/docmcp
+#   协议与工具在 L6-app/agent/mcp/docmcp_lib.bs；交互设计见 docs/docmcp.md。
+$(eval $(call BS_MCP_RULE,bin/docmcp,L6-app/agent/mcp/docmcp.bs))
 
 # `make bootstrap`：一次造齐全部 .bs 侧交付物（等价于原 README 里没有的那一步）
 bootstrap: bin/bshost bin/bslsp bin/bsagent bin/bs bin/bsclientgui bin/bsagentgui bin/bsclient
 	@echo "[bootstrap] 完成：bshost / bslsp / bsagent / bs / bsclientgui / bsagentgui / bsclient"
 
 # ---- 单独重建的别名（对应 tests/bshost_only_rebuild.sh 的「交付物」口径）----
-mcp: bin/sdfmcp bin/imagemcp bin/audiomcp bin/videomcp bin/guimcp
+mcp: bin/sdfmcp bin/imagemcp bin/audiomcp bin/videomcp bin/guimcp bin/gismcp bin/binmcp bin/docmcp
 sdfmcp: bin/sdfmcp
 imagemcp: bin/imagemcp
 audiomcp: bin/audiomcp
 videomcp: bin/videomcp
 guimcp: bin/guimcp
+gismcp: bin/gismcp
+binmcp: bin/binmcp
+docmcp: bin/docmcp
+sfx: bin/sfxstub bin/sfxpack
+sfxstub: bin/sfxstub
+sfxpack: bin/sfxpack
 bshost: bin/bshost
 bslsp:  bin/bslsp
 bsagent: bin/bsagent
@@ -359,7 +382,7 @@ test-win: bin/bshost
 # bin/gui_demo_tabs 是 gui_selfplay_gate 的被测交付件（`make bootstrap` 不含它，
 # 它在 demo 段）—— 不把它挂进来，干净树上 `make gates` 会红在「交付件缺席」，
 # 而不是门想判的那件事。
-gates: bin/bshost bin/bslsp bin/gui_demo_tabs
+gates: bin/bshost bin/bslsp bin/gui_demo_tabs bin/sfxstub bin/sfxpack
 	@$(BSH) tests/all_gates.sh
 
 # CI 入口。与 test/gates 的区别：它**红就停**（后面的门禁在编译器已坏时读数无意义），
@@ -379,28 +402,31 @@ hooks:
 
 # `make dist`：把产物打成可分发压缩包。
 # 只打 bin/ —— Windows 的 libtcc.dll 已在 make 阶段复制进去（见 NEED_DLL）。
-# dist 要打的是**全部**交付件：五个 MCP 服务端也是独立产品，不能只带 sdfmcp
+# dist 要打的是**全部**交付件：八个 MCP 服务端也是独立产品，不能只带 sdfmcp
 # 而让 tarball 里的其余三件是上一次构建的残留（或根本没建）。
-dist: bootstrap bin/sdfmcp bin/imagemcp bin/audiomcp bin/videomcp bin/guimcp
+dist: bootstrap bin/sdfmcp bin/imagemcp bin/audiomcp bin/videomcp bin/guimcp bin/gismcp bin/binmcp bin/docmcp
 	@mkdir -p dist
 	tar -czf dist/bshubit-$(VER)-$(PLATFORM).tar.gz bin/
 	@echo "[dist] dist/bshubit-$(VER)-$(PLATFORM).tar.gz"
 
 # 安装 MCP 交付件：make install [PREFIX=/usr/local] [DESTDIR=...]
 PREFIX ?= /usr/local
-install: bin/sdfmcp bin/imagemcp bin/audiomcp bin/videomcp bin/guimcp
+install: bin/sdfmcp bin/imagemcp bin/audiomcp bin/videomcp bin/guimcp bin/gismcp bin/binmcp bin/docmcp
 	@mkdir -p $(DESTDIR)$(PREFIX)/bin
 	install -m 755 bin/sdfmcp $(DESTDIR)$(PREFIX)/bin/sdfmcp
 	install -m 755 bin/imagemcp $(DESTDIR)$(PREFIX)/bin/imagemcp
 	install -m 755 bin/audiomcp $(DESTDIR)$(PREFIX)/bin/audiomcp
 	install -m 755 bin/videomcp $(DESTDIR)$(PREFIX)/bin/videomcp
 	install -m 755 bin/guimcp $(DESTDIR)$(PREFIX)/bin/guimcp
-	@echo "[install] $(DESTDIR)$(PREFIX)/bin/sdfmcp $(DESTDIR)$(PREFIX)/bin/imagemcp $(DESTDIR)$(PREFIX)/bin/audiomcp $(DESTDIR)$(PREFIX)/bin/videomcp $(DESTDIR)$(PREFIX)/bin/guimcp"
+	install -m 755 bin/gismcp $(DESTDIR)$(PREFIX)/bin/gismcp
+	install -m 755 bin/binmcp $(DESTDIR)$(PREFIX)/bin/binmcp
+	install -m 755 bin/docmcp $(DESTDIR)$(PREFIX)/bin/docmcp
+	@echo "[install] $(DESTDIR)$(PREFIX)/bin/sdfmcp $(DESTDIR)$(PREFIX)/bin/imagemcp $(DESTDIR)$(PREFIX)/bin/audiomcp $(DESTDIR)$(PREFIX)/bin/videomcp $(DESTDIR)$(PREFIX)/bin/guimcp $(DESTDIR)$(PREFIX)/bin/gismcp $(DESTDIR)$(PREFIX)/bin/binmcp $(DESTDIR)$(PREFIX)/bin/docmcp"
 
 clean:
 ifeq ($(OS),Windows_NT)
 	-@del /Q $(subst /,\,$(BSCC)) $(subst /,\,$(BSCC_EXE)) bin\bscc-asan.exe 2>NUL
-	-@del /Q bin\bshost.exe bin\bshost bin\bslsp.exe bin\bslsp bin\bsagent.exe bin\bsagent bin\bsclientgui.exe bin\bsclientgui bin\bsagentgui.exe bin\bsagentgui bin\bsclient.exe bin\bsclient bin\gui_demo_tabs.exe bin\gui_demo_tabs bin\sdfmcp.exe bin\sdfmcp bin\imagemcp.exe bin\imagemcp bin\audiomcp.exe bin\audiomcp bin\videomcp.exe bin\videomcp bin\guimcp.exe bin\guimcp 2>NUL
+	-@del /Q bin\bshost.exe bin\bshost bin\bslsp.exe bin\bslsp bin\bsagent.exe bin\bsagent bin\bsclientgui.exe bin\bsclientgui bin\bsagentgui.exe bin\bsagentgui bin\bsclient.exe bin\bsclient bin\gui_demo_tabs.exe bin\gui_demo_tabs bin\sdfmcp.exe bin\sdfmcp bin\imagemcp.exe bin\imagemcp bin\audiomcp.exe bin\audiomcp bin\videomcp.exe bin\videomcp bin\guimcp.exe bin\guimcp bin\gismcp.exe bin\gismcp bin\binmcp.exe bin\binmcp bin\docmcp.exe bin\docmcp bin\sfxstub.exe bin\sfxstub bin\sfxpack.exe bin\sfxpack 2>NUL
 else
-	rm -f $(BSCC) bin/bscc-asan bin/bshost bin/bslsp bin/bsagent bin/bsclientgui bin/bsagentgui bin/bsclient bin/gui_demo_tabs bin/sdfmcp bin/imagemcp bin/audiomcp bin/videomcp bin/guimcp
+	rm -f $(BSCC) bin/bscc-asan bin/bshost bin/bslsp bin/bsagent bin/bsclientgui bin/bsagentgui bin/bsclient bin/gui_demo_tabs bin/sdfmcp bin/imagemcp bin/audiomcp bin/videomcp bin/guimcp bin/gismcp bin/binmcp bin/docmcp bin/sfxstub bin/sfxpack
 endif

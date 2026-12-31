@@ -14,7 +14,7 @@
 ## 一、怎么跑
 
 ```bash
-# ① 构建交付件（独立产品；make mcp 一次建四个 MCP）
+# ① 构建交付件（独立产品；make mcp 一次建八个 MCP）
 make sdfmcp            # → bin/sdfmcp
 
 # ② 直接起服务（stdio，一行一条 JSON-RPC）
@@ -27,7 +27,7 @@ bin/sdfmcp < requests.jsonl
 # { "mcpServers": { "sdfmcp": { "command": "<repo>/bin/sdfmcp" } } }
 
 # ⑤ 装到 PATH（PREFIX/DESTDIR 可覆盖）
-make install           # → $(PREFIX)/bin/sdfmcp（连同另外三个 MCP）
+make install           # → $(PREFIX)/bin/sdfmcp（连同另外七个 MCP）
 ```
 
 开发期也可以不建二进制，直接用解释器跑同一份源码：

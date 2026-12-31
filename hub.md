@@ -86,7 +86,8 @@ Hub 库文件位于项目根目录，按层组织：
     ├── L2-structure/           # 结构层
     ├── L3-interaction/         # 交互层
     ├── L4-domain/              # 领域层
-    │   └── codec/              # 编解码子域：codec_registry + document / data / image / audio / video
+    │   ├── codec/              # 编解码子域：codec_registry + document / data / image / audio / video
+    │   └── gis/                # 地理信息（GIS）：hub_geo + GeoJSON codec 接入 doc_pipe
     ├── L5-pipe/                # 管道层：doc_pipe / render_pipe / net_pipe（三支柱门面）+ compile_pipe / lsp_pipe + renderdocpipe
     ├── L6-app/                 # 应用层（README.md = 层索引：谁是主体、唯一接缝、扩展动作）
     │   ├── agent/              # 智能体：agent_tool + 工具层与围栏 + llm/ + 编排（历史设计 hub_agent/acp/agent_verbs 已移 attic/）
@@ -223,7 +224,8 @@ L4 按领域组织专用的 Hub 类型与操作。每个领域子目录内含该
 | AI / ML | `ai-ml/` | 900 |
 | GUI（领域能力） | `L4-domain/gui/`（**已落地 13 个模块**，2026-12-14 实测：widget / frame / surface / text / layout / theme / icon / fontset / backend / interact / svg / doc_view / view3d） | 1000 ～ 1020（1000 `HUB_WIDGET` 起，二十一件控件闭集已登记并逐件自绘；1006 `HUB_GUI_BACKEND` 已落地 Win32 / X11 / headless 三行，X11 真窗口见 bug.md §427） |
 | 编解码 | `codec/` | —（注册表复用 HUB_HEADER，无独立段位） |
-| 可执行容器 | `binary/`（`hub_binary` / `hub_elf` / `hub_pe` / `hub_macho` / `hub_binfmt`；ELF32/64 × 双端序 + PE32/64 + Mach-O 32/64 位、`MH_CIGAM` 大端、FAT 与 `LC_MAIN` 入口点解析，门禁 `binary_formats` 十三份接受档 + 二十五份拒解档，外部裁判 binutils + macholib，bug.md §287/§288/§308/§309/§315/§316） | 1400 ～ 1405 |
+| 可执行容器 | `binary/`（`hub_binary` / `hub_elf` / `hub_pe` / `hub_macho` / `hub_binfmt`；ELF32/64 × 双端序 + PE32/64 + Mach-O 32/64 位、`MH_CIGAM` 大端、FAT 与 `LC_MAIN` 入口点解析，门禁 `binary_formats` 十三份接受档 + 二十五份拒解档，外部裁判 binutils + macholib，bug.md §287/§288/§308/§309/§315/§316） | 1400 ～ 1408 |
+| 地理信息（GIS） | `gis/`（`hub_geo.bs`：WGS84 点/包围盒/折线、球面距离/方位角/目的地、球面多边形面积、点在多边形内、Web Mercator 与 XYZ 瓦片、GCJ-02/BD-09 互转；`hub_route.bs`：点图 + Dijkstra 最短路；GeoJSON 经 `codec/document/geojson.bs` 接 `doc_pipe`，消费者是 doc_pipe、agent 的 `doc` 工具与 `gismcp`） | 1500 ～ 1503 |
 | 编译器前端（自举） | `compiler/`（自带 `README.md`） | —（复用编译期段位 1100 ～ 1130，见第八章；那些类型由 L6 宿主消费） |
 
 **内存约定**：L4 复合 Hub 的释放为递归释放（逐字段调用下层 `xxx_free`）。
@@ -242,7 +244,7 @@ L4 按领域组织专用的 Hub 类型与操作。每个领域子目录内含该
 
 按载荷形态的分类保持不变：
 
-- `document/`：**32 支 `.bs` 文件**（2026-12-18 实测 `ls L4-domain/codec/document/*.bs | wc -l` = 32；2026-12-14 为 28 支，2026-11-02 为 12 支），覆盖 json / csv / ini / toml / yaml / xml / html / markdown / table_md / svg / dxf / latex / rst 以及其后接入的 PDF / Office / ODF / EPUB / RTF / roff / RSS-Atom / iCalendar-vCard / Mermaid 等（权威注册表是 `doc_pipe.bs:G_DOC_OPS`，2026-12-18 共 55 支），全部 **IR 原生**——decode 统一返回 HubIrModel 信封（`HUB_IR_MODEL=24`），encode 自校验信封；由 L5 doc_pipe 的 `DocFormatOps` 注册表绑定分派。**两处能力边界如实标在文件头注释里，各有门禁钉住**：`xml` 支（`xml.bs`）解 CDATA 按字面、`xmlns` 按作用域解析进 `#ns`、DOCTYPE **明拒**；但编码侧**不重现 `xmlns` 声明**（声明吃进作用域栈、IR 里无落点），故**含命名空间的文档往返不是逐字节一致** —— 往返不对称逐条断言在 `tests/cases/xml_ns.bs`，不靠注释声称。`csv` 支的 `csv_decode_opts`/`csv_encode_opts` 把分隔符/引号/转义三件做成可选方言，原 `csv_decode`/`csv_encode` 退化成默认方言的包装。`latex` 支与 `rst` 支是 T-DOC-06 新增（此前不存在）：`\section` 系列 → HEADING、`itemize`/`enumerate` → LIST（有序/无序落 level 位）、`::` + 缩进段 → CODE；行内标记 2026-12-18 起收一层进 run（`\textbf` / `**strong**` / `*em*` / ``` ``lit`` ``` 等），其余仍在块文本里原样保留。
+- `document/`：**33 支 `.bs` 文件**（2026-12-30 实测 `ls L4-domain/codec/document/*.bs | wc -l` = 33；2026-12-18 为 32 支，2026-12-14 为 28 支，2026-11-02 为 12 支），覆盖 json / csv / ini / toml / yaml / xml / html / markdown / table_md / svg / dxf / latex / rst 以及其后接入的 PDF / Office / ODF / EPUB / RTF / roff / RSS-Atom / iCalendar-vCard / Mermaid / GeoJSON 等（权威注册表是 `doc_pipe.bs:G_DOC_OPS`，2026-12-30 共 58 支），全部 **IR 原生**——decode 统一返回 HubIrModel 信封（`HUB_IR_MODEL=24`），encode 自校验信封；由 L5 doc_pipe 的 `DocFormatOps` 注册表绑定分派。**两处能力边界如实标在文件头注释里，各有门禁钉住**：`xml` 支（`xml.bs`）解 CDATA 按字面、`xmlns` 按作用域解析进 `#ns`、DOCTYPE **明拒**；但编码侧**不重现 `xmlns` 声明**（声明吃进作用域栈、IR 里无落点），故**含命名空间的文档往返不是逐字节一致** —— 往返不对称逐条断言在 `tests/cases/xml_ns.bs`，不靠注释声称。`csv` 支的 `csv_decode_opts`/`csv_encode_opts` 把分隔符/引号/转义三件做成可选方言，原 `csv_decode`/`csv_encode` 退化成默认方言的包装。`latex` 支与 `rst` 支是 T-DOC-06 新增（此前不存在）：`\section` 系列 → HEADING、`itemize`/`enumerate` → LIST（有序/无序落 level 位）、`::` + 缩进段 → CODE；行内标记 2026-12-18 起收一层进 run（`\textbf` / `**strong**` / `*em*` / ``` ``lit`` ``` 等），其余仍在块文本里原样保留。
   **2026-10-11 补 csv 方言**（T-DOC-05）：分隔符 / 引号 / 转义三件可配 + 表头语义开关，走 `csv_decode_opts(opt, data, n)` / `csv_encode_opts(opt, hub)`；原 `csv_decode`/`csv_encode` 退化成**默认方言（RFC 4180）的包装**，不是另一条实现。引号字段内嵌换行按字面收（RFC 4180 §2.6）。门禁 `tests/cases/csv_dialect.bs` 75 判线，**13 条反向注入精确红 13/13**（注入脚本 `tests/tools/inject_csv.py` 把「未变红 / 超时 / 模式未命中」分开计数 —— 「挂死」与「判据红」不是同一读数）。顺带修两个门禁逼出来的真 bug：空 `columns` 多写一行（往返行数 +1）、行不保证前进导致解码器可挂死（bug.md §133）。
 - `data/`：**16 支 `.bs` 文件**（2026-12-14 实测；2026-11-02 为 10 支），含 bson / cbor / msgpack / protobuf / proto_schema / avro / parquet / arrow_stream / arrow_encode / arrow_encode2 / gltf / hub_feather2 / hub_orc / mesh_formats / base64 / table_csv；其中原列的八支（bson / cbor / msgpack / protobuf / proto_schema / avro / parquet / arrow_stream）全部 **IR 原生**——decode 统一返回 HubIrModel 信封（根 = MAP；二进制载荷 = RAW），encode 自校验信封，与 `document/` 同一契约（门禁 `tests/cases/data_ir_roundtrip.bs`）。**裁决豁免**：base64 是字节转换工具（transport transform，ssh/ws/smtp 直调，不是格式↔Hub 编解码器）；png 是图像域编解码（像素不进树，载荷不是树的载体）——两支均不落信封契约，理由记于此。
 - `image/`、`audio/`：媒体载荷编解码（同上豁免理据：媒体像素/采样不进树）。
@@ -427,7 +429,8 @@ let len: I32 = lo + hi * 256
 | 1100 ～ 1130 | L6 编译器（HUB_AST / HUB_IR / HUB_BYTECODE / HUB_DIAGNOSTIC） |
 | 1200 ～ 1240 | L6 智能体（1200/1210/1220 既有；1221～1231 编程智能体子系统，含 1231 传输注册行；1232～1235 帧层与宿主；1236 `HUB_PROMPT_CTX` 系统提示构建器；1237～1240 A2UI 投影（UI_PAGE / UI_TEMPLATE / UI_FILL / UI_STREAM，**已落地**），见 `L6-app/agent/README.md`） |
 | 1300 ～ 1320 | L6 GUI 展示壳（1300 APP / 1301 WINDOW / 1302 FRAME / 1303 EVENTQ；1300 `gui_app.bs` 与 1301 `gui_window.bs` **已落地**，1302 的帧装配在 `L4-domain/gui/gui_frame.bs`，1303 事件队列**未单独成模块**（路由在 `gui_app_route` / `gui_interact`），见 `L6-app/gui/README.md` §二） |
-| 1400 ～ 1405 | L4 可执行容器（1400 `HUB_BINARY` 根对象 / 1401 节 / 1402 段 / 1403 符号 / 1404 导入 / 1405 导出，`L4-domain/binary/hub_binary.bs` 全量落地；格式分派码 `HUB_BINFMT_*` 不占对象段位，Mach-O 一档已由 `hub_macho.bs` 解析（§308/§309），见 bug.md §288 与账本 `T-BIN-*`） |
+| 1400 ～ 1408 | L4 可执行容器（1400 `HUB_BINARY` 根对象 / 1401 节 / 1402 段 / 1403 符号 / 1404 导入 / 1405 导出 / 1406 ELF 动态依赖 / 1407 PE 数据目录 / 1408 ELF note，`L4-domain/binary/hub_binary.bs` 全量落地；格式分派码 `HUB_BINFMT_*` 不占对象段位，Mach-O 一档已由 `hub_macho.bs` 解析（§308/§309），见 bug.md §288 与账本 `T-BIN-*`） |
+| 1500 ～ 1503 | L4 地理信息（1500 `HUB_GEO_POINT` / 1501 `HUB_GEO_BBOX` / 1502 `HUB_GEO_PATH` / 1503 `HUB_GEO_GRAPH`，`L4-domain/gis/`） |
 
 ---
 
@@ -482,8 +485,24 @@ let len: I32 = lo + hi * 256
 | HUB_BIN_SYMBOL | 1403 | HubBinSymbol | `hub_binary.bs` 符号结构 |
 | HUB_BIN_IMPORT | 1404 | HubBinImport | `hub_binary.bs` 导入结构 |
 | HUB_BIN_EXPORT | 1405 | HubBinExport | `hub_binary.bs` 导出结构 |
+| HUB_BIN_DEP | 1406 | HubBinDep | `hub_binary.bs` 动态依赖 |
+| HUB_BIN_DIR | 1407 | HubBinDir | `hub_binary.bs` PE 数据目录 |
+| HUB_BIN_NOTE | 1408 | HubBinNote | `hub_binary.bs` ELF note |
 
 这些常量已在 `core.bs` 中注册，并同步更新 `hub_type_is_valid` 与 `hub_type_name` 的 1400 段区间。参见 `L4-domain/binary/hub_binary.bs` 中的 `view HubBinary` 定义与 `hub_header_create` 初始化流程。
+
+---
+
+### 八·一、地理信息类型段位（1500 段）——已在 core.bs 注册
+
+| 常量 | 编号 | 对象 | 结构关联 |
+|------|------|------|----------|
+| HUB_GEO_POINT | 1500 | 经纬度点（lon/lat/alt/crs） | `hub_geo.bs` 的 `HubGeoPoint` |
+| HUB_GEO_BBOX | 1501 | 地理包围盒（允许跨 180° 经线） | `hub_geo.bs` 的 `HubGeoBBox` |
+| HUB_GEO_PATH | 1502 | 折线/多边形环（24 字节点步长） | `hub_geo.bs` 的 `HubGeoPath` |
+| HUB_GEO_GRAPH | 1503 | 路径规划图（节点 + 边 + 有向位） | `hub_route.bs` 的 `HubRouteGraph` |
+
+四个 view 都是**值类型**（无 `HubHeader` 首字段），按 `hub_gpath` 的既有形态使用；`hub_type_is_valid` / `hub_type_name` 已同步 1500 段。GeoJSON 是 L4 codec，本身复用 `HUB_IR_MODEL=24`，不另占段位。
 
 > **占位段位（常量已登记、承载者未落地，2026-12-29）**：`HUB_GUI_EVENTQ=1303`（事件队列未单独成模块，路由在 `gui_app_route`/`gui_interact`）、`HUB_SSH_CRYPTO=412`（`L4-domain/network/hub_ssh_crypto.bs` 有结构面，密码学面未搬；`L4-domain/README.md` 自认「常量真、模块假」）。这两行**不是可挂载点** —— 扩展时不要按「段位已登记 = 有模块」去 import；要么先补承载者，要么在段位表里继续标「未落地」。
 

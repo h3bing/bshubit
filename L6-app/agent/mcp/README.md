@@ -241,3 +241,76 @@ bin/bshost L6-app/agent/mcp/audiomcp.bs --run < requests.jsonl
 bash tests/run.sh =audiomcp
 make audiomcp        # → bin/audiomcp
 ```
+
+---
+
+## 十一、gismcp：GIS 量算与 GeoJSON 的 MCP
+
+同一套 stdio / JSON-RPC 骨架，内核换成 `hub_geo` 与 GeoJSON 编解码器：
+
+| 文件 | 职责 |
+|---|---|
+| `gismcp.bs` | stdio 入口：逐行读 → `gismcp_handle` → 逐行写 |
+| `gismcp_lib.bs` | 协议 + 五个工具（help / calc / geojson / render / route） |
+| `../../../docs/gismcp.md` | 交互设计、op 目录、回执格式与边界 |
+| `../../../tests/cases/gismcp.bs` | 金标门禁（46 条判线） |
+
+`calc` 收一张扁平 op 表：`point` / `path` 定义 id，后续 `distance` / `bearing` /
+`bbox` / `length` / `area` / `contains` / `transform` / `tile` 引用这些 id；
+`route` 在节点 + 边的小图上做 Dijkstra，返回路径/距离/可直接渲染的 GeoJSON；
+结果逐条回执，坏 op 给 `index/op/code/field/message`。`calc` 是**无状态**的，
+每次请求自带点线。`geojson` 校验/统计/规范化 RFC 7946 文档；`render` 把 GeoJSON
+画成 PNG/SVG 地图（PNG 回 image content），不接底图瓦片。
+
+```bash
+bin/bshost L6-app/agent/mcp/gismcp.bs --run < requests.jsonl
+bash tests/run.sh =gismcp
+bash tests/run.sh =route
+```
+
+---
+
+## 十二、binmcp：二进制结构查询 MCP
+
+只读的 ELF / PE / Mach-O 结构查询服务，给任意工作台（Claude Code / Cursor / Codex 等）
+一个“看二进制”的能力：
+
+| 工具 | 作用 |
+|---|---|
+| `help` | 手册 |
+| `info` | 格式/位宽/端序/入口/映像基址/依赖与符号计数/build-id/comment/PDB |
+| `sections` | 节表：name/type/flags/addr/offset/size/mem_size/align |
+| `symbols` | 符号 / 导入 / 导出 / ELF 动态依赖，可按 kind 与名字过滤 |
+| `deps` | ELF `DT_NEEDED`/`SONAME`/`RPATH`/`RUNPATH` + PE 导入模块 |
+
+```bash
+make binmcp
+bin/bshost L6-app/agent/mcp/binmcp.bs --run < requests.jsonl
+bash tests/run.sh =binmcp
+```
+
+边界：不反汇编、不反编译、不加载执行、不验签；PE 资源只计数，Mach-O 动态依赖
+（`LC_LOAD_DYLIB`）尚未接。文件上限 256 MiB。
+
+---
+
+## 十三、docmcp：文档处理 MCP
+
+把 `L5-pipe/doc_pipe.bs` 的 58 种文档格式统一 IR 暴露给任意工作台：互转、抽纯文本、
+渲染成 PNG。输入文本用 `content`，二进制（docx/xlsx/pptx/pdf/epub…）用 `content_b64`。
+
+| 工具 | 作用 |
+|---|---|
+| `help` | 手册 |
+| `formats` | doc_pipe 格式清单（count=58）+ prose/tree/list/table/graphic 核心计数 |
+| `convert` | from→to；文本回 `JSON.text`、二进制回 `JSON.base64`（≤8 MiB）或写 `out` |
+| `extract` | 任意格式 → 纯文本（默认 Markdown），直接回文本 |
+| `render` | 文档 → PNG image content（SVG 走 `svg_render_ir`，其余走 `renderdocpipe`） |
+
+```bash
+make docmcp
+bin/bshost L6-app/agent/mcp/docmcp.bs --run < requests.jsonl
+bash tests/run.sh =docmcp
+```
+
+边界：不执行宏/不联网；入参解码后 32 MiB、二进制直回 8 MiB；解析失败回 `isError:true`。

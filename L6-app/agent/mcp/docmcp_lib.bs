@@ -1,0 +1,617 @@
+# ================================================================
+# @title: DocMcpLib — 文档处理 MCP 服务端（doc_pipe）
+# @layer: L6-app/agent
+# @category: agent
+# @description: 把 L5-pipe/doc_pipe.bs 的 58 种文档格式统一 IR 暴露给任意工作台：
+#   help（手册）、formats（注册表清单与语义核心分布）、convert（from→to，支持
+#   content_b64 二进制入参与 out 落盘）、extract（任意格式→纯文本/Markdown）、
+#   render（文档 → PNG image content；SVG 走 svg_render_ir，其余走 renderdocpipe）。
+#   输入输出为 JSON 文本（二进制走 base64），设体积上限，不执行任何外部程序。
+# @related: L5-pipe/doc_pipe.bs, L5-pipe/renderdocpipe.bs, L6-app/agent/mcp/docmcp.bs,
+#   L6-app/agent/mcp/mcp_common.bs, docs/docmcp.md
+# @ai_keywords: mcp, doc, document, convert, render, markdown, docx, pdf, L6
+# @usage: dcm_handle(一行 JSON-RPC) → 一行响应；main 循环见 docmcp.bs
+# @complexity: high
+# @score: doc=4 fn=4 perf=2 test=2 avg=3.00 grade=A trust=yes
+# ================================================================
+#
+# 边界（如实）：
+#   · 只走 doc_pipe / renderdocpipe 的已有编解码与排版；不新增格式、不调用外部进程。
+#   · 解析失败/格式对不支持一律回 isError:true，不猜、不静默降级。
+#   · 入参上限 32 MiB（content / content_b64 解码后）；二进制输出直回 base64 上限 8 MiB，
+#     更大请传 out 路径落盘。render 画布 64..4096 宽、64..20000 高。
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_text.bs"
+import "L2-structure/hub_slice.bs"
+import "L6-app/agent/mcp/mcp_common.bs"
+import "L2-structure/hub_ir.bs"
+import "L4-domain/codec/document/json.bs"
+import "L4-domain/codec/data/base64.bs"
+import "L5-pipe/doc_pipe.bs"
+import "L5-pipe/renderdocpipe.bs"
+import "L4-domain/media/hub_image.bs"
+import "L4-domain/media/hub_gfx.bs"
+import "L4-domain/media/hub_color.bs"
+import "L4-domain/codec/document/svg.bs"
+import "L4-domain/codec/image/png.bs"
+
+const DCM_PROTO = "2024-11-05"
+const DCM_VERSION = "0.1.0"
+const DCM_MAX_INPUT: I32 = 33554432 as I32     # 32 MiB
+const DCM_MAX_B64: I32 = 8388608 as I32        # 8 MiB 二进制输出直回上限
+const DCM_DEF_CHARS: I32 = 200000
+const DCM_HARD_CHARS: I32 = 2000000
+
+# convert / do_convert 的返回码（负值，不与 DOC_ERR_* 混用）
+const DCM_E_ARG: I32 = -1          # 缺 from / to / 内容
+const DCM_E_FMT: I32 = -2          # 格式不在注册表
+const DCM_E_IN_B64: I32 = -3       # content_b64 非法
+const DCM_E_IN_SIZE: I32 = -4      # 入参为空或超限
+const DCM_E_MEM: I32 = -5          # 分配失败
+const DCM_E_CONVERT: I32 = -6      # 格式对不支持 / 输入与格式不符
+
+let DCM_LOG: I32 = 0
+let DCM_LOG_TOOL: Ptr = 0 as Ptr
+
+# 把返回码翻成人读的一句话。
+fn dcm_err_text(rc: I32) -> Ptr:
+    when rc == DCM_E_ARG:
+        return "need from / to / content (or content_b64)" as Ptr
+    when rc == DCM_E_FMT:
+        return "from/to format is not in the doc_pipe registry" as Ptr
+    when rc == DCM_E_IN_B64:
+        return "content_b64 is not valid base64" as Ptr
+    when rc == DCM_E_IN_SIZE:
+        return "input is empty or over 32 MiB" as Ptr
+    when rc == DCM_E_MEM:
+        return "out of memory" as Ptr
+    when rc == DCM_E_CONVERT:
+        return "convert failed: format pair not supported or input does not match from" as Ptr
+    return "unknown error" as Ptr
+
+fn dcm_is_text(p: Ptr, n: I32) -> Bool:
+    when p == 0 as Ptr || n <= 0:
+        return true
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let b: I32 = ptr_read_u8(ptr_add(p, i)) as I32
+        when b == 0:
+            return false
+        when b < 9:
+            return false
+        when b > 13 && b < 32:
+            return false
+        i = i + 1
+    return true
+
+# 截断到最多 maxc 字节，且在 UTF-8 字符边界处切断；新缓冲末尾补 NUL。
+fn dcm_trunc(p: Ptr, n: I32, maxc: I32, out_n: Ptr) -> Ptr:
+    when p == 0 as Ptr || n <= 0:
+        *(out_n as *I32) = 0
+        return 0 as Ptr
+    let k: I32 = n
+    when maxc > 0 && k > maxc:
+        k = maxc
+        loop:
+            when k <= 0:
+                break
+            let b: I32 = ptr_read_u8(ptr_add(p, k)) as I32
+            when (b & 192) != 128:
+                break
+            k = k - 1
+    let dst: Ptr = ptr_calloc((k + 1) as U64, 1 as U64)
+    when dst == 0 as Ptr:
+        *(out_n as *I32) = 0
+        return 0 as Ptr
+    when k > 0:
+        ptr_memcpy(dst, p, k as U64)
+    *(out_n as *I32) = k
+    return dst
+
+# 取输入：content_b64 优先（解成二进制），否则 content（文本）。
+# 写入 out 单元：[0] 数据指针、[8] 字节数、[12] 是否堆分配（1=需 ptr_free）。
+fn dcm_input(a: Ptr, ah: U64, out: Ptr) -> I32:
+    let bh: U64 = ir_map_find(a, ah, "content_b64" as Ptr)
+    when bh != 0 as U64 && ir_kind(a, bh) == IR_KIND_TEXT:
+        let dec: HubSlice = base64_decode(ir_text_of(a, bh))
+        when dec.data == 0 as Ptr:
+            return DCM_E_IN_B64
+        when dec.len as I32 <= 0 || dec.len as I32 > DCM_MAX_INPUT:
+            slice_free(dec)
+            return DCM_E_IN_SIZE
+        ptr_write_ptr(out, dec.data)
+        ptr_write_i32(ptr_add(out, 8), dec.len as I32)
+        ptr_write_i32(ptr_add(out, 12), 1)
+        return 0
+    let ch: U64 = ir_map_find(a, ah, "content" as Ptr)
+    when ch != 0 as U64 && ir_kind(a, ch) == IR_KIND_TEXT:
+        let n: I32 = ir_len_of(a, ch) as I32
+        when n <= 0 || n > DCM_MAX_INPUT:
+            return DCM_E_IN_SIZE
+        ptr_write_ptr(out, ir_text_of(a, ch))
+        ptr_write_i32(ptr_add(out, 8), n)
+        ptr_write_i32(ptr_add(out, 12), 0)
+        return 0
+    return DCM_E_ARG
+
+# 统一转换：成功时 *outp 为新分配输出、*outn 为字节数；to_def 可作为 to 缺省。
+fn dcm_do_convert(a: Ptr, ah: U64, to_def: Ptr, outp: Ptr, outn: Ptr) -> I32:
+    *(outp as *Ptr) = 0 as Ptr
+    *(outn as *I32) = 0
+    let inf: Ptr = hub_ir_map_text(a, ah, "from" as Ptr)
+    let tof: Ptr = hub_ir_map_text(a, ah, "to" as Ptr)
+    when tof == 0 as Ptr || hub_strlen(tof) == 0:
+        tof = to_def
+    when inf == 0 as Ptr || hub_strlen(inf) == 0 || tof == 0 as Ptr || hub_strlen(tof) == 0:
+        return DCM_E_ARG
+    when doc_find_ops(inf) == 0 as Ptr || doc_find_ops(tof) == 0 as Ptr:
+        return DCM_E_FMT
+    let inbuf: Ptr = ptr_calloc(1, 16 as U64)
+    when inbuf == 0 as Ptr:
+        return DCM_E_MEM
+    let irc: I32 = dcm_input(a, ah, inbuf)
+    when irc != 0:
+        ptr_free(inbuf)
+        return irc
+    let srcp: Ptr = ptr_read_ptr(inbuf)
+    let srcn: I32 = ptr_read_i32(ptr_add(inbuf, 8))
+    let owned: I32 = ptr_read_i32(ptr_add(inbuf, 12))
+    let cell: Ptr = ptr_calloc(1, 8 as U64)
+    let lcell: Ptr = ptr_calloc(1, 4 as U64)
+    when cell == 0 as Ptr || lcell == 0 as Ptr:
+        when owned != 0: ptr_free(srcp)
+        when cell != 0 as Ptr: ptr_free(cell)
+        when lcell != 0 as Ptr: ptr_free(lcell)
+        ptr_free(inbuf)
+        return DCM_E_MEM
+    let rc: I32 = doc_pipe_convert_n(inf, tof, srcp, srcn, cell, lcell)
+    when owned != 0:
+        ptr_free(srcp)
+    let op: Ptr = ptr_read_ptr(cell)
+    let ol: I32 = ptr_read_i32(lcell)
+    ptr_free(cell)
+    ptr_free(lcell)
+    ptr_free(inbuf)
+    when rc != DOC_ERR_OK:
+        when op != 0 as Ptr:
+            ptr_free(op)
+        return DCM_E_CONVERT
+    *(outp as *Ptr) = op
+    *(outn as *I32) = ol
+    return DOC_ERR_OK
+
+fn dcm_tool_formats(s: HubSlice, a: Ptr, idh: U64) -> Ptr:
+    let n: I32 = doc_format_count()
+    let out: HubSlice = slice_create(1, 1024)
+    hub_slice_puts(out, "{\"ok\":true,\"count\":" as Ptr)
+    mcp_push_i32(out, n)
+    hub_slice_puts(out, ",\"formats\":[" as Ptr)
+    let i: I32 = 0
+    let w: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let nm: Ptr = doc_format_name(i)
+        when nm != 0 as Ptr && hub_strlen(nm) > 0:
+            when w > 0:
+                hub_slice_puts(out, "," as Ptr)
+            json_write_quoted(out, nm)
+            w = w + 1
+        i = i + 1
+    # 语义核心形状分布：5 格计数表（DOC_CORE_* 0..4），避免逐类 when 级联。
+    let cc: Ptr = ptr_calloc(1, 20 as U64)
+    let k: I32 = 0
+    loop:
+        when k >= n:
+            break
+        let knm: Ptr = doc_format_name(k)
+        when knm != 0 as Ptr:
+            let kops: Ptr = doc_find_ops(knm)
+            when kops != 0 as Ptr:
+                let cr: I32 = (*(kops as *DocFormatOps)).core as I32
+                when cr >= 0 && cr < 5:
+                    when cc != 0 as Ptr:
+                        let slot: Ptr = ptr_add(cc, cr * 4)
+                        ptr_write_i32(slot, ptr_read_i32(slot) + 1)
+        k = k + 1
+    let cp: I32 = 0
+    let ctr: I32 = 0
+    let cls: I32 = 0
+    let cta: I32 = 0
+    let cgr: I32 = 0
+    when cc != 0 as Ptr:
+        cp = ptr_read_i32(cc)
+        ctr = ptr_read_i32(ptr_add(cc, 4))
+        cls = ptr_read_i32(ptr_add(cc, 8))
+        cta = ptr_read_i32(ptr_add(cc, 12))
+        cgr = ptr_read_i32(ptr_add(cc, 16))
+        ptr_free(cc)
+    hub_slice_puts(out, "],\"cores\":{\"prose\":" as Ptr)
+    mcp_push_i32(out, cp)
+    hub_slice_puts(out, ",\"tree\":" as Ptr)
+    mcp_push_i32(out, ctr)
+    hub_slice_puts(out, ",\"list\":" as Ptr)
+    mcp_push_i32(out, cls)
+    hub_slice_puts(out, ",\"table\":" as Ptr)
+    mcp_push_i32(out, cta)
+    hub_slice_puts(out, ",\"graphic\":" as Ptr)
+    mcp_push_i32(out, cgr)
+    hub_slice_puts(out, "}}" as Ptr)
+    slice_wbyte(out, 0)
+    let ov: HubSlice = out
+    let r: Ptr = mcp_tool_text(s, a, idh, ov.data, 0)
+    slice_free(out)
+    return r
+
+fn dcm_tool_convert(s: HubSlice, a: Ptr, idh: U64, ah: U64) -> Ptr:
+    let opc: Ptr = ptr_calloc(1, 8 as U64)
+    let nlc: Ptr = ptr_calloc(1, 4 as U64)
+    when opc == 0 as Ptr || nlc == 0 as Ptr:
+        when opc != 0 as Ptr: ptr_free(opc)
+        when nlc != 0 as Ptr: ptr_free(nlc)
+        return mcp_tool_err_json(s, a, idh, dcm_err_text(DCM_E_MEM))
+    let rc: I32 = dcm_do_convert(a, ah, 0 as Ptr, opc, nlc)
+    let op: Ptr = ptr_read_ptr(opc)
+    let ol: I32 = ptr_read_i32(nlc)
+    ptr_free(opc)
+    ptr_free(nlc)
+    when rc != DOC_ERR_OK:
+        return mcp_tool_err_json(s, a, idh, dcm_err_text(rc))
+    let inf: Ptr = hub_ir_map_text(a, ah, "from" as Ptr)
+    let tof: Ptr = hub_ir_map_text(a, ah, "to" as Ptr)
+    let outp: Ptr = hub_ir_map_text(a, ah, "out" as Ptr)
+    let out: HubSlice = slice_create(1, 1024)
+    hub_slice_puts(out, "{\"ok\":true,\"from\":" as Ptr)
+    json_write_quoted(out, inf)
+    hub_slice_puts(out, ",\"to\":" as Ptr)
+    json_write_quoted(out, tof)
+    hub_slice_puts(out, ",\"bytes\":" as Ptr)
+    mcp_push_i32(out, ol)
+    when outp != 0 as Ptr && hub_strlen(outp) > 0:
+        let f: Ptr = hub_fopen(outp, "wb" as Ptr)
+        when f == 0 as Ptr:
+            slice_free(out)
+            ptr_free(op)
+            return mcp_tool_err_json(s, a, idh, "cannot open out path" as Ptr)
+        let wr: U64 = hub_fwrite(op, 1 as U64, ol as U64, f)
+        hub_fclose(f)
+        ptr_free(op)
+        when wr != ol as U64:
+            slice_free(out)
+            return mcp_tool_err_json(s, a, idh, "short write to out path" as Ptr)
+        hub_slice_puts(out, ",\"out\":" as Ptr)
+        json_write_quoted(out, outp)
+    else:
+        let is_txt: Bool = dcm_is_text(op, ol)
+        when is_txt == true:
+            let maxc: I32 = hub_ir_map_int(a, ah, "max_chars" as Ptr, DCM_DEF_CHARS)
+            when maxc <= 0 || maxc > DCM_HARD_CHARS:
+                maxc = DCM_DEF_CHARS
+            let tnc: Ptr = ptr_calloc(1, 4 as U64)
+            when tnc == 0 as Ptr:
+                slice_free(out)
+                ptr_free(op)
+                return mcp_tool_err_json(s, a, idh, dcm_err_text(DCM_E_MEM))
+            let tn: I32 = *(tnc as *I32)
+            let tp: Ptr = dcm_trunc(op, ol, maxc, tnc)
+            tn = *(tnc as *I32)
+            ptr_free(tnc)
+            when tp == 0 as Ptr:
+                slice_free(out)
+                ptr_free(op)
+                return mcp_tool_err_json(s, a, idh, dcm_err_text(DCM_E_MEM))
+            hub_slice_puts(out, ",\"truncated\":" as Ptr)
+            when tn < ol:
+                hub_slice_puts(out, "true" as Ptr)
+            else:
+                hub_slice_puts(out, "false" as Ptr)
+            hub_slice_puts(out, ",\"text\":" as Ptr)
+            json_write_quoted(out, tp)
+            ptr_free(tp)
+        else:
+            when ol > DCM_MAX_B64:
+                slice_free(out)
+                ptr_free(op)
+                return mcp_tool_err_json(s, a, idh, "binary output exceeds 8 MiB; pass out path" as Ptr)
+            let b64: Ptr = base64_encode(op, ol)
+            hub_slice_puts(out, ",\"encoding\":\"base64\",\"base64\":" as Ptr)
+            when b64 != 0 as Ptr:
+                json_write_quoted(out, b64)
+                ptr_free(b64)
+            else:
+                hub_slice_puts(out, "\"\"" as Ptr)
+    ptr_free(op)
+    hub_slice_puts(out, "}" as Ptr)
+    slice_wbyte(out, 0)
+    let ov: HubSlice = out
+    let r: Ptr = mcp_tool_text(s, a, idh, ov.data, 0)
+    slice_free(out)
+    return r
+
+fn dcm_tool_extract(s: HubSlice, a: Ptr, idh: U64, ah: U64) -> Ptr:
+    let opc: Ptr = ptr_calloc(1, 8 as U64)
+    let nlc: Ptr = ptr_calloc(1, 4 as U64)
+    when opc == 0 as Ptr || nlc == 0 as Ptr:
+        when opc != 0 as Ptr: ptr_free(opc)
+        when nlc != 0 as Ptr: ptr_free(nlc)
+        return mcp_tool_err_json(s, a, idh, dcm_err_text(DCM_E_MEM))
+    let rc: I32 = dcm_do_convert(a, ah, "markdown" as Ptr, opc, nlc)
+    let op: Ptr = ptr_read_ptr(opc)
+    let ol: I32 = ptr_read_i32(nlc)
+    ptr_free(opc)
+    ptr_free(nlc)
+    when rc != DOC_ERR_OK:
+        return mcp_tool_err_json(s, a, idh, dcm_err_text(rc))
+    when dcm_is_text(op, ol) == false:
+        ptr_free(op)
+        return mcp_tool_err_json(s, a, idh, "extract target is binary; use convert with out" as Ptr)
+    let maxc: I32 = hub_ir_map_int(a, ah, "max_chars" as Ptr, DCM_DEF_CHARS)
+    when maxc <= 0 || maxc > DCM_HARD_CHARS:
+        maxc = DCM_DEF_CHARS
+    let tnc: Ptr = ptr_calloc(1, 4 as U64)
+    when tnc == 0 as Ptr:
+        ptr_free(op)
+        return mcp_tool_err_json(s, a, idh, dcm_err_text(DCM_E_MEM))
+    let tp: Ptr = dcm_trunc(op, ol, maxc, tnc)
+    ptr_free(tnc)
+    ptr_free(op)
+    when tp == 0 as Ptr:
+        return mcp_tool_err_json(s, a, idh, dcm_err_text(DCM_E_MEM))
+    let r: Ptr = mcp_tool_text(s, a, idh, tp, 0)
+    ptr_free(tp)
+    return r
+
+fn dcm_tool_render(s: HubSlice, a: Ptr, idh: U64, ah: U64) -> Ptr:
+    let inf: Ptr = hub_ir_map_text(a, ah, "from" as Ptr)
+    when inf == 0 as Ptr || hub_strlen(inf) == 0:
+        return mcp_tool_err_json(s, a, idh, "render: need from" as Ptr)
+    let ops: Ptr = doc_find_ops(inf)
+    when ops == 0 as Ptr:
+        return mcp_tool_err_json(s, a, idh, "render: from is not in the doc_pipe registry" as Ptr)
+    let inbuf: Ptr = ptr_calloc(1, 16 as U64)
+    when inbuf == 0 as Ptr:
+        return mcp_tool_err_json(s, a, idh, dcm_err_text(DCM_E_MEM))
+    let irc: I32 = dcm_input(a, ah, inbuf)
+    when irc != 0:
+        ptr_free(inbuf)
+        return mcp_tool_err_json(s, a, idh, dcm_err_text(irc))
+    let srcp: Ptr = ptr_read_ptr(inbuf)
+    let srcn: I32 = ptr_read_i32(ptr_add(inbuf, 8))
+    let owned: I32 = ptr_read_i32(ptr_add(inbuf, 12))
+    ptr_free(inbuf)
+    let model: Ptr = (*(ops as *DocFormatOps)).decode(srcp, srcn)
+    when owned != 0:
+        ptr_free(srcp)
+    when model == 0 as Ptr:
+        return mcp_tool_err_json(s, a, idh, "render: parse failed (input does not match from)" as Ptr)
+    let is_svg: Bool = hub_str_eq(inf, "svg" as Ptr)
+    let w: I32 = hub_ir_map_int(a, ah, "w" as Ptr, 800)
+    let h0: I32 = hub_ir_map_int(a, ah, "h" as Ptr, 0)
+    when w < 64 || w > 4096:
+        w = 800
+    let h: I32 = h0
+    when h <= 0:
+        when is_svg == true:
+            h = 600
+        else:
+            h = 20000
+    when h < 64 || h > 20000:
+        h = 600
+    let pngsl: HubSlice = slice_create(1, 1)
+    when is_svg == true:
+        let hh: I32 = h
+        when hh > 4096:
+            hh = 4096
+        let img: HubImage = hub_image_create(w as U32, hh as U32, 4 as U8, 8 as U8, HUB_IMG_FMT_RGBA as U8)
+        when img.pixels.data == 0 as Ptr:
+            ir_model_free(model)
+            ptr_free(model)
+            slice_free(pngsl)
+            return mcp_tool_err_json(s, a, idh, "render: image alloc failed" as Ptr)
+        hub_image_fill_color(img, hub_color_rgba(0 as U8, 0 as U8, 0 as U8, 0 as U8))
+        let ctx: HubCtx = hub_ctx_create()
+        let rc: I32 = svg_render_ir(img, ctx, model)
+        hub_ctx_free(ctx)
+        ir_model_free(model)
+        ptr_free(model)
+        when rc != 0:
+            hub_image_free(img)
+            slice_free(pngsl)
+            return mcp_tool_err_json(s, a, idh, "render: SVG raster failed" as Ptr)
+        pngsl = png_encode(img)
+        hub_image_free(img)
+    else:
+        let cf: Ptr = ptr_calloc(1, RDP_CFG_SIZE as U64)
+        when cf == 0 as Ptr:
+            ir_model_free(model)
+            ptr_free(model)
+            slice_free(pngsl)
+            return mcp_tool_err_json(s, a, idh, dcm_err_text(DCM_E_MEM))
+        rdp_cfg_default(cf)
+        ptr_write_i32(ptr_add(cf, RDP_CFG_W), w)
+        ptr_write_i32(ptr_add(cf, RDP_CFG_MAXH), h)
+        let fontp: Ptr = hub_ir_map_text(a, ah, "font" as Ptr)
+        when fontp == 0 as Ptr || hub_strlen(fontp) == 0:
+            fontp = hub_format("%s/../resource/LXGWWenKai-Regular.ttf" as Ptr, hub_exe_dir()) as Ptr
+        ptr_write_ptr(ptr_add(cf, RDP_CFG_FONTP), fontp)
+        let cell: Ptr = ptr_calloc(1, HUB_SLICE_SIZE as U64)
+        when cell == 0 as Ptr:
+            ptr_free(cf)
+            ir_model_free(model)
+            ptr_free(model)
+            slice_free(pngsl)
+            return mcp_tool_err_json(s, a, idh, dcm_err_text(DCM_E_MEM))
+        let rrc: I32 = renderdoc_pipe_export(model, cf, RDP_CFG_SIZE, cell)
+        ptr_free(cf)
+        ir_model_free(model)
+        ptr_free(model)
+        slice_free(pngsl)
+        when rrc != RDP_OK:
+            let fs: HubSlice = *(cell as *HubSlice)
+            slice_free(fs)
+            ptr_free(cell)
+            return mcp_tool_err_json(s, a, idh, "render: layout/raster failed" as Ptr)
+        pngsl = *(cell as *HubSlice)
+        ptr_free(cell)
+    when pngsl.data == 0 as Ptr || pngsl.len as I32 <= 0:
+        slice_free(pngsl)
+        return mcp_tool_err_json(s, a, idh, "render: raster output is empty" as Ptr)
+    let b64: Ptr = base64_encode(pngsl.data, pngsl.len as I32)
+    slice_free(pngsl)
+    when b64 == 0 as Ptr:
+        return mcp_tool_err_json(s, a, idh, "render: base64 encode failed" as Ptr)
+    let resp: Ptr = mcp_tool_image(s, a, idh, "rendered PNG" as Ptr, b64)
+    ptr_free(b64)
+    return resp
+
+fn dcm_call_tool(s: HubSlice, a: Ptr, idh: U64, root: U64) -> Ptr:
+    let nm: Ptr = mcp_tool_name(a, root)
+    let ah: U64 = mcp_tool_args(a, root)
+    when nm == 0 as Ptr:
+        return mcp_err(s, a, idh, 0 - 32602, "missing params or tool name" as Ptr)
+    DCM_LOG_TOOL = nm
+    when hub_str_eq(nm, "help" as Ptr) == true:
+        return dcm_tool_help(s, a, idh, ah)
+    when hub_str_eq(nm, "formats" as Ptr) == true:
+        return dcm_tool_formats(s, a, idh)
+    when hub_str_eq(nm, "convert" as Ptr) == true:
+        return dcm_tool_convert(s, a, idh, ah)
+    when hub_str_eq(nm, "extract" as Ptr) == true:
+        return dcm_tool_extract(s, a, idh, ah)
+    when hub_str_eq(nm, "render" as Ptr) == true:
+        return dcm_tool_render(s, a, idh, ah)
+    return mcp_err(s, a, idh, 0 - 32602, "unknown tool" as Ptr)
+
+fn dcm_tool_help(s: HubSlice, a: Ptr, idh: U64, ah: U64) -> Ptr:
+    let out: HubSlice = slice_create(1, 2048)
+    mcp_help_line(out, "docmcp 0.1.0 - document format conversion / extraction / render (doc_pipe)" as Ptr)
+    mcp_help_line(out, "Project: https://gitee.com/h3bing/bshubit" as Ptr)
+    mcp_help_line(out, "Tools: help, formats, convert, extract, render." as Ptr)
+    mcp_help_line(out, "" as Ptr)
+    mcp_help_line(out, "Input: content (UTF-8 text) OR content_b64 (binary); 32 MiB max decoded." as Ptr)
+    mcp_help_line(out, "  formats   {}  list formats + semantic core counts" as Ptr)
+    mcp_help_line(out, "  convert   {from, to, content|content_b64, out?, max_chars?}" as Ptr)
+    mcp_help_line(out, "  extract   {from, to?=markdown, content|content_b64, max_chars?}" as Ptr)
+    mcp_help_line(out, "  render    {from, content|content_b64, w?=800, h?, font?} -> PNG" as Ptr)
+    mcp_help_line(out, "" as Ptr)
+    mcp_help_line(out, "convert: text output is returned in JSON.text (truncated flag); binary output is JSON.base64" as Ptr)
+    mcp_help_line(out, " (<= 8 MiB), or written to out path. extract returns plain text." as Ptr)
+    mcp_help_line(out, "render: SVG uses svg_render_ir (w/h <= 4096); other formats use renderdocpipe." as Ptr)
+    slice_wbyte(out, 0)
+    let ov: HubSlice = out
+    let r: Ptr = mcp_tool_text(s, a, idh, ov.data, 0)
+    slice_free(out)
+    return r
+
+fn dcm_read_resource(s: HubSlice, a: Ptr, idh: U64, root: U64) -> Ptr:
+    let ph: U64 = ir_map_find(a, root, "params" as Ptr)
+    when ph == 0 as U64:
+        return mcp_err(s, a, idh, 0 - 32602, "missing params" as Ptr)
+    let uh: U64 = ir_map_find(a, ph, "uri" as Ptr)
+    when uh == 0 as U64 || ir_kind(a, uh) != IR_KIND_TEXT:
+        return mcp_err(s, a, idh, 0 - 32602, "missing uri" as Ptr)
+    let uri: Ptr = ir_text_of(a, uh)
+    when hub_str_eq(uri, "docmcp://help" as Ptr) != true:
+        return mcp_err(s, a, idh, 0 - 32602, "unknown resource uri" as Ptr)
+    let tmp: HubSlice = slice_create(1, 512)
+    mcp_help_line(tmp, "docmcp: help / formats / convert / extract / render; document MCP over doc_pipe." as Ptr)
+    slice_wbyte(tmp, 0)
+    let tv: HubSlice = tmp
+    let r: Ptr = mcp_resource_text(s, a, idh, uri, tv.data)
+    slice_free(tmp)
+    return r
+
+fn dcm_get_prompt(s: HubSlice, a: Ptr, idh: U64, root: U64) -> Ptr:
+    let ph: U64 = ir_map_find(a, root, "params" as Ptr)
+    when ph == 0 as U64:
+        return mcp_err(s, a, idh, 0 - 32602, "missing params" as Ptr)
+    let nh: U64 = ir_map_find(a, ph, "name" as Ptr)
+    when nh == 0 as U64 || ir_kind(a, nh) != IR_KIND_TEXT:
+        return mcp_err(s, a, idh, 0 - 32602, "missing prompt name" as Ptr)
+    when hub_str_eq(ir_text_of(a, nh), "doc_review" as Ptr) != true:
+        return mcp_err(s, a, idh, 0 - 32602, "unknown prompt" as Ptr)
+    let q: Ptr = "a document" as Ptr
+    let argh: U64 = ir_map_find(a, ph, "arguments" as Ptr)
+    when argh != 0 as U64:
+        let qh: U64 = ir_map_find(a, argh, "question" as Ptr)
+        when qh != 0 as U64 && ir_kind(a, qh) == IR_KIND_TEXT:
+            q = ir_text_of(a, qh)
+    let text: Ptr = hub_format("Convert/render this with docmcp: %s. Call formats to find from/to, extract to read text, or render to PNG. Report real readings." as Ptr, q) as Ptr
+    let resp: HubSlice = slice_create(1, 512)
+    hub_slice_puts(resp, "{\"jsonrpc\":\"2.0\",\"id\":" as Ptr)
+    mcp_push_id(resp, a, idh)
+    hub_slice_puts(resp, ",\"result\":{\"description\":\"review a document with docmcp\",\"messages\":[{\"role\":\"user\",\"content\":{\"type\":\"text\",\"text\":" as Ptr)
+    json_write_quoted(resp, text)
+    hub_slice_puts(resp, "}}]}}" as Ptr)
+    hub_free(text)
+    return hub_slice_finish(resp)
+
+fn dcm_handle(line: Ptr) -> Ptr:
+    let t0: I64 = hub_time_now()
+    DCM_LOG_TOOL = 0 as Ptr
+    let s: HubSlice = slice_create(1, 1024)
+    when line == 0 as Ptr || hub_strlen(line) == 0:
+        slice_free(s)
+        return 0 as Ptr
+    let m: Ptr = json_decode(line, hub_strlen(line))
+    when m == 0 as Ptr:
+        hub_slice_puts(s, "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"parse error (docmcp)\"}}" as Ptr)
+        return hub_slice_finish(s)
+    let ar: Ptr = ir_model_arena(m)
+    let rt: U64 = ir_model_root(m)
+    let idh: U64 = mcp_req_id(ar, rt)
+    let mh: U64 = mcp_req_method(ar, rt)
+    let notify: I32 = 0
+    when idh == 0 as U64:
+        notify = 1
+    let out: Ptr = 0 as Ptr
+    when mh != 0 as U64 && ir_kind(ar, mh) == IR_KIND_TEXT:
+        let meth: Ptr = ir_text_of(ar, mh)
+        when hub_str_eq(meth, "initialize" as Ptr) == true:
+            out = mcp_result(s, ar, idh, DCM_INIT_JSON as Ptr)
+        else when hub_str_eq(meth, "tools/list" as Ptr) == true:
+            out = mcp_result(s, ar, idh, DCM_TOOLS_JSON as Ptr)
+        else when hub_str_eq(meth, "tools/call" as Ptr) == true:
+            out = dcm_call_tool(s, ar, idh, rt)
+        else when hub_str_eq(meth, "ping" as Ptr) == true:
+            out = mcp_result(s, ar, idh, "{}" as Ptr)
+        else when hub_str_eq(meth, "resources/list" as Ptr) == true:
+            out = mcp_result(s, ar, idh, DCM_RES_LIST as Ptr)
+        else when hub_str_eq(meth, "resources/read" as Ptr) == true:
+            out = dcm_read_resource(s, ar, idh, rt)
+        else when hub_str_eq(meth, "prompts/list" as Ptr) == true:
+            out = mcp_result(s, ar, idh, DCM_PROMPTS_LIST as Ptr)
+        else when hub_str_eq(meth, "prompts/get" as Ptr) == true:
+            out = dcm_get_prompt(s, ar, idh, rt)
+        else:
+            when idh != 0 as U64:
+                out = mcp_err(s, ar, idh, 0 - 32601, "method not found" as Ptr)
+    else:
+        out = mcp_err(s, ar, idh, 0 - 32600, "invalid request" as Ptr)
+    when notify != 0:
+        when out != 0 as Ptr:
+            ptr_free(out)
+        out = 0 as Ptr
+    when DCM_LOG != 0:
+        let meth2: Ptr = "-" as Ptr
+        when mh != 0 as U64 && ir_kind(ar, mh) == IR_KIND_TEXT:
+            meth2 = ir_text_of(ar, mh)
+        let tool2: Ptr = DCM_LOG_TOOL
+        when tool2 == 0 as Ptr:
+            tool2 = "-" as Ptr
+        hub_fprintf(hub_stderr(), "docmcp method=%s tool=%s ms=%lld\n" as Ptr, meth2, tool2, hub_time_now() - t0)
+        hub_fflush(hub_stderr())
+    ir_model_free(m)
+    ptr_free(m)
+    return out
+
+const DCM_INIT_JSON = "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{},\"resources\":{},\"prompts\":{}},\"serverInfo\":{\"name\":\"docmcp\",\"version\":\"0.1.0\",\"websiteUrl\":\"https://gitee.com/h3bing/bshubit\"},\"instructions\":\"docmcp (https://gitee.com/h3bing/bshubit) converts, extracts and renders 58 document formats via the doc_pipe unified IR. Call formats to list formats, convert from/to with content or content_b64, extract to markdown/txt for plain text, render to PNG. Binary input/output uses base64; set out to write large binary outputs.\"}"
+
+const DCM_TOOLS_JSON = "{\"tools\":[{\"name\":\"help\",\"description\":\"Start here. docmcp manual and tool shapes.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"topic\":{\"type\":\"string\"}}}},{\"name\":\"formats\",\"description\":\"List the doc_pipe format registry (names + semantic core counts: prose/tree/list/table/graphic).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},{\"name\":\"convert\",\"description\":\"Convert between registered formats. content=UTF-8 text or content_b64=base64 binary input. Text output returns JSON.text (+truncated); binary output returns JSON.base64 (<=8 MiB) or is written when out is given.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"from\":{\"type\":\"string\"},\"to\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"},\"content_b64\":{\"type\":\"string\"},\"out\":{\"type\":\"string\"},\"max_chars\":{\"type\":\"integer\"}},\"required\":[\"from\",\"to\"]}},{\"name\":\"extract\",\"description\":\"Extract document text as Markdown (default) or another text format. Returns plain text; use convert with out for binary outputs.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"from\":{\"type\":\"string\"},\"to\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"},\"content_b64\":{\"type\":\"string\"},\"max_chars\":{\"type\":\"integer\"}},\"required\":[\"from\"]}},{\"name\":\"render\",\"description\":\"Render a document to PNG (SVG via svg_render_ir; other formats via renderdocpipe). Returns MCP image content.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"from\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"},\"content_b64\":{\"type\":\"string\"},\"w\":{\"type\":\"integer\"},\"h\":{\"type\":\"integer\"},\"font\":{\"type\":\"string\"}},\"required\":[\"from\"]}}]}"
+
+const DCM_RES_LIST = "{\"resources\":[{\"uri\":\"docmcp://help\",\"name\":\"docmcp manual\",\"mimeType\":\"text/plain\"}]}"
+const DCM_PROMPTS_LIST = "{\"prompts\":[{\"name\":\"doc_review\",\"description\":\"Review or convert a document with docmcp\",\"arguments\":[{\"name\":\"question\",\"description\":\"what to check or convert\",\"required\":true}]}]}"

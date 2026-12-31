@@ -1,0 +1,220 @@
+# ================================================================
+# @title: SfxPack — 把目录打成自解压可执行文件
+# @layer: L6-app/sfx
+# @category: app
+# @description: 用法 `sfxpack <shell> <dir> <out> <entry>`：递归把 `<dir>` 打成
+#   ZIP（HUB_ZIP_DEFLATE）作为载荷，追加到外壳原生 ELF/PE 之后，再写 32 字节
+#   尾部（hub_sfx）；`<entry>` 是载荷内相对路径，写入尾部供 sfx_stub 启动。
+#   尾部 magic 与描述由 hub_sfx 定义，加载器会忽略 ELF/PE 之后的 overlay，故产物仍是合法
+#   可执行文件。外壳由 `bshost L6-app/sfx/sfx_stub.bs -o bin/sfxstub` 产出。
+# @related: L6-app/sfx/sfx_stub.bs, L4-domain/binary/hub_sfx.bs, L4-domain/compression/hub_zip.bs
+# @ai_keywords: sfx, 自解压, 打包, zip, 载荷, trailer, L6
+# @usage: bin/sfxpack bin/sfxstub payload_dir app.sfx hello [描述]
+# @complexity: medium
+# @score: doc=4 fn=4 perf=2 test=2 avg=3.00 grade=A trust=yes
+# ================================================================
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_text.bs"
+import "L1-base/hub_crc32.bs"
+import "L4-domain/system/hub_file.bs"
+import "L4-domain/compression/hub_zip.bs"
+import "L4-domain/binary/hub_sfx.bs"
+
+const SP_MAX_FILE: I64 = 268435456 as I64
+const SP_MAX_DEPTH: I32 = 32
+const SP_MAX_ZIP: I64 = 536870912 as I64
+
+view SpName:
+    name: Ptr @ 0
+    next: Ptr @ 8
+
+const SP_NAME_SIZE = 16
+
+fn sp_dup(s: Ptr) -> Ptr:
+    when s == 0 as Ptr:
+        return 0 as Ptr
+    let n: I32 = hub_strlen(s)
+    let p: Ptr = hub_heap_alloc((n + 1) as U64)
+    when p == 0 as Ptr:
+        return 0 as Ptr
+    ptr_memcpy(p, s, n as U64)
+    ptr_write_u8(ptr_add(p, n), 0 as U8)
+    return p
+
+fn sp_name_add(head: Ptr, name: Ptr) -> Ptr:
+    let n: Ptr = ptr_calloc(SP_NAME_SIZE as U64, 1)
+    when n == 0 as Ptr:
+        return head
+    *(n as *SpName) = SpName { name: name, next: head }
+    return n
+
+fn sp_names_free(head: Ptr) -> Void:
+    let cur: Ptr = head
+    loop:
+        when cur == 0 as Ptr:
+            break
+        let nx: Ptr = *(ptr_add(cur, 8) as *Ptr)
+        hub_heap_free(*(cur as *Ptr))
+        ptr_free(cur)
+        cur = nx
+    return
+
+# 整读文件；空文件也返回 1 字节缓冲并把 *out_n 写 0。
+fn sp_read_file(path: Ptr, out_n: Ptr) -> Ptr:
+    when path == 0 as Ptr || out_n == 0 as Ptr:
+        return 0 as Ptr
+    let sz: I64 = hub_file_size(path)
+    when sz < 0 as I64 || sz > SP_MAX_FILE:
+        *(out_n as *I32) = 0
+        return 0 as Ptr
+    when sz == 0 as I64:
+        *(out_n as *I32) = 0
+        return ptr_calloc(1 as U64, 1 as U64)
+    return hub_file_read_all(path, sz as I32, out_n)
+
+# 递归把 dir 下的文件按相对路径加进 zip；返回更新后的名字链表（名字被 zip 借用）。
+fn sp_walk(z: HubZip, root: Ptr, dir: Ptr, depth: I32, head: Ptr) -> Ptr:
+    when depth > SP_MAX_DEPTH:
+        return head
+    let d: Ptr = hub_opendir(dir)
+    when d == 0 as Ptr:
+        return head
+    let h: Ptr = head
+    loop:
+        let ent: Ptr = hub_readdir(d)
+        when ent == 0 as Ptr:
+            break
+        let nm: Ptr = hub_dir_name(ent)
+        when nm == 0 as Ptr:
+            continue
+        when hub_str_eq(nm, "." as Ptr) == true || hub_str_eq(nm, ".." as Ptr) == true:
+            continue
+        let child: Ptr = hub_format("%s/%s" as Ptr, dir, nm) as Ptr
+        when hub_dir_is_dir(ent) != 0:
+            h = sp_walk(z, root, child, depth + 1, h)
+        else:
+            let cell: Ptr = ptr_calloc(1 as U64, 4 as U64)
+            when cell == 0 as Ptr:
+                continue
+            let data: Ptr = sp_read_file(child, cell)
+            when data != 0 as Ptr:
+                let n: I32 = *(cell as *I32)
+                let rl: I32 = hub_strlen(root)
+                let cl: I32 = hub_strlen(child)
+                when cl > rl + 1:
+                    let rel: Ptr = ptr_add(child, rl + 1)
+                    let dup: Ptr = sp_dup(rel)
+                    when dup != 0 as Ptr:
+                        h = sp_name_add(h, dup)
+                        hub_zip_add(z, dup, data, n as U64, HUB_ZIP_DEFLATE as U8, false)
+                ptr_free(data)
+            ptr_free(cell)
+    hub_closedir(d)
+    return h
+
+fn sp_usage() -> Void:
+    hub_println("usage: sfxpack <shell> <payload_dir> <out> <entry> [desc]" as Ptr)
+    hub_println("  shell       由 bshost 编译的原生 ELF/PE（含 sfx_stub 逻辑）" as Ptr)
+    hub_println("  payload_dir 要打包的目录（相对路径保留）" as Ptr)
+    hub_println("  out         产出的自解压可执行文件" as Ptr)
+    hub_println("  entry       载荷内入口的相对路径（如 hello 或 app/run）" as Ptr)
+    hub_println("  desc        可选，写进尾部的人类可读描述（binmcp/strings 可见）" as Ptr)
+    return
+
+fn main() -> I32:
+    let argc: I32 = hub_argc()
+    when argc < 5:
+        sp_usage()
+        return 2
+    let shell: Ptr = hub_argv(1)
+    let dir: Ptr = hub_argv(2)
+    let out: Ptr = hub_argv(3)
+    let entry: Ptr = hub_argv(4)
+    let desc: Ptr = "bsfx self-extracting zip payload" as Ptr
+    when argc >= 6:
+        desc = hub_argv(5)
+    when sfx_rel_ok(entry) == false:
+        hub_println("sfxpack: 入口必须是相对路径（无 .. / 反斜杠 / 盘符）" as Ptr)
+        return 2
+    let entry_abs: Ptr = hub_format("%s/%s" as Ptr, dir, entry) as Ptr
+    when hub_file_exists(entry_abs) == false:
+        hub_println(hub_format("sfxpack: 载荷里没有入口 %s" as Ptr, entry) as Ptr)
+        return 2
+
+    let z: HubZip = hub_zip_create(4096)
+    let names: Ptr = sp_walk(z, dir, dir, 0, 0 as Ptr)
+
+    let est: I64 = z.total_size as I64 + (z.entry_count as I64) * 2048 as I64 + 65536 as I64
+    when est > SP_MAX_ZIP:
+        sp_names_free(names)
+        hub_zip_free(z)
+        hub_println("sfxpack: 载荷过大" as Ptr)
+        return 1
+    let cap: I32 = est as I32
+    let zbuf: Ptr = ptr_calloc(cap as U64, 1 as U64)
+    when zbuf == 0 as Ptr:
+        sp_names_free(names)
+        hub_zip_free(z)
+        hub_println("sfxpack: 内存不足" as Ptr)
+        return 1
+    let zn: I32 = hub_zip_encode(z, zbuf, cap)
+    when zn < 0:
+        sp_names_free(names)
+        hub_zip_free(z)
+        ptr_free(zbuf)
+        hub_println(hub_format("sfxpack: zip 编码失败 rc=%d" as Ptr, zn) as Ptr)
+        return 1
+
+    let scell: Ptr = ptr_calloc(1 as U64, 4 as U64)
+    let sdata: Ptr = sp_read_file(shell, scell)
+    when sdata == 0 as Ptr:
+        sp_names_free(names)
+        hub_zip_free(z)
+        ptr_free(zbuf)
+        ptr_free(scell)
+        hub_println("sfxpack: 读不到外壳" as Ptr)
+        return 1
+    let sn: I32 = *(scell as *I32)
+    ptr_free(scell)
+
+    let tr: Ptr = ptr_calloc(SFX_TRAILER_SIZE as U64, 1 as U64)
+    when tr == 0 as Ptr:
+        sp_names_free(names)
+        hub_zip_free(z)
+        ptr_free(zbuf)
+        ptr_free(sdata)
+        hub_println("sfxpack: 内存不足" as Ptr)
+        return 1
+    sfx_trailer_build(tr, zn as U64, hub_crc32(zbuf, zn), desc, entry)
+
+    let f: Ptr = hub_fopen(out, "wb" as Ptr)
+    when f == 0 as Ptr:
+        sp_names_free(names)
+        hub_zip_free(z)
+        ptr_free(zbuf)
+        ptr_free(sdata)
+        ptr_free(tr)
+        hub_println(hub_format("sfxpack: 写不出 %s" as Ptr, out) as Ptr)
+        return 1
+    let ok: I32 = 1
+    when hub_fwrite(sdata, 1 as U64, sn as U64, f) != sn as U64:
+        ok = 0
+    when hub_fwrite(zbuf, 1 as U64, zn as U64, f) != zn as U64:
+        ok = 0
+    when hub_fwrite(tr, 1 as U64, SFX_TRAILER_SIZE as U64, f) != SFX_TRAILER_SIZE as U64:
+        ok = 0
+    hub_fclose(f)
+
+    sp_names_free(names)
+    hub_zip_free(z)
+    ptr_free(zbuf)
+    ptr_free(sdata)
+    ptr_free(tr)
+    when ok == 0:
+        hub_println("sfxpack: 写出不完整" as Ptr)
+        return 1
+    hub_chmod(out, 493 as U32)
+    hub_println(hub_format("sfxpack: %s（shell %d + payload %d）" as Ptr, out, sn, zn) as Ptr)
+    return 0

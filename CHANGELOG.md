@@ -52,6 +52,13 @@ Definition of Done 为准。DoD 第 5 条要求「有 CHANGELOG、有 tag」—�
 - 字幕：SRT、WebVTT、ASS/SSA（覆盖块与转义、画图模式明拒）、TTML/IMSC（实体、时钟与偏移时间；读写两侧）
 - 文档：XML（命名空间作用域 / CDATA / DOCTYPE 明拒）、CSV 方言、LaTeX、
   reStructuredText、protobuf（wire 层 + 描述符驱动解码）
+- 二进制细粒度（2026-12-30）：ELF 动态依赖（DT_NEEDED/SONAME/RPATH/RUNPATH）、
+  note/build-id、符号 bind/visibility/defined、`.comment`；PE 16 个数据目录、
+  资源叶节点数、重定位块数、debug 项数与 CodeView PDB 路径。
+- 地理信息（2026-12-30）：WGS84 点/包围盒/折线、球面距离/方位角/目的地/中点、
+  球面环面积、点在多边形内（含洞、跨 180° 经线）、Web Mercator 与 XYZ 瓦片、
+  GCJ-02/BD-09 与 WGS84 互转；`hub_route.bs` 点图 + Dijkstra 最短路（吸附/有向/自定义边权）；
+  GeoJSON（RFC 7946 九种形状）校验并挂 `doc_pipe`
 - 结构：JSON、FlatBuffers 只读层、Arrow IPC Stream、BSON
 - 机器学习（2026-12-21）：张量 / 稀疏（含 N 维 COO）/ 算子（卷积、池化、广播）、模型容器与 BML1、
   GGUF 读写（常见量化全收）与权重缓存、safetensors 读写、ONNX 权重导入、字节级 BPE、
@@ -61,6 +68,60 @@ Definition of Done 为准。DoD 第 5 条要求「有 CHANGELOG、有 tag」—�
 - 网络：HTTP/TLS、SMTP/POP3/IMAP/FTP/MQTT/Redis、SSH（含 X25519，2026-11-17 落地，
   `_unimplemented/` 已清空）、SSE、JSON-RPC
 
+
+### 2026-12-30 sfx：自解压可执行文件工具链
+
+- **交付件**：`bin/sfxstub`（原生外壳）+ `bin/sfxpack`（打包器），`make sfx` /
+  `make sfxstub` / `make sfxpack`；实现 `L6-app/sfx/`（`sfx_stub` / `sfx_pack`），
+  尾部格式 `L4-domain/binary/hub_sfx.bs`（同时被 `hub_binary` 识别），内核复用
+  `L4-domain/compression/hub_zip.bs`。
+- **产物**：`[原生 stub][ZIP 载荷][128B trailer]` 的单文件；ELF/PE 加载器忽略尾部 overlay，
+  运行即解包到 `$TMPDIR/bsfx-<crc>`、`chdir` 进去再 `exec` 内层程序，参数/退出码透传。
+- **标识/接入**：128B 尾部（magic `BSSFX002` + version/method/payload_len/crc32/desc/entry）
+  由 `L4-domain/binary/hub_sfx.bs` 定义；`hub_binary_sfx_probe` 在格式解析成功后识别，
+  `HubBinary` 新增 `sfx_*` 字段；`binmcp info` 回 `sfx` 对象；外壳支持 `--bsfx-info`，
+  并带稳定 banner `"BSFX self-extracting binary v2 (zip payload)"`（`strings` 可见）。
+- **共享**：`hub_file_write_all` 收进 `L4-domain/system/hub_file.bs`，backup 与 sfx 共用
+  同一份「整写文件」实现；sfx 不新增结构重复簇。
+- **门禁**：`tests/sfx_gate.sh`（编译内层 → 打包 → 解包/参数/退出码/资源落盘/--bsfx-info/
+  裸 stub 拒绝）；`tests/cases/binary_detail.bs` 增 SFX 尾部识别 7 条判线。
+
+### 2026-12-31 docmcp：文档处理 MCP
+
+- **交付件**：`bin/docmcp`（`make docmcp` / `make mcp` / `make install`），stdio 一行一条
+  JSON-RPC；入口 `L6-app/agent/mcp/docmcp.bs`，协议/工具在 `docmcp_lib.bs`。
+- **五个工具**：`help` / `formats`（doc_pipe 58 格式清单 + 核心计数）/ `convert`（任意注册
+  格式互转；`content_b64` 二进制入参、`out` 落盘、二进制输出 base64 ≤8 MiB）/
+  `extract`（任意格式 → 纯文本/Markdown）/ `render`（文档 → PNG image content；SVG 走
+  `svg_render_ir`，其余走 `renderdocpipe`）。
+- **边界**：不执行宏/不联网；入参解码后 32 MiB；解析失败/格式对不支持回 `isError:true`。
+- **门禁**：`tests/cases/docmcp.bs`（25 条判线），覆盖 convert/extract/render/错误路径。
+
+### 2026-12-30 binmcp：二进制结构查询 MCP
+
+- **交付件**：`bin/binmcp`（`make binmcp` / `make mcp` / `make install`），stdio 一行一条
+  JSON-RPC；入口 `L6-app/agent/mcp/binmcp.bs`，协议/工具在 `binmcp_lib.bs`。
+- **五个工具**：`help` / `info`（格式/位宽/入口/依赖与符号计数/build-id/PDB）、
+  `sections`（节表）、`symbols`（符号/导入/导出/动态依赖筛选）、`deps`（ELF 动态依赖 + PE 导入模块）。
+- **只读**：不执行、不加载、不反汇编、不反编译、不验签；文件上限 256 MiB。
+- **门禁**：`tests/cases/binmcp.bs`（28 条判线），夹具 `elf_detail.bin` / `pe_detail.exe`。
+
+### 2026-12-30 gismcp：GIS 量算与 GeoJSON 的 MCP
+
+参考 sdfmcp 的 stdio / JSON-RPC 骨架，把 `hub_geo` 与 GeoJSON 暴露成第六个 MCP 交付件：
+
+- **交付件**：`bin/gismcp`（`make gismcp` / `make mcp` / `make install`），stdio 一行一条
+  JSON-RPC；`--no-arena` 构建。入口 `L6-app/agent/mcp/gismcp.bs`，协议/工具在 `gismcp_lib.bs`。
+- **四个工具**：`help`（手册/操作目录）、`calc`（无状态扁平 op 表：point/path/distance/
+  bearing/destination/midpoint/bbox/length/area/contains/transform/mercator/tile，逐条回执）、
+  `geojson`（stats/validate/normalize）、`render`（GeoJSON → PNG/SVG 地图 + image content）、
+  `route`（节点 + 边 Dijkstra 最短路，返回路径/距离/可直接渲染的 GeoJSON）。
+- **回执**：`calc` 每条 result 带 index/op/id/value；坏 op 给 index/op/code/field/message；
+  `render` 回 PNG base64 + 尺寸/要素/位置/字节读数，`path` 可选落盘。
+- **门禁**：`tests/cases/gismcp.bs`（46 条判线）覆盖协议、schema、量算、边界 -1、
+  CRS/瓦片、自动 id、无状态、GeoJSON 正负例、PNG 尺寸/落盘/墨迹、resources/prompts。
+- **文档**：`docs/gismcp.md`；`README.md` 的 MCP 清单、`L6-app/agent/mcp/README.md`、
+  `Makefile` 的 `make mcp` 行同步。
 
 ### 2026-12-24 guimcp：A2UI GUI 渲染 MCP（写帧 → 出图 → 改帧）
 

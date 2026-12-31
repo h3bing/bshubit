@@ -227,8 +227,8 @@ INJECTIONS = [
     # ---------------- 分派：L4-domain/binary/hub_binfmt.bs ----------------
     # 27. PE 分派接到 ELF 解析器上 ⇒ 两份 .exe 一律 REJECT。
     ('dispatch_pe_to_elf', 2,
-     "    when fmt == HUB_BINFMT_PE:\n        return hub_pe_parse(data, n)",
-     "    when fmt == HUB_BINFMT_PE:\n        return hub_elf_parse(data, n)",
+     "    else when fmt == HUB_BINFMT_PE:\n        b = hub_pe_parse(data, n)",
+     "    else when fmt == HUB_BINFMT_PE:\n        b = hub_elf_parse(data, n)",
      ['pe32.exe !! REJECT', 'pe64.exe !! REJECT',
       'pe_dirs_short.exe !! REJECT', '拒错码得到 -2']),
 
@@ -279,8 +279,8 @@ INJECTIONS = [
     #     夹具，检测判据放宽也只在「有夹具才红」的土壤里长出根）。本轮补齐了 `macho_le.bin`
     #     夹具 + `hub_macho_parse` 实现 + 接受档 / 拒解档，缺口随之**填平** ⇒ 转正常注入。
     ('macho_dispatch_to_elf', 2,
-     "    when fmt == HUB_BINFMT_MACHO:\n        return hub_macho_parse(data, n)",
-     "    when fmt == HUB_BINFMT_MACHO:\n        return hub_elf_parse(data, n)",
+     "    else when fmt == HUB_BINFMT_MACHO:\n        b = hub_macho_parse(data, n)",
+     "    else when fmt == HUB_BINFMT_MACHO:\n        b = hub_elf_parse(data, n)",
      ['macho_le.bin !! REJECT', 'macho_le: 拒错码得到 -2',
       'macho32_le.bin !! REJECT', 'macho32_be.bin !! REJECT',
       'macho_fat.bin !! REJECT', 'macho_main.bin !! REJECT',

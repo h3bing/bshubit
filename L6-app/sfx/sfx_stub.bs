@@ -1,0 +1,192 @@
+# ================================================================
+# @title: SfxStub — 自解压可执行文件的启动器
+# @layer: L6-app/sfx
+# @category: app
+# @description: 由 bshost 编译成原生 ELF/PE 后作为 sfx 外壳；运行时读自身（Linux
+#   `/proc/self/exe`，否则 argv[0]）→ 验尾部 magic → 读尾部 entry/desc →
+#   `hub_zip_parse` 载荷 → 逐条目解到 `$TMPDIR/bsfx-<crc>`（条目名过 sfx_rel_ok，
+#   防 zip-slip）→ chmod +x → chdir 到解包根 → `hub_execvp` 启动，转发自身 argv[1..]。
+#   `--bsfx-info` 只打印尾部标识/描述/入口，不解包；Linux 上 exec 会替换当前进程，
+#   Windows 上 hub_execvp 起子进程并等待，回传退出码。
+# @related: L6-app/sfx/sfx_pack.bs, L4-domain/binary/hub_sfx.bs, L4-domain/compression/hub_zip.bs
+# @ai_keywords: sfx, 自解压, 启动器, 解包, exec, trailer, L6
+# @usage: bin/sfxstub（需先由 sfxpack 追加载荷）；产物 `./app [args...]`
+# @complexity: medium
+# @score: doc=4 fn=4 perf=2 test=2 avg=3.00 grade=A trust=yes
+# ================================================================
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_text.bs"
+import "L2-structure/hub_path.bs"
+import "L4-domain/system/hub_file.bs"
+import "L4-domain/compression/hub_zip.bs"
+import "L4-domain/binary/hub_sfx.bs"
+
+# 稳定的可读标识：`strings <产物>` 能看到；`--bsfx-info` 也以它开头。
+const SFX_BANNER: Ptr = "BSFX self-extracting binary v2 (zip payload)" as Ptr
+
+fn ss_err(msg: Ptr) -> Void:
+    hub_fprintf(hub_stderr(), "sfx: %s\n" as Ptr, msg)
+    hub_fflush(hub_stderr())
+    return
+
+# 自身路径：Linux 走 /proc/self/exe（绝对、抗 PATH/软链），其余回退 argv[0]。
+fn ss_self_path() -> Ptr:
+    when hub_file_exists("/proc/self/exe" as Ptr) == true:
+        return "/proc/self/exe" as Ptr
+    return hub_argv(0)
+
+fn ss_temp_root(crc: U32) -> Ptr:
+    let base: Ptr = 0 as Ptr
+    let tv: Ptr = hub_getenv("TMPDIR" as Ptr)
+    when tv != 0 as Ptr && hub_strlen(tv) > 0:
+        base = tv
+    when base == 0 as Ptr:
+        let t2: Ptr = hub_getenv("TEMP" as Ptr)
+        when t2 != 0 as Ptr && hub_strlen(t2) > 0:
+            base = t2
+    when base == 0 as Ptr:
+        let t3: Ptr = hub_getenv("TMP" as Ptr)
+        when t3 != 0 as Ptr && hub_strlen(t3) > 0:
+            base = t3
+    when base == 0 as Ptr:
+        base = "/tmp" as Ptr
+    return hub_format("%s/bsfx-%08x" as Ptr, base, crc) as Ptr
+
+# 解包：条目名安全校验后按相对路径落盘。
+fn ss_extract(z: HubZip, root: Ptr) -> I32:
+    let e: Ptr = z.entries
+    loop:
+        when e == 0 as Ptr:
+            break
+        let ev: HubZipEntry = *(e as *HubZipEntry)
+        let nx: Ptr = ev.next
+        when sfx_rel_ok(ev.name) == false:
+            ss_err("载荷含不安全条目名" as Ptr)
+            return 4
+        let dst: Ptr = hub_format("%s/%s" as Ptr, root, ev.name) as Ptr
+        when ev.is_dir:
+            hub_path_mkdirs(dst, 493 as U32)
+        else:
+            when ev.size > 268435456 as U64:
+                ss_err("载荷条目过大" as Ptr)
+                return 8
+            let sz: I32 = ev.size as I32
+            let buf: Ptr = ptr_calloc((sz + 1) as U64, 1 as U64)
+            when buf == 0 as Ptr:
+                ss_err("内存不足" as Ptr)
+                return 5
+            let rd: I32 = hub_zip_entry_data(z, e, buf, sz)
+            when rd < 0:
+                ptr_free(buf)
+                ss_err("载荷条目读取失败" as Ptr)
+                return 6
+            hub_path_mkparents(dst, 493 as U32)
+            let wr: I32 = hub_file_write_all(dst, buf, rd)
+            ptr_free(buf)
+            when wr != 0:
+                ss_err("写解包文件失败" as Ptr)
+                return 7
+        e = nx
+    return 0
+
+# `--bsfx-info`：不解包，只打印尾部标识/描述/入口，便于人工与脚本识别。
+fn ss_info(tr: Ptr) -> Void:
+    hub_println(SFX_BANNER)
+    hub_println(hub_format("version=%d method=%d payload_len=%lld crc32=%08x" as Ptr,
+        sfx_trailer_version(tr) as I32, sfx_trailer_method(tr) as I32,
+        sfx_trailer_len(tr), sfx_trailer_crc(tr)) as Ptr)
+    hub_println(hub_format("entry=%s" as Ptr, sfx_trailer_entry(tr)) as Ptr)
+    hub_println(hub_format("desc=%s" as Ptr, sfx_trailer_desc(tr)) as Ptr)
+    return
+
+fn main() -> I32:
+    let path: Ptr = ss_self_path()
+    let sz: I64 = hub_file_size(path)
+    when sz < SFX_TRAILER_SIZE as I64:
+        ss_err("不是自解压文件（缺少尾部）" as Ptr)
+        return 1
+    let cell: Ptr = ptr_calloc(1 as U64, 4 as U64)
+    when cell == 0 as Ptr:
+        ss_err("内存不足" as Ptr)
+        return 1
+    let data: Ptr = hub_file_read_all(path, sz as I32, cell)
+    when data == 0 as Ptr:
+        ptr_free(cell)
+        ss_err("读不到自身" as Ptr)
+        return 1
+    let n: I32 = *(cell as *I32)
+    ptr_free(cell)
+    when n < SFX_TRAILER_SIZE:
+        ptr_free(data)
+        ss_err("不是自解压文件（尾部越界）" as Ptr)
+        return 1
+    let tr: Ptr = ptr_add(data, n - SFX_TRAILER_SIZE)
+    when sfx_trailer_is(tr) == false:
+        ptr_free(data)
+        ss_err("不是自解压文件（magic 不符）" as Ptr)
+        return 1
+    when sfx_trailer_version(tr) != SFX_VERSION:
+        ptr_free(data)
+        ss_err("不支持的自解压尾部版本" as Ptr)
+        return 1
+    let argc0: I32 = hub_argc()
+    when argc0 >= 2:
+        when hub_str_eq(hub_argv(1), "--bsfx-info" as Ptr) == true:
+            ss_info(tr)
+            ptr_free(data)
+            return 0
+    let plen: U64 = sfx_trailer_len(tr)
+    when plen > (n - SFX_TRAILER_SIZE) as U64:
+        ptr_free(data)
+        ss_err("载荷长度越界" as Ptr)
+        return 1
+    let payload: Ptr = ptr_add(data, n - SFX_TRAILER_SIZE - plen as I32)
+    let z: HubZip = hub_zip_parse(payload, plen as I32)
+    when z.last_error != 0:
+        ptr_free(data)
+        ss_err("载荷不是合法 ZIP" as Ptr)
+        return 1
+
+    let root: Ptr = ss_temp_root(sfx_trailer_crc(tr))
+    hub_path_mkdirs(root, 493 as U32)
+    let rx: I32 = ss_extract(z, root)
+    when rx != 0:
+        hub_zip_free(z)
+        ptr_free(data)
+        return rx
+
+    let rel: Ptr = sfx_trailer_entry(tr)
+    when sfx_rel_ok(rel) == false:
+        hub_zip_free(z)
+        ptr_free(data)
+        ss_err("尾部入口路径非法" as Ptr)
+        return 3
+    let entry: Ptr = hub_format("%s/%s" as Ptr, root, rel) as Ptr
+    hub_zip_free(z)
+    ptr_free(data)
+    hub_chmod(entry, 493 as U32)
+    hub_chdir(root)
+
+    let argc: I32 = hub_argc()
+    let av: Ptr = ptr_calloc((argc + 2) as U64, 8 as U64)
+    when av == 0 as Ptr:
+        ss_err("内存不足" as Ptr)
+        return 1
+    *(av as *Ptr) = entry
+    let slot: I32 = 1
+    let i: I32 = 1
+    loop:
+        when i >= argc:
+            break
+        *(ptr_add(av, slot * 8) as *Ptr) = hub_argv(i)
+        slot = slot + 1
+        i = i + 1
+    *(ptr_add(av, slot * 8) as *Ptr) = 0 as Ptr
+
+    let rc: I32 = hub_execvp(entry, av)
+    when rc < 0:
+        ss_err(hub_format("启动 %s 失败（rc=%d）" as Ptr, entry, rc) as Ptr)
+        return 1
+    return rc

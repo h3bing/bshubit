@@ -53,7 +53,17 @@
 | `exports` | @ 312 | HubSlice | HUB_BIN_EXPORT* |
 | `last_error` | @ 368 | I32 | HUB_BIN_ERR_* |
 | `source_size` | @ 372 | I32 | 输入字节数 |
-| `HUB_BINARY_SIZE` | = 376 | — | 根结构总大小 |
+| `deps` | @ 376 | HubSlice | HUB_BIN_DEP*（ELF DT_NEEDED/SONAME/RPATH/RUNPATH） |
+| `dirs` | @ 432 | HubSlice | HUB_BIN_DIR*（PE 数据目录 0..15） |
+| `notes` | @ 488 | HubSlice | HUB_BIN_NOTE*（ELF SHT_NOTE） |
+| `build_id` | @ 544 | Ptr | ELF GNU build-id 十六进制字符串 |
+| `comment` | @ 552 | Ptr | ELF `.comment` 首条字符串 |
+| `pdb` | @ 560 | Ptr | PE CodeView 的 PDB 路径 |
+| `resource_count` | @ 568 | I32 | PE 资源树叶节点数 |
+| `reloc_blocks` | @ 572 | I32 | PE 重定位块数 |
+| `debug_entries` | @ 576 | I32 | PE debug directory 项数 |
+| `reserved3` | @ 580 | I32 | 保留，必须为 0 |
+| `HUB_BINARY_SIZE` | = 584 | — | 根结构总大小 |
 
 **子结构尺寸**：
 
@@ -64,6 +74,9 @@
 | HubBinSymbol | 72 字节 |
 | HubBinImport | 72 字节 |
 | HubBinExport | 72 字节 |
+| HubBinDep | 56 字节 |
+| HubBinDir | 56 字节 |
+| HubBinNote | 72 字节 |
 
 ### 资源上限
 
@@ -95,6 +108,8 @@
 | HUB_BIN_KIND_CORE | 4 | core dump |
 | HUB_BIN_KIND_DLL | 5 | Windows DLL |
 
+类型段位（`core.bs`）：`HUB_BINARY=1400`、`HUB_BIN_SECTION=1401`、`HUB_BIN_SEGMENT=1402`、`HUB_BIN_SYMBOL=1403`、`HUB_BIN_IMPORT=1404`、`HUB_BIN_EXPORT=1405`、`HUB_BIN_DEP=1406`、`HUB_BIN_DIR=1407`、`HUB_BIN_NOTE=1408`。
+
 ### 错误码
 
 | 错误码 | 值 | 说明 |
@@ -117,12 +132,36 @@
 
 - **ELF32/ELF64、小端/大端**：通过 `/bin/ls` 实测成功，输出示例：`fmt=1 bits=64 endian=1 kind=2 machine=62 entry=27312`
 - **PE32/PE32+**：通过自建夹具验证，导入 `ExitProcess`+序号 7，导出 `Demo`（PE32） / `Forwarded -> OTHER.Func`（PE64）
+- **细粒度字段真机/夹具读数（2026-12-30）**：`/bin/ls` 实测 `deps=2`（`libselinux.so.1`、`libc.so.6`）、
+  `notes=3`、`build_id=897f49cafa98c11d63e619e7e40352f855249c13`、`symbols=123`；
+  `tcc/libtcc.dll` 实测 `reloc_blocks=3`；自建 `pe_detail.exe` 实测
+  `resource_count=1`、`reloc_blocks=1`、`debug_entries=1`、`pdb=C:\test\demo.pdb`。
+  门禁 `tests/cases/binary_detail.bs`（34 格）逐项钉这些读数。
 - **Mach-O 32/64 位 + 大小端 + FAT 首架构 + `LC_MAIN` 入口点**（T-BIN-MACHO，`bug.md §308/§309/§315/§316`）：自建夹具验证，`LC_SEGMENT`/`LC_SEGMENT_64` 2 节 / `LC_SYMTAB` 2 符号 + 串表名 / 映像基址；入口 `entryoff` 相对 `__TEXT` 起点换算为绝对地址（`macholib` 的 `entry_point_command` 独立读出 0x100）；32 位节表 68 字节、`nlist` 12 字节，大端以 `MH_CIGAM` 开头、FAT 头与 `fat_arch` 按大端读；符号名偏移 `n_strx` 越出串表按 `NAME -9` 拒解（与 ELF/PE 同口径，§316）；独立裁判 `macholib` 1.16.4 对同字节逐字段吻合。`machine=7` 是 U16 槽位把 64-bit 架构标记 `0x01000000` 裁掉的诚实读数（schema 层固有上限）；FAT 切片的段/节/符号偏移已归一化为**整份文件**的绝对偏移
+
+### 细粒度字段（2026-12-30）
+
+- **ELF 动态依赖**：扫描 `SHT_DYNAMIC`（`sh_link` 指向字符串表），把
+  `DT_NEEDED` / `DT_SONAME` / `DT_RPATH` / `DT_RUNPATH` 收进 `deps`
+  （`HubBinDep.kind = 1/2/3/4`）。没有 `.dynamic` 时 `deps` 为空，不影响解析。
+- **ELF note**：扫描 `SHT_NOTE`，逐条收 `HubBinNote`（owner、n_type、desc 偏移/长度）；
+  `GNU` owner 的 type 3 额外把 desc 编码成十六进制写 `build_id`。
+- **ELF 符号三格**：`HubBinSymbol` 新增 `bind`（STB_LOCAL/GLOBAL/WEAK）、
+  `visibility`（st_other & 3）、`defined`（shndx != SHN_UNDEF）。
+- **ELF .comment**：找到 `.comment` 节，取首条 NUL 结尾字符串写 `comment`。
+- **PE 数据目录**：16 项全收进 `dirs`，每项带 index/rva/size/文件偏移/resolved；
+  `hub_binary_dir_name(i)` 给 export/import/resource/... 名字。
+- **PE 资源**：递归资源目录树，`resource_count` 只数叶节点（OffsetToData 无高位）。
+- **PE 重定位**：按 PageRVA + BlockSize 走块，`reloc_blocks` 给块数。
+- **PE debug / PDB**：解析 debug directory；CodeView（type 2）的 `RSDS` 记录把
+  PDB 路径写进 `pdb`，`debug_entries` 给目录项数。
 
 ### 测试
 
 - `tests/cases/binary_formats.bs`：十三份接受档 + 二十五份拒解档（`rej(..., want_err)` 逐档钉自家错码）
-- `tests/data/binary/`：ELF64_le / ELF64_ext / ELF64_phnum / ELF32_le / ELF32_be / PE32 / PE64 / pe_dirs_short / macho_le / macho32_le / macho32_be / macho_fat / macho_main + 二十五份 `r_*.bin`（Mach-O 六份拒解档；其中 `r_macho_strx` 由**自家判据**钉住 —— `macholib` 不校验符号名，如实标为 silent）
+- `tests/cases/binary_detail.bs`：34 格细粒度门禁（ELF 依赖/note/build-id/符号三格 + PE 16 目录/资源/重定位/debug/PDB）
+- `tests/data/binary/`：elf_detail / pe_detail / ELF64_le / ELF64_ext / ELF64_phnum / ELF32_le / ELF32_be / PE32 / PE64 / pe_dirs_short / macho_le / macho32_le / macho32_be / macho_fat / macho_main + 二十五份 `r_*.bin`（Mach-O 六份拒解档；其中 `r_macho_strx` 由**自家判据**钉住 —— `macholib` 不校验符号名，如实标为 silent）
+- 金标 `tests/expected/binary_detail.out` 钉新增字段的逐项读数
 - 金标输出 `tests/expected/binary_formats.out`：字段值与数量对拍 + `reject=1 err=-N` 拒错码行
 - 门禁：`tests/run.sh binary_formats`、`tests/scan.sh`、`tests/name_uniq.sh` 均通过
 

@@ -1,0 +1,1931 @@
+# ================================================================
+# @title: GisMcpLib — 地理空间（GIS）能力的 MCP 服务端
+# @layer: L6-app/agent
+# @category: agent
+# @description: 把 hub_geo 与 GeoJSON 编解码按 MCP 工具暴露给大模型：help（手册）/
+#   calc（一批地理量算，结果逐条回执）/ geojson（校验、统计、规范化）/
+#   render（GeoJSON → PNG 地图预览，MCP image content）。calc 是**无状态**的：
+#   每次调用自带 point/path，批次内用 id 互引；一次调用里的坏 op 不会留下任何东西。
+# @related: L4-domain/gis/hub_geo.bs, L4-domain/codec/document/geojson.bs, L6-app/agent/mcp/gismcp.bs, docs/gismcp.md
+# @ai_keywords: mcp, gis, 地理, 经纬度, 距离, 方位角, 包围盒, 多边形, geojson, 瓦片, gcj02, bd09, 地图, render
+# @usage: gismcp_handle(一行 JSON-RPC) → 一行响应；main 循环见 gismcp.bs
+# @complexity: high
+# @score: doc=4 fn=4 perf=2 test=2 avg=3.00 grade=A trust=yes
+# ================================================================
+#
+# 设计取舍（与 sdfmcp 同形，但不照搬会话/事务）：
+#   1. 大模型写**扁平 op 列表**，每个 op 一个对象；结果逐条回执，读数全部来自内核。
+#   2. calc 无状态：不把上一次的点/线留在进程里。地理量算通常是「一次算完」，
+#      把点线随请求带来更容易复现，也避免长驻进程里无人释放的路径数组。
+#   3. geojson 工具把 RFC 7946 校验与形状统计放在解码入口：坏文档直接给出字段级理由。
+#   4. render 只画几何预览（线/面/点），不接底图瓦片；这是刻意的边界，见 docs/gismcp.md。
+# ----------------------------------------------------------------
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_math.bs"
+import "L2-structure/hub_slice.bs"
+import "L6-app/agent/mcp/mcp_common.bs"
+import "L2-structure/hub_ir.bs"
+import "L4-domain/codec/document/json.bs"
+import "L4-domain/gis/hub_geo.bs"
+import "L4-domain/gis/hub_route.bs"
+import "L4-domain/codec/document/geojson.bs"
+import "L4-domain/media/hub_image.bs"
+import "L4-domain/media/hub_color.bs"
+import "L4-domain/media/hub_gfx.bs"
+import "L4-domain/codec/document/svg.bs"
+import "L4-domain/codec/image/png.bs"
+import "L4-domain/codec/data/base64.bs"
+
+# ----------------------------------------------------------------
+# 一、常量与错误通道
+# ----------------------------------------------------------------
+
+const GIM_PROTO = "2024-11-05"
+const GIM_VERSION = "0.1.0"
+const GIM_MAX_OPS = 256
+const GIM_MAX_POINTS = 1024
+const GIM_MAX_PATHS = 64
+const GIM_MAX_PATH_POINTS = 200000
+const GIM_DEF_W = 960
+const GIM_DEF_H = 640
+const GIM_MIN_W = 64
+const GIM_MAX_W = 2048
+const GIM_MIN_H = 64
+const GIM_MAX_H = 2048
+
+const GIM_E_ARGS = 1
+const GIM_E_OP = 2
+const GIM_E_MISS = 3
+const GIM_E_TYPE = 4
+const GIM_E_REF = 5
+const GIM_E_VALUE = 6
+const GIM_E_LIMIT = 7
+const GIM_E_KERNEL = 8
+const GIM_E_DUP = 9
+
+let GIM_E_CODE: I32 = 0
+let GIM_E_FIELD: Ptr = 0 as Ptr
+let GIM_E_MSG: Ptr = 0 as Ptr
+let GIM_E_INDEX: I32 = 0 - 1
+let GIM_E_OPNAME: Ptr = 0 as Ptr
+let GIM_NRES: I32 = 0
+let GIM_RESULTS: HubSlice
+
+let GIM_LOG: I32 = 0
+let GIM_LOG_TOOL: Ptr = 0 as Ptr
+
+# calc 批内点/路径表（每次调用重建，结束释放）
+let GIM_PIDS: Ptr = 0 as Ptr
+let GIM_PTS: Ptr = 0 as Ptr
+let GIM_NP: I32 = 0
+let GIM_LIDS: Ptr = 0 as Ptr
+let GIM_PATHS: Ptr = 0 as Ptr
+let GIM_NL: I32 = 0
+let GIM_AUTOS: Ptr = 0 as Ptr
+let GIM_NAUTO: I32 = 0
+
+# geojson 统计（递归累计）
+let GIM_ST_FEAT: I32 = 0
+let GIM_ST_GEOM: I32 = 0
+let GIM_ST_POS: I32 = 0
+let GIM_ST_DEPTH: I32 = 0
+let GIM_ST_BB: HubGeoBBox
+
+fn gim_clear_err() -> Void:
+    GIM_E_CODE = 0
+    GIM_E_FIELD = 0 as Ptr
+    GIM_E_MSG = 0 as Ptr
+    GIM_E_INDEX = 0 - 1
+    GIM_E_OPNAME = 0 as Ptr
+    return
+
+fn gim_bad() -> Bool:
+    return GIM_E_CODE != 0
+
+fn gim_fail(code: I32, field: Ptr, msg: Ptr) -> I32:
+    let rc: I32 = 0 - 1
+    when GIM_E_CODE == 0:
+        GIM_E_CODE = code
+        GIM_E_FIELD = field
+        GIM_E_MSG = msg
+        rc = 0 - 1
+    return rc
+
+fn gim_code_name(c: I32) -> Ptr:
+    when c == GIM_E_ARGS:
+        return "bad_args" as Ptr
+    when c == GIM_E_OP:
+        return "bad_op" as Ptr
+    when c == GIM_E_MISS:
+        return "missing_field" as Ptr
+    when c == GIM_E_TYPE:
+        return "bad_type" as Ptr
+    when c == GIM_E_REF:
+        return "bad_ref" as Ptr
+    when c == GIM_E_VALUE:
+        return "bad_value" as Ptr
+    when c == GIM_E_LIMIT:
+        return "limit" as Ptr
+    when c == GIM_E_KERNEL:
+        return "kernel_error" as Ptr
+    when c == GIM_E_DUP:
+        return "duplicate_id" as Ptr
+    return "error" as Ptr
+
+fn gim_code_hint(c: I32) -> Ptr:
+    when c == GIM_E_MISS:
+        return "a required field is missing; call help topic=ops for the op shape" as Ptr
+    when c == GIM_E_TYPE:
+        return "a field has the wrong JSON type; numbers may be int or float" as Ptr
+    when c == GIM_E_REF:
+        return "reference a point/path id defined earlier in this calc batch" as Ptr
+    when c == GIM_E_VALUE:
+        return "a coordinate or numeric field is out of range; lon [-180,180], lat [-90,90]" as Ptr
+    when c == GIM_E_DUP:
+        return "ids are write-once inside one batch; use a new id" as Ptr
+    when c == GIM_E_LIMIT:
+        return "batch/session limit reached; split the work into smaller calc calls" as Ptr
+    when c == GIM_E_OP:
+        return "unknown op; call help topic=ops for the catalog" as Ptr
+    when c == GIM_E_KERNEL:
+        return "the GIS kernel rejected the op; check coordinates and shapes" as Ptr
+    return "nothing was changed; fix the named op and resend the batch" as Ptr
+
+# ----------------------------------------------------------------
+# 二、参数取值
+# ----------------------------------------------------------------
+
+fn gim_opt_f64(a: Ptr, ah: U64, key: Ptr, dflt: F64) -> F64:
+    let h: U64 = ir_map_find(a, ah, key)
+    when h == 0 as U64 || !hub_ir_is_num(a, h):
+        return dflt
+    return hub_ir_num_f64(a, h)
+
+fn gim_opt_bool(a: Ptr, ah: U64, key: Ptr, dflt: I32) -> I32:
+    let h: U64 = ir_map_find(a, ah, key)
+    when h == 0 as U64 || ir_kind(a, h) != IR_KIND_BOOL:
+        return dflt
+    return (ir_int_of(a, h) != 0) as I32
+
+fn gim_req_text(a: Ptr, ah: U64, key: Ptr) -> Ptr:
+    let h: U64 = ir_map_find(a, ah, key)
+    when h == 0 as U64:
+        gim_fail(GIM_E_MISS, key, "missing text field" as Ptr)
+        return 0 as Ptr
+    when ir_kind(a, h) != IR_KIND_TEXT:
+        gim_fail(GIM_E_TYPE, key, "expected text" as Ptr)
+        return 0 as Ptr
+    return ir_text_of(a, h)
+
+fn gim_req_f64(a: Ptr, ah: U64, key: Ptr) -> F64:
+    let h: U64 = ir_map_find(a, ah, key)
+    when h == 0 as U64:
+        gim_fail(GIM_E_MISS, key, "missing numeric field" as Ptr)
+        return 0.0 as F64
+    when !hub_ir_is_num(a, h):
+        gim_fail(GIM_E_TYPE, key, "expected number" as Ptr)
+        return 0.0 as F64
+    return hub_ir_num_f64(a, h)
+
+fn gim_table_reset() -> Void:
+    GIM_PIDS = ptr_calloc(GIM_MAX_POINTS as U64, 8 as U64)
+    GIM_PTS = ptr_calloc(GIM_MAX_POINTS as U64, HUB_GEO_POINT_SIZE as U64)
+    GIM_LIDS = ptr_calloc(GIM_MAX_PATHS as U64, 8 as U64)
+    GIM_PATHS = ptr_calloc(GIM_MAX_PATHS as U64, HUB_GEO_PATH_SIZE as U64)
+    GIM_AUTOS = ptr_calloc((GIM_MAX_POINTS + GIM_MAX_PATHS) as U64, 8 as U64)
+    GIM_NP = 0
+    GIM_NL = 0
+    GIM_NAUTO = 0
+    return
+
+fn gim_table_free() -> Void:
+    when GIM_PATHS != 0 as Ptr:
+        let i: I32 = 0
+        loop:
+            when i >= GIM_NL:
+                break
+            let p: HubGeoPath = *(ptr_add(GIM_PATHS, i * HUB_GEO_PATH_SIZE) as *HubGeoPath)
+            geo_path_free(p)
+            i = i + 1
+    when GIM_AUTOS != 0 as Ptr:
+        let j: I32 = 0
+        loop:
+            when j >= GIM_NAUTO:
+                break
+            let s: Ptr = *(ptr_add(GIM_AUTOS, j * 8) as *Ptr)
+            when s != 0 as Ptr:
+                hub_free(s)
+            j = j + 1
+    ptr_free(GIM_PIDS)
+    ptr_free(GIM_PTS)
+    ptr_free(GIM_LIDS)
+    ptr_free(GIM_PATHS)
+    ptr_free(GIM_AUTOS)
+    GIM_PIDS = 0 as Ptr
+    GIM_PTS = 0 as Ptr
+    GIM_LIDS = 0 as Ptr
+    GIM_PATHS = 0 as Ptr
+    GIM_AUTOS = 0 as Ptr
+    GIM_NP = 0
+    GIM_NL = 0
+    GIM_NAUTO = 0
+    return
+
+fn gim_auto_id(prefix: Ptr, idx: I32) -> Ptr:
+    when GIM_NAUTO >= GIM_MAX_POINTS + GIM_MAX_PATHS:
+        return 0 as Ptr
+    let s: Ptr = hub_format("%s%d" as Ptr, prefix, idx) as Ptr
+    *(ptr_add(GIM_AUTOS, GIM_NAUTO * 8) as *Ptr) = s
+    GIM_NAUTO = GIM_NAUTO + 1
+    return s
+
+fn gim_point_add(id: Ptr, p: HubGeoPoint) -> I32:
+    when !geo_coord_ok(p.lon, p.lat):
+        gim_fail(GIM_E_VALUE, "point" as Ptr, "lon/lat out of range" as Ptr)
+        return 0 - 1
+    let i: I32 = 0
+    loop:
+        when i >= GIM_NP:
+            break
+        when hub_str_eq(*(ptr_add(GIM_PIDS, i * 8) as *Ptr), id) == true:
+            gim_fail(GIM_E_DUP, "id" as Ptr, "duplicate point id" as Ptr)
+            return 0 - 1
+        i = i + 1
+    when GIM_NP >= GIM_MAX_POINTS:
+        gim_fail(GIM_E_LIMIT, "id" as Ptr, "too many points (max 1024)" as Ptr)
+        return 0 - 1
+    *(ptr_add(GIM_PIDS, GIM_NP * 8) as *Ptr) = id
+    *(ptr_add(GIM_PTS, GIM_NP * HUB_GEO_POINT_SIZE) as *HubGeoPoint) = p
+    GIM_NP = GIM_NP + 1
+    return GIM_NP - 1
+
+fn gim_store_point(idx: I32, id: Ptr, p: HubGeoPoint) -> Ptr:
+    let pid: Ptr = id
+    when pid == 0 as Ptr:
+        pid = gim_auto_id("p" as Ptr, idx)
+    when pid == 0 as Ptr:
+        gim_fail(GIM_E_LIMIT, "id" as Ptr, "auto id table full" as Ptr)
+        return 0 as Ptr
+    when gim_point_add(pid, p) < 0:
+        return 0 as Ptr
+    return pid
+
+fn gim_point_find(id: Ptr) -> I32:
+    let i: I32 = 0
+    loop:
+        when i >= GIM_NP:
+            break
+        when hub_str_eq(*(ptr_add(GIM_PIDS, i * 8) as *Ptr), id) == true:
+            return i
+        i = i + 1
+    return 0 - 1
+
+fn gim_point_at(i: I32) -> HubGeoPoint:
+    when i < 0 || i >= GIM_NP:
+        return geo_invalid_point()
+    return *(ptr_add(GIM_PTS, i * HUB_GEO_POINT_SIZE) as *HubGeoPoint)
+
+fn gim_path_add(id: Ptr, p: HubGeoPath) -> I32:
+    when !geo_path_ok_scalar(p.pts, p.len):
+        gim_fail(GIM_E_VALUE, "path" as Ptr, "path has fewer than 2 valid points" as Ptr)
+        return 0 - 1
+    let i: I32 = 0
+    loop:
+        when i >= GIM_NL:
+            break
+        when hub_str_eq(*(ptr_add(GIM_LIDS, i * 8) as *Ptr), id) == true:
+            gim_fail(GIM_E_DUP, "id" as Ptr, "duplicate path id" as Ptr)
+            return 0 - 1
+        i = i + 1
+    when GIM_NL >= GIM_MAX_PATHS:
+        gim_fail(GIM_E_LIMIT, "id" as Ptr, "too many paths (max 64)" as Ptr)
+        return 0 - 1
+    *(ptr_add(GIM_LIDS, GIM_NL * 8) as *Ptr) = id
+    *(ptr_add(GIM_PATHS, GIM_NL * HUB_GEO_PATH_SIZE) as *HubGeoPath) = p
+    GIM_NL = GIM_NL + 1
+    return GIM_NL - 1
+
+fn gim_path_find(id: Ptr) -> I32:
+    let i: I32 = 0
+    loop:
+        when i >= GIM_NL:
+            break
+        when hub_str_eq(*(ptr_add(GIM_LIDS, i * 8) as *Ptr), id) == true:
+            return i
+        i = i + 1
+    return 0 - 1
+
+fn gim_path_at(i: I32) -> HubGeoPath:
+    when i < 0 || i >= GIM_NL:
+        return geo_path_create(0)
+    return *(ptr_add(GIM_PATHS, i * HUB_GEO_PATH_SIZE) as *HubGeoPath)
+
+# a/b 字段：文本 id 或整数下标（点/路径各自解释）
+fn gim_ref(a: Ptr, ah: U64, key: Ptr, is_path: I32) -> I32:
+    let h: U64 = ir_map_find(a, ah, key)
+    when h == 0 as U64:
+        gim_fail(GIM_E_MISS, key, "missing id/index reference" as Ptr)
+        return 0 - 1
+    when ir_kind(a, h) == IR_KIND_TEXT:
+        when is_path != 0:
+            let pi: I32 = gim_path_find(ir_text_of(a, h))
+            when pi < 0:
+                gim_fail(GIM_E_REF, key, "unknown path id" as Ptr)
+            return pi
+        let qi: I32 = gim_point_find(ir_text_of(a, h))
+        when qi < 0:
+            gim_fail(GIM_E_REF, key, "unknown point id" as Ptr)
+        return qi
+    when ir_kind(a, h) == IR_KIND_INT:
+        let idx: I32 = ir_int_of(a, h) as I32
+        when is_path != 0:
+            when idx < 0 || idx >= GIM_NL:
+                gim_fail(GIM_E_REF, key, "path index out of range" as Ptr)
+                return 0 - 1
+            return idx
+        when idx < 0 || idx >= GIM_NP:
+            gim_fail(GIM_E_REF, key, "point index out of range" as Ptr)
+            return 0 - 1
+        return idx
+    gim_fail(GIM_E_TYPE, key, "expected id text or index" as Ptr)
+    return 0 - 1
+
+# ----------------------------------------------------------------
+# 四、JSON 小写入器（浮点固定 6 位小数，坐标约 0.1 m）
+# ----------------------------------------------------------------
+
+fn gim_push_f64(out: HubSlice, v: F64) -> Void:
+    let s: Ptr = hub_format("%.6f" as Ptr, v) as Ptr
+    hub_slice_puts(out, s)
+
+fn gim_push_point(out: HubSlice, p: HubGeoPoint) -> Void:
+    hub_slice_puts(out, "{\"lon\":" as Ptr)
+    gim_push_f64(out, p.lon)
+    hub_slice_puts(out, ",\"lat\":" as Ptr)
+    gim_push_f64(out, p.lat)
+    hub_slice_puts(out, ",\"alt\":" as Ptr)
+    gim_push_f64(out, p.alt)
+    hub_slice_puts(out, "}" as Ptr)
+    return
+
+fn gim_push_bbox(out: HubSlice, b: HubGeoBBox) -> Void:
+    when b.valid == 0 as U8:
+        hub_slice_puts(out, "null" as Ptr)
+        return
+    hub_slice_puts(out, "[[" as Ptr)
+    gim_push_f64(out, b.min_lon)
+    hub_slice_puts(out, "," as Ptr)
+    gim_push_f64(out, b.min_lat)
+    hub_slice_puts(out, "],[" as Ptr)
+    gim_push_f64(out, b.max_lon)
+    hub_slice_puts(out, "," as Ptr)
+    gim_push_f64(out, b.max_lat)
+    hub_slice_puts(out, "]]" as Ptr)
+    return
+
+fn gim_result_begin(idx: I32, op: Ptr, id: Ptr) -> Void:
+    when GIM_NRES > 0:
+        hub_slice_puts(GIM_RESULTS, "," as Ptr)
+    GIM_NRES = GIM_NRES + 1
+    hub_slice_puts(GIM_RESULTS, "{\"index\":" as Ptr)
+    mcp_push_i32(GIM_RESULTS, idx)
+    hub_slice_puts(GIM_RESULTS, ",\"op\":" as Ptr)
+    json_write_quoted(GIM_RESULTS, op)
+    when id != 0 as Ptr:
+        hub_slice_puts(GIM_RESULTS, ",\"id\":" as Ptr)
+        json_write_quoted(GIM_RESULTS, id)
+    hub_slice_puts(GIM_RESULTS, ",\"value\":" as Ptr)
+    return
+
+# ----------------------------------------------------------------
+# 五、calc：扁平 op 列表
+# ----------------------------------------------------------------
+
+fn gim_emit_point(idx: I32, op: Ptr, id: Ptr, p: HubGeoPoint) -> Void:
+    gim_result_begin(idx, op, id)
+    gim_push_point(GIM_RESULTS, p)
+    hub_slice_puts(GIM_RESULTS, "}" as Ptr)
+    return
+
+fn gim_emit_num(idx: I32, op: Ptr, id: Ptr, v: F64) -> Void:
+    gim_result_begin(idx, op, id)
+    gim_push_f64(GIM_RESULTS, v)
+    hub_slice_puts(GIM_RESULTS, "}" as Ptr)
+    return
+
+fn gim_calc_one(a: Ptr, op: U64, idx: I32) -> Bool:
+    let opn: Ptr = hub_ir_map_text(a, op, "op" as Ptr)
+    when opn == 0 as Ptr:
+        gim_fail(GIM_E_MISS, "op" as Ptr, "missing op name" as Ptr)
+        return false
+    let id: Ptr = hub_ir_map_text(a, op, "id" as Ptr)
+    GIM_E_OPNAME = opn
+
+    when hub_str_eq(opn, "point" as Ptr) == true:
+        let lon: F64 = gim_req_f64(a, op, "lon" as Ptr)
+        let lat: F64 = gim_req_f64(a, op, "lat" as Ptr)
+        let alt: F64 = gim_opt_f64(a, op, "alt" as Ptr, 0.0 as F64)
+        when gim_bad():
+            return false
+        let p: HubGeoPoint = geo_point_alt(lon, lat, alt)
+        when !geo_coord_ok(p.lon, p.lat):
+            gim_fail(GIM_E_VALUE, "lon" as Ptr, "lon/lat out of range" as Ptr)
+            return false
+        let pid: Ptr = gim_store_point(idx, id, p)
+        when pid == 0 as Ptr:
+            return false
+        gim_emit_point(idx, opn, pid, p)
+        return true
+
+    when hub_str_eq(opn, "path" as Ptr) == true:
+        let ph: U64 = ir_map_find(a, op, "points" as Ptr)
+        when ph == 0 as U64 || ir_kind(a, ph) != IR_KIND_SEQ:
+            gim_fail(GIM_E_MISS, "points" as Ptr, "path needs a points array" as Ptr)
+            return false
+        let n: I32 = ir_child_count(a, ph) as I32
+        when n < 2:
+            gim_fail(GIM_E_VALUE, "points" as Ptr, "path needs at least 2 positions" as Ptr)
+            return false
+        when n > GIM_MAX_PATH_POINTS:
+            gim_fail(GIM_E_LIMIT, "points" as Ptr, "too many positions" as Ptr)
+            return false
+        let p: HubGeoPath = geo_path_create(n)
+        let i: I32 = 0
+        loop:
+            when i >= n:
+                break
+            let qh: U64 = ir_child_at(a, ph, i)
+            when ir_kind(a, qh) != IR_KIND_SEQ || ir_child_count(a, qh) < 2:
+                gim_fail(GIM_E_TYPE, "points" as Ptr, "each position is [lon, lat]" as Ptr)
+                return false
+            let q0: U64 = ir_child_at(a, qh, 0)
+            let q1: U64 = ir_child_at(a, qh, 1)
+            when !hub_ir_is_num(a, q0) || !hub_ir_is_num(a, q1):
+                gim_fail(GIM_E_TYPE, "points" as Ptr, "position numbers expected" as Ptr)
+                return false
+            let qlon: F64 = hub_ir_num_f64(a, q0)
+            let qlat: F64 = hub_ir_num_f64(a, q1)
+            when !geo_lon_ok(qlon) || !geo_lat_ok(qlat):
+                gim_fail(GIM_E_VALUE, "points" as Ptr, "position out of range" as Ptr)
+                return false
+            when geo_path_add(p, qlon, qlat, 0.0 as F64) != 0:
+                gim_fail(GIM_E_KERNEL, "points" as Ptr, "path append failed" as Ptr)
+                return false
+            i = i + 1
+        let pid2: Ptr = id
+        when pid2 == 0 as Ptr:
+            pid2 = gim_auto_id("l" as Ptr, idx)
+        when gim_path_add(pid2, p) < 0:
+            geo_path_free(p)
+            return false
+        gim_result_begin(idx, opn, pid2)
+        hub_slice_puts(GIM_RESULTS, "{\"n\":" as Ptr)
+        mcp_push_i32(GIM_RESULTS, p.len)
+        hub_slice_puts(GIM_RESULTS, ",\"closed\":" as Ptr)
+        when geo_ring_closed_scalar(p.pts, p.len):
+            hub_slice_puts(GIM_RESULTS, "true" as Ptr)
+        else:
+            hub_slice_puts(GIM_RESULTS, "false" as Ptr)
+        hub_slice_puts(GIM_RESULTS, "}}" as Ptr)
+        return true
+
+    when hub_str_eq(opn, "distance" as Ptr) == true:
+        let ai: I32 = gim_ref(a, op, "a" as Ptr, 0)
+        let bi: I32 = gim_ref(a, op, "b" as Ptr, 0)
+        when gim_bad():
+            return false
+        let pa: HubGeoPoint = gim_point_at(ai)
+        let pb: HubGeoPoint = gim_point_at(bi)
+        let m: F64 = geo_distance_m(pa, pb)
+        gim_result_begin(idx, opn, id)
+        hub_slice_puts(GIM_RESULTS, "{\"meters\":" as Ptr)
+        gim_push_f64(GIM_RESULTS, m)
+        hub_slice_puts(GIM_RESULTS, ",\"km\":" as Ptr)
+        gim_push_f64(GIM_RESULTS, m / 1000.0 as F64)
+        hub_slice_puts(GIM_RESULTS, "}" as Ptr)
+        hub_slice_puts(GIM_RESULTS, "}" as Ptr)
+        return true
+
+    when hub_str_eq(opn, "bearing" as Ptr) == true:
+        let ai2: I32 = gim_ref(a, op, "a" as Ptr, 0)
+        let bi2: I32 = gim_ref(a, op, "b" as Ptr, 0)
+        when gim_bad():
+            return false
+        let deg: F64 = geo_bearing_deg(gim_point_at(ai2), gim_point_at(bi2))
+        gim_result_begin(idx, opn, id)
+        hub_slice_puts(GIM_RESULTS, "{\"deg\":" as Ptr)
+        gim_push_f64(GIM_RESULTS, deg)
+        hub_slice_puts(GIM_RESULTS, "}}" as Ptr)
+        return true
+
+    when hub_str_eq(opn, "destination" as Ptr) == true:
+        let ai3: I32 = gim_ref(a, op, "a" as Ptr, 0)
+        let brg: F64 = gim_req_f64(a, op, "bearing" as Ptr)
+        let dst: F64 = gim_req_f64(a, op, "distance_m" as Ptr)
+        when gim_bad():
+            return false
+        let q: HubGeoPoint = geo_destination_m(gim_point_at(ai3), brg, dst)
+        when !geo_coord_ok(q.lon, q.lat):
+            gim_fail(GIM_E_VALUE, "distance_m" as Ptr, "destination is invalid" as Ptr)
+            return false
+        let pid3: Ptr = gim_store_point(idx, id, q)
+        when pid3 == 0 as Ptr:
+            return false
+        gim_emit_point(idx, opn, pid3, q)
+        return true
+
+    when hub_str_eq(opn, "midpoint" as Ptr) == true:
+        let ai4: I32 = gim_ref(a, op, "a" as Ptr, 0)
+        let bi4: I32 = gim_ref(a, op, "b" as Ptr, 0)
+        when gim_bad():
+            return false
+        let q2: HubGeoPoint = geo_midpoint(gim_point_at(ai4), gim_point_at(bi4))
+        when !geo_coord_ok(q2.lon, q2.lat):
+            gim_fail(GIM_E_KERNEL, "a" as Ptr, "midpoint failed" as Ptr)
+            return false
+        let pid4: Ptr = gim_store_point(idx, id, q2)
+        when pid4 == 0 as Ptr:
+            return false
+        gim_emit_point(idx, opn, pid4, q2)
+        return true
+
+    when hub_str_eq(opn, "bbox" as Ptr) == true:
+        let b: HubGeoBBox = geo_bbox_invalid()
+        let pi: I32 = gim_ref(a, op, "a" as Ptr, 0)
+        when gim_bad():
+            gim_clear_err()
+            GIM_E_OPNAME = opn
+            let li: I32 = gim_ref(a, op, "a" as Ptr, 1)
+            when li < 0:
+                return false
+            b = geo_path_bbox(gim_path_at(li))
+        else:
+            let q3: HubGeoPoint = gim_point_at(pi)
+            b = geo_bbox(q3.lon, q3.lat, q3.lon, q3.lat)
+        gim_result_begin(idx, opn, id)
+        gim_push_bbox(GIM_RESULTS, b)
+        hub_slice_puts(GIM_RESULTS, "}" as Ptr)
+        return true
+
+    when hub_str_eq(opn, "length" as Ptr) == true:
+        let li2: I32 = gim_ref(a, op, "a" as Ptr, 1)
+        when gim_bad():
+            return false
+        gim_emit_num(idx, opn, id, geo_path_length_m(gim_path_at(li2)))
+        return true
+
+    when hub_str_eq(opn, "area" as Ptr) == true:
+        let li3: I32 = gim_ref(a, op, "a" as Ptr, 1)
+        when gim_bad():
+            return false
+        gim_emit_num(idx, opn, id, geo_ring_area_m2(gim_path_at(li3)))
+        return true
+
+    when hub_str_eq(opn, "contains" as Ptr) == true:
+        let li4: I32 = gim_ref(a, op, "a" as Ptr, 1)
+        when gim_bad():
+            return false
+        let q4: HubGeoPoint = geo_point(0.0 as F64, 0.0 as F64)
+        let ph2: U64 = ir_map_find(a, op, "point" as Ptr)
+        when ph2 != 0 as U64:
+            let pii: I32 = gim_ref(a, op, "point" as Ptr, 0)
+            when gim_bad():
+                return false
+            q4 = gim_point_at(pii)
+        else:
+            q4.lon = gim_req_f64(a, op, "lon" as Ptr)
+            q4.lat = gim_req_f64(a, op, "lat" as Ptr)
+            when gim_bad():
+                return false
+        when !geo_coord_ok(q4.lon, q4.lat):
+            gim_fail(GIM_E_VALUE, "lon" as Ptr, "lon/lat out of range" as Ptr)
+            return false
+        let hit: I32 = geo_point_in_ring(q4.lon, q4.lat, gim_path_at(li4))
+        gim_result_begin(idx, opn, id)
+        hub_slice_puts(GIM_RESULTS, "{\"inside\":" as Ptr)
+        mcp_push_i32(GIM_RESULTS, hit)
+        hub_slice_puts(GIM_RESULTS, ",\"where\":" as Ptr)
+        when hit < 0:
+            json_write_quoted(GIM_RESULTS, "boundary" as Ptr)
+        else when hit > 0:
+            json_write_quoted(GIM_RESULTS, "inside" as Ptr)
+        else:
+            json_write_quoted(GIM_RESULTS, "outside" as Ptr)
+        hub_slice_puts(GIM_RESULTS, "}}" as Ptr)
+        return true
+
+    when hub_str_eq(opn, "transform" as Ptr) == true:
+        let ai5: I32 = gim_ref(a, op, "a" as Ptr, 0)
+        when gim_bad():
+            return false
+        let froms: Ptr = gim_req_text(a, op, "from" as Ptr)
+        let tos: Ptr = gim_req_text(a, op, "to" as Ptr)
+        when gim_bad():
+            return false
+        let fromc: I32 = gim_crs(froms)
+        let toc: I32 = gim_crs(tos)
+        when fromc < 0 || toc < 0:
+            gim_fail(GIM_E_VALUE, "from" as Ptr, "crs must be wgs84, gcj02 or bd09" as Ptr)
+            return false
+        let q5: HubGeoPoint = gim_point_at(ai5)
+        let outbuf: Ptr = ptr_calloc(3, 8 as U64)
+        let rc: I32 = geo_crs_convert(fromc, toc, q5.lon, q5.lat, outbuf)
+        when rc != 0:
+            ptr_free(outbuf)
+            gim_fail(GIM_E_KERNEL, "a" as Ptr, "crs conversion failed" as Ptr)
+            return false
+        let q6: HubGeoPoint = geo_read_point(outbuf)
+        ptr_free(outbuf)
+        let pid6: Ptr = gim_store_point(idx, id, q6)
+        when pid6 == 0 as Ptr:
+            return false
+        gim_emit_point(idx, opn, pid6, q6)
+        return true
+
+    when hub_str_eq(opn, "mercator" as Ptr) == true:
+        let q7: HubGeoPoint = geo_point(0.0 as F64, 0.0 as F64)
+        let hasa: U64 = ir_map_find(a, op, "a" as Ptr)
+        when hasa != 0 as U64:
+            let ai6: I32 = gim_ref(a, op, "a" as Ptr, 0)
+            when gim_bad():
+                return false
+            q7 = gim_point_at(ai6)
+        else:
+            q7.lon = gim_req_f64(a, op, "lon" as Ptr)
+            q7.lat = gim_req_f64(a, op, "lat" as Ptr)
+            when gim_bad():
+                return false
+        when !geo_coord_ok(q7.lon, q7.lat):
+            gim_fail(GIM_E_VALUE, "lon" as Ptr, "lon/lat out of range" as Ptr)
+            return false
+        let xy: Ptr = ptr_calloc(2, 8 as U64)
+        let rc2: I32 = geo_mercator_xy(q7.lon, q7.lat, xy)
+        when rc2 != 0:
+            ptr_free(xy)
+            gim_fail(GIM_E_VALUE, "lon" as Ptr, "mercator failed" as Ptr)
+            return false
+        gim_result_begin(idx, opn, id)
+        hub_slice_puts(GIM_RESULTS, "{\"x\":" as Ptr)
+        gim_push_f64(GIM_RESULTS, *(xy as *F64))
+        hub_slice_puts(GIM_RESULTS, ",\"y\":" as Ptr)
+        gim_push_f64(GIM_RESULTS, *(ptr_add(xy, 8) as *F64))
+        hub_slice_puts(GIM_RESULTS, "}}" as Ptr)
+        ptr_free(xy)
+        return true
+
+    when hub_str_eq(opn, "tile" as Ptr) == true:
+        let q8: HubGeoPoint = geo_point(0.0 as F64, 0.0 as F64)
+        let hasa2: U64 = ir_map_find(a, op, "a" as Ptr)
+        when hasa2 != 0 as U64:
+            let ai7: I32 = gim_ref(a, op, "a" as Ptr, 0)
+            when gim_bad():
+                return false
+            q8 = gim_point_at(ai7)
+        else:
+            q8.lon = gim_req_f64(a, op, "lon" as Ptr)
+            q8.lat = gim_req_f64(a, op, "lat" as Ptr)
+            when gim_bad():
+                return false
+        let z: I32 = hub_ir_map_int(a, op, "z" as Ptr, 12)
+        when !geo_coord_ok(q8.lon, q8.lat) || z < 0 || z > 30:
+            gim_fail(GIM_E_VALUE, "z" as Ptr, "bad lon/lat or z (0..30)" as Ptr)
+            return false
+        let tx: I32 = geo_tile_x(q8.lon, z)
+        let ty: I32 = geo_tile_y(q8.lat, z)
+        when tx < 0 || ty < 0:
+            gim_fail(GIM_E_KERNEL, "z" as Ptr, "tile lookup failed" as Ptr)
+            return false
+        gim_result_begin(idx, opn, id)
+        hub_slice_puts(GIM_RESULTS, "{\"x\":" as Ptr)
+        mcp_push_i32(GIM_RESULTS, tx)
+        hub_slice_puts(GIM_RESULTS, ",\"y\":" as Ptr)
+        mcp_push_i32(GIM_RESULTS, ty)
+        hub_slice_puts(GIM_RESULTS, ",\"z\":" as Ptr)
+        mcp_push_i32(GIM_RESULTS, z)
+        hub_slice_puts(GIM_RESULTS, ",\"bbox\":" as Ptr)
+        let tb: Ptr = ptr_calloc(4, 8 as U64)
+        let brc: I32 = geo_tile_bbox(z, tx, ty, tb)
+        when brc == 0:
+            hub_slice_puts(GIM_RESULTS, "[[" as Ptr)
+            gim_push_f64(GIM_RESULTS, *(tb as *F64))
+            hub_slice_puts(GIM_RESULTS, "," as Ptr)
+            gim_push_f64(GIM_RESULTS, *(ptr_add(tb, 8) as *F64))
+            hub_slice_puts(GIM_RESULTS, "],[" as Ptr)
+            gim_push_f64(GIM_RESULTS, *(ptr_add(tb, 16) as *F64))
+            hub_slice_puts(GIM_RESULTS, "," as Ptr)
+            gim_push_f64(GIM_RESULTS, *(ptr_add(tb, 24) as *F64))
+            hub_slice_puts(GIM_RESULTS, "]]" as Ptr)
+        else:
+            hub_slice_puts(GIM_RESULTS, "null" as Ptr)
+        ptr_free(tb)
+        hub_slice_puts(GIM_RESULTS, "}" as Ptr)
+        hub_slice_puts(GIM_RESULTS, "}" as Ptr)
+        return true
+
+    gim_fail(GIM_E_OP, "op" as Ptr, "unknown op" as Ptr)
+    return false
+
+fn gim_crs(s: Ptr) -> I32:
+    when s == 0 as Ptr:
+        return 0 - 1
+    when hub_str_eq(s, "wgs84" as Ptr) == true:
+        return GEO_CRS_WGS84
+    when hub_str_eq(s, "gcj02" as Ptr) == true:
+        return GEO_CRS_GCJ02
+    when hub_str_eq(s, "bd09" as Ptr) == true:
+        return GEO_CRS_BD09
+    return 0 - 1
+
+fn gim_calc_error_json(out: HubSlice, idx: I32) -> Void:
+    hub_slice_puts(out, "{\"ok\":false,\"index\":" as Ptr)
+    mcp_push_i32(out, idx)
+    hub_slice_puts(out, ",\"op\":" as Ptr)
+    when GIM_E_OPNAME != 0 as Ptr:
+        json_write_quoted(out, GIM_E_OPNAME)
+    else:
+        hub_slice_puts(out, "null" as Ptr)
+    hub_slice_puts(out, ",\"code\":" as Ptr)
+    json_write_quoted(out, gim_code_name(GIM_E_CODE))
+    hub_slice_puts(out, ",\"field\":" as Ptr)
+    when GIM_E_FIELD != 0 as Ptr:
+        json_write_quoted(out, GIM_E_FIELD)
+    else:
+        hub_slice_puts(out, "null" as Ptr)
+    hub_slice_puts(out, ",\"message\":" as Ptr)
+    when GIM_E_MSG != 0 as Ptr:
+        json_write_quoted(out, GIM_E_MSG)
+    else:
+        hub_slice_puts(out, "\"op failed\"" as Ptr)
+    hub_slice_puts(out, ",\"hint\":" as Ptr)
+    json_write_quoted(out, gim_code_hint(GIM_E_CODE))
+    hub_slice_puts(out, "}" as Ptr)
+    return
+
+fn gim_tool_calc(s: HubSlice, a: Ptr, idh: U64, ah: U64) -> Ptr:
+    when ah == 0 as U64:
+        return mcp_tool_text(s, a, idh, "calc: missing arguments" as Ptr, 1)
+    let opsh: U64 = ir_map_find(a, ah, "ops" as Ptr)
+    when opsh == 0 as U64 || ir_kind(a, opsh) != IR_KIND_SEQ:
+        return mcp_tool_text(s, a, idh, "calc: ops must be an array of op objects" as Ptr, 1)
+    let n: I32 = ir_child_count(a, opsh) as I32
+    when n < 1:
+        return mcp_tool_text(s, a, idh, "calc: ops is empty" as Ptr, 1)
+    when n > GIM_MAX_OPS:
+        return mcp_tool_text(s, a, idh, "calc: too many ops (max 256)" as Ptr, 1)
+
+    gim_clear_err()
+    gim_table_reset()
+    GIM_NRES = 0
+    GIM_RESULTS = slice_create(1, 1024)
+    let i: I32 = 0
+    let failed: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let op: U64 = ir_child_at(a, opsh, i)
+        when ir_kind(a, op) != IR_KIND_MAP:
+            gim_fail(GIM_E_TYPE, "ops" as Ptr, "each op must be an object" as Ptr)
+            GIM_E_INDEX = i
+            failed = 1
+            break
+        when !gim_calc_one(a, op, i):
+            GIM_E_INDEX = i
+            failed = 1
+            break
+        i = i + 1
+
+    slice_wbyte(GIM_RESULTS, 0)
+    let rec: HubSlice = slice_create(1, 512)
+    when failed != 0:
+        gim_calc_error_json(rec, GIM_E_INDEX)
+    else:
+        hub_slice_puts(rec, "{\"ok\":true,\"ops\":" as Ptr)
+        mcp_push_i32(rec, n)
+        hub_slice_puts(rec, ",\"results\":[" as Ptr)
+        let ov: HubSlice = GIM_RESULTS
+        hub_slice_puts(rec, ov.data)
+        hub_slice_puts(rec, "],\"hint\":\"next: geojson action=stats for shape counts; render for a PNG map; every calc call is stateless\"}" as Ptr)
+    gim_table_free()
+    slice_free(GIM_RESULTS)
+    slice_wbyte(rec, 0)
+    let rv: HubSlice = rec
+    let iserr: I32 = 0
+    when failed != 0:
+        iserr = 1
+    let r: Ptr = mcp_tool_text(s, a, idh, rv.data, iserr)
+    slice_free(rec)
+    return r
+
+# ----------------------------------------------------------------
+# 六、geojson：校验 / 统计 / 规范化
+# ----------------------------------------------------------------
+
+fn gim_stats_pos(a: Ptr, h: U64) -> Void:
+    when ir_kind(a, h) != IR_KIND_SEQ || ir_child_count(a, h) < 2:
+        return
+    let lon: F64 = hub_ir_num_f64(a, ir_child_at(a, h, 0))
+    let lat: F64 = hub_ir_num_f64(a, ir_child_at(a, h, 1))
+    when !geo_coord_ok(lon, lat):
+        return
+    GIM_ST_POS = GIM_ST_POS + 1
+    GIM_ST_BB = geo_bbox_expand(GIM_ST_BB, lon, lat)
+    return
+
+fn gim_stats_line(a: Ptr, h: U64) -> Void:
+    when ir_kind(a, h) != IR_KIND_SEQ:
+        return
+    let n: I32 = ir_child_count(a, h) as I32
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        gim_stats_pos(a, ir_child_at(a, h, i))
+        i = i + 1
+    return
+
+fn gim_stats_poly(a: Ptr, h: U64) -> Void:
+    when ir_kind(a, h) != IR_KIND_SEQ:
+        return
+    let n: I32 = ir_child_count(a, h) as I32
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        gim_stats_line(a, ir_child_at(a, h, i))
+        i = i + 1
+    return
+
+fn gim_stats_geom(a: Ptr, h: U64, depth: I32) -> Void:
+    when ir_kind(a, h) != IR_KIND_MAP:
+        return
+    GIM_ST_GEOM = GIM_ST_GEOM + 1
+    when depth + 1 > GIM_ST_DEPTH:
+        GIM_ST_DEPTH = depth + 1
+    let t: Ptr = hub_ir_map_text(a, h, "type" as Ptr)
+    when t == 0 as Ptr:
+        return
+    when hub_str_eq(t, "GeometryCollection" as Ptr) == true:
+        let gs: U64 = ir_map_find(a, h, "geometries" as Ptr)
+        when gs != 0 as U64:
+            let gn: I32 = ir_child_count(a, gs) as I32
+            let gi: I32 = 0
+            loop:
+                when gi >= gn:
+                    break
+                gim_stats_geom(a, ir_child_at(a, gs, gi), depth + 1)
+                gi = gi + 1
+        return
+    let c: U64 = ir_map_find(a, h, "coordinates" as Ptr)
+    when c == 0 as U64:
+        return
+    when hub_str_eq(t, "Point" as Ptr) == true:
+        gim_stats_pos(a, c)
+    else when hub_str_eq(t, "MultiPoint" as Ptr) == true:
+        gim_stats_line(a, c)
+    else when hub_str_eq(t, "LineString" as Ptr) == true:
+        gim_stats_line(a, c)
+    else when hub_str_eq(t, "MultiLineString" as Ptr) == true:
+        let n: I32 = ir_child_count(a, c) as I32
+        let i: I32 = 0
+        loop:
+            when i >= n:
+                break
+            gim_stats_line(a, ir_child_at(a, c, i))
+            i = i + 1
+    else when hub_str_eq(t, "Polygon" as Ptr) == true:
+        gim_stats_poly(a, c)
+    else when hub_str_eq(t, "MultiPolygon" as Ptr) == true:
+        let n2: I32 = ir_child_count(a, c) as I32
+        let i2: I32 = 0
+        loop:
+            when i2 >= n2:
+                break
+            gim_stats_poly(a, ir_child_at(a, c, i2))
+            i2 = i2 + 1
+    return
+
+fn gim_stats_node(a: Ptr, h: U64, depth: I32) -> Void:
+    when ir_kind(a, h) != IR_KIND_MAP:
+        return
+    when depth + 1 > GIM_ST_DEPTH:
+        GIM_ST_DEPTH = depth + 1
+    let t: Ptr = hub_ir_map_text(a, h, "type" as Ptr)
+    when t == 0 as Ptr:
+        return
+    when hub_str_eq(t, "FeatureCollection" as Ptr) == true:
+        let fs: U64 = ir_map_find(a, h, "features" as Ptr)
+        when fs != 0 as U64:
+            let n: I32 = ir_child_count(a, fs) as I32
+            let i: I32 = 0
+            loop:
+                when i >= n:
+                    break
+                gim_stats_node(a, ir_child_at(a, fs, i), depth + 1)
+                i = i + 1
+        return
+    when hub_str_eq(t, "Feature" as Ptr) == true:
+        GIM_ST_FEAT = GIM_ST_FEAT + 1
+        let g: U64 = ir_map_find(a, h, "geometry" as Ptr)
+        when g != 0 as U64 && ir_kind(a, g) == IR_KIND_MAP:
+            gim_stats_geom(a, g, depth + 1)
+        return
+    gim_stats_geom(a, h, depth)
+    return
+
+fn gim_geojson_stats(a: Ptr, root: U64, out: HubSlice) -> Void:
+    let t: Ptr = hub_ir_map_text(a, root, "type" as Ptr)
+    hub_slice_puts(out, "{\"ok\":true,\"root_type\":" as Ptr)
+    when t != 0 as Ptr:
+        json_write_quoted(out, t)
+    else:
+        hub_slice_puts(out, "null" as Ptr)
+    hub_slice_puts(out, ",\"features\":" as Ptr)
+    mcp_push_i32(out, GIM_ST_FEAT)
+    hub_slice_puts(out, ",\"geometries\":" as Ptr)
+    mcp_push_i32(out, GIM_ST_GEOM)
+    hub_slice_puts(out, ",\"positions\":" as Ptr)
+    mcp_push_i32(out, GIM_ST_POS)
+    hub_slice_puts(out, ",\"max_depth\":" as Ptr)
+    mcp_push_i32(out, GIM_ST_DEPTH)
+    hub_slice_puts(out, ",\"bounds\":" as Ptr)
+    gim_push_bbox(out, GIM_ST_BB)
+    hub_slice_puts(out, "}" as Ptr)
+    return
+
+fn gim_tool_geojson(s: HubSlice, a: Ptr, idh: U64, ah: U64) -> Ptr:
+    gim_clear_err()
+    when ah == 0 as U64:
+        return mcp_tool_text(s, a, idh, "geojson: missing arguments" as Ptr, 1)
+    let act: Ptr = hub_ir_map_text(a, ah, "action" as Ptr)
+    when act == 0 as Ptr:
+        act = "stats" as Ptr
+    let ch: U64 = ir_map_find(a, ah, "content" as Ptr)
+    when ch == 0 as U64 || ir_kind(a, ch) != IR_KIND_TEXT:
+        return mcp_tool_text(s, a, idh, "geojson: content must be GeoJSON text" as Ptr, 1)
+    let src: Ptr = ir_text_of(a, ch)
+    let n: I32 = ir_len_of(a, ch) as I32
+    let m: Ptr = geojson_decode(src, n)
+    when m == 0 as Ptr:
+        let msg: Ptr = geojson_last_msg()
+        when msg == 0 as Ptr:
+            msg = "geojson: invalid document" as Ptr
+        return mcp_tool_text(s, a, idh, msg, 1)
+
+    let ar: Ptr = ir_model_arena(m)
+    let root: U64 = ir_model_root(m)
+
+    when hub_str_eq(act, "normalize" as Ptr) == true:
+        let enc: HubSlice = geojson_encode(m)
+        ir_model_free(m)
+        when enc.data == 0 as Ptr || enc.len == 0 as U32:
+            return mcp_tool_text(s, a, idh, "geojson: normalize failed" as Ptr, 1)
+        slice_wbyte(enc, 0)
+        let ev: HubSlice = enc
+        let r: Ptr = mcp_tool_text(s, a, idh, ev.data, 0)
+        slice_free(enc)
+        return r
+
+    when hub_str_eq(act, "validate" as Ptr) == true || hub_str_eq(act, "stats" as Ptr) == true:
+        GIM_ST_FEAT = 0
+        GIM_ST_GEOM = 0
+        GIM_ST_POS = 0
+        GIM_ST_DEPTH = 0
+        GIM_ST_BB = geo_bbox_invalid()
+        gim_stats_node(ar, root, 0)
+        let out: HubSlice = slice_create(1, 512)
+        gim_geojson_stats(ar, root, out)
+        ir_model_free(m)
+        slice_wbyte(out, 0)
+        let ov: HubSlice = out
+        let r2: Ptr = mcp_tool_text(s, a, idh, ov.data, 0)
+        slice_free(out)
+        return r2
+
+    ir_model_free(m)
+    return mcp_tool_text(s, a, idh, "geojson: action must be stats, validate or normalize" as Ptr, 1)
+
+# ----------------------------------------------------------------
+# 六·二、route：节点 + 边 → 最短路
+# ----------------------------------------------------------------
+
+fn gim_gj_pt(out: HubSlice, lon: F64, lat: F64) -> Void:
+    hub_slice_puts(out, "[" as Ptr)
+    gim_push_f64(out, lon)
+    hub_slice_puts(out, "," as Ptr)
+    gim_push_f64(out, lat)
+    hub_slice_puts(out, "]" as Ptr)
+    return
+
+fn gim_route_pt(a: Ptr, h: U64, key: Ptr, g: HubRouteGraph, snapped: Ptr) -> HubGeoPoint:
+    let fh: U64 = ir_map_find(a, h, key)
+    when fh == 0 as U64:
+        gim_fail(GIM_E_MISS, key, "missing from/to" as Ptr)
+        return geo_invalid_point()
+    when ir_kind(a, fh) == IR_KIND_INT:
+        let idx: I32 = ir_int_of(a, fh) as I32
+        *(snapped as *I32) = 0
+        return geo_route_node_at(g, idx)
+    when ir_kind(a, fh) == IR_KIND_SEQ && ir_child_count(a, fh) >= 2:
+        when !hub_ir_is_num(a, ir_child_at(a, fh, 0)) || !hub_ir_is_num(a, ir_child_at(a, fh, 1)):
+            gim_fail(GIM_E_TYPE, key, "from/to coordinates must be numbers" as Ptr)
+            return geo_invalid_point()
+        let lon: F64 = hub_ir_num_f64(a, ir_child_at(a, fh, 0))
+        let lat: F64 = hub_ir_num_f64(a, ir_child_at(a, fh, 1))
+        *(snapped as *I32) = 1
+        return geo_point(lon, lat)
+    gim_fail(GIM_E_TYPE, key, "from/to must be a node index or [lon,lat]" as Ptr)
+    return geo_invalid_point()
+
+fn gim_tool_route(s: HubSlice, a: Ptr, idh: U64, ah: U64) -> Ptr:
+    gim_clear_err()
+    when ah == 0 as U64:
+        return mcp_tool_text(s, a, idh, "route: missing arguments" as Ptr, 1)
+    let nh: U64 = ir_map_find(a, ah, "nodes" as Ptr)
+    when nh == 0 as U64 || ir_kind(a, nh) != IR_KIND_SEQ:
+        return mcp_tool_text(s, a, idh, "route: nodes must be an array of [lon,lat]" as Ptr, 1)
+    let nc: I32 = ir_child_count(a, nh) as I32
+    when nc < 1:
+        return mcp_tool_text(s, a, idh, "route: nodes is empty" as Ptr, 1)
+    let directed: I32 = gim_opt_bool(a, ah, "directed" as Ptr, 0)
+    let g: HubRouteGraph = geo_route_create(directed)
+    let i: I32 = 0
+    loop:
+        when i >= nc:
+            break
+        let q: U64 = ir_child_at(a, nh, i)
+        when ir_kind(a, q) != IR_KIND_SEQ || ir_child_count(a, q) < 2:
+            geo_route_free(g)
+            return mcp_tool_text(s, a, idh, "route: each node must be [lon,lat]" as Ptr, 1)
+        when !hub_ir_is_num(a, ir_child_at(a, q, 0)) || !hub_ir_is_num(a, ir_child_at(a, q, 1)):
+            geo_route_free(g)
+            return mcp_tool_text(s, a, idh, "route: node coordinates must be numbers" as Ptr, 1)
+        let lon: F64 = hub_ir_num_f64(a, ir_child_at(a, q, 0))
+        let lat: F64 = hub_ir_num_f64(a, ir_child_at(a, q, 1))
+        when geo_route_add_node(g, lon, lat) < 0:
+            geo_route_free(g)
+            return mcp_tool_text(s, a, idh, "route: bad node coordinate" as Ptr, 1)
+        i = i + 1
+
+    let eh: U64 = ir_map_find(a, ah, "edges" as Ptr)
+    when eh == 0 as U64 || ir_kind(a, eh) != IR_KIND_SEQ:
+        geo_route_free(g)
+        return mcp_tool_text(s, a, idh, "route: edges must be an array of [a,b] or [a,b,weight_m]" as Ptr, 1)
+    let ec: I32 = ir_child_count(a, eh) as I32
+    let j: I32 = 0
+    loop:
+        when j >= ec:
+            break
+        let e: U64 = ir_child_at(a, eh, j)
+        when ir_kind(a, e) != IR_KIND_SEQ || ir_child_count(a, e) < 2:
+            geo_route_free(g)
+            return mcp_tool_text(s, a, idh, "route: each edge must be [a,b] or [a,b,weight_m]" as Ptr, 1)
+        let ea: U64 = ir_child_at(a, e, 0)
+        let eb: U64 = ir_child_at(a, e, 1)
+        when ir_kind(a, ea) != IR_KIND_INT || ir_kind(a, eb) != IR_KIND_INT:
+            geo_route_free(g)
+            return mcp_tool_text(s, a, idh, "route: edge endpoints must be integer indices" as Ptr, 1)
+        let w: F64 = 0.0 as F64
+        when ir_child_count(a, e) >= 3:
+            when !hub_ir_is_num(a, ir_child_at(a, e, 2)):
+                geo_route_free(g)
+                return mcp_tool_text(s, a, idh, "route: edge weight must be a number" as Ptr, 1)
+            w = hub_ir_num_f64(a, ir_child_at(a, e, 2))
+        when geo_route_add_edge(g, ir_int_of(a, ea) as I32, ir_int_of(a, eb) as I32, w) < 0:
+            geo_route_free(g)
+            return mcp_tool_text(s, a, idh, "route: bad edge endpoint" as Ptr, 1)
+        j = j + 1
+
+    let sfp: Ptr = ptr_calloc(1, 4 as U64)
+    let stp: Ptr = ptr_calloc(1, 4 as U64)
+    when sfp == 0 as Ptr || stp == 0 as Ptr:
+        ptr_free(sfp)
+        ptr_free(stp)
+        geo_route_free(g)
+        return mcp_tool_text(s, a, idh, "route: allocation failed" as Ptr, 1)
+    let fp: HubGeoPoint = gim_route_pt(a, ah, "from" as Ptr, g, sfp)
+    let tp: HubGeoPoint = gim_route_pt(a, ah, "to" as Ptr, g, stp)
+    when gim_bad() || !geo_coord_ok(fp.lon, fp.lat) || !geo_coord_ok(tp.lon, tp.lat):
+        ptr_free(sfp)
+        ptr_free(stp)
+        geo_route_free(g)
+        return mcp_tool_text(s, a, idh, "route: bad from/to" as Ptr, 1)
+    let cap: I32 = g.node_count
+    let outn: Ptr = ptr_calloc(cap as U64, 4 as U64)
+    let oc: Ptr = ptr_calloc(1, 4 as U64)
+    let om: Ptr = ptr_calloc(1, 8 as U64)
+    let of: Ptr = ptr_calloc(1, 4 as U64)
+    let ot: Ptr = ptr_calloc(1, 4 as U64)
+    when outn == 0 as Ptr || oc == 0 as Ptr || om == 0 as Ptr || of == 0 as Ptr || ot == 0 as Ptr:
+        ptr_free(outn); ptr_free(oc); ptr_free(om); ptr_free(of); ptr_free(ot)
+        geo_route_free(g)
+        return mcp_tool_text(s, a, idh, "route: allocation failed" as Ptr, 1)
+    let rc: I32 = geo_route_snap_route(g, fp.lon, fp.lat, tp.lon, tp.lat, outn, cap, oc, om, of, ot)
+    when rc != 0:
+        ptr_free(outn); ptr_free(oc); ptr_free(om); ptr_free(of); ptr_free(ot)
+        geo_route_free(g)
+        when rc == GEO_ROUTE_ERR_NOPATH:
+            return mcp_tool_text(s, a, idh, "route: no path between the two nodes" as Ptr, 1)
+        return mcp_tool_text(s, a, idh, "route: solve failed" as Ptr, 1)
+
+    let cnt: I32 = *(oc as *I32)
+    let meters: F64 = *(om as *F64)
+    let gi: I32 = *(of as *I32)
+    let gt: I32 = *(ot as *I32)
+    let sf: I32 = *(sfp as *I32)
+    let st: I32 = *(stp as *I32)
+    let gj: HubSlice = slice_create(1, 1024)
+    hub_slice_puts(gj, "{\"type\":\"FeatureCollection\",\"features\":[{\"type\":\"Feature\",\"properties\":{\"kind\":\"route\"},\"geometry\":{\"type\":\"LineString\",\"coordinates\":[" as Ptr)
+    let k: I32 = 0
+    loop:
+        when k >= cnt:
+            break
+        let q: HubGeoPoint = geo_route_node_at(g, *(ptr_add(outn, k * 4) as *I32))
+        when k > 0:
+            hub_slice_puts(gj, "," as Ptr)
+        gim_gj_pt(gj, q.lon, q.lat)
+        k = k + 1
+    hub_slice_puts(gj, "]}},{\"type\":\"Feature\",\"properties\":{\"kind\":\"start\"},\"geometry\":{\"type\":\"Point\",\"coordinates\":" as Ptr)
+    let qs: HubGeoPoint = geo_route_node_at(g, gi)
+    let qe: HubGeoPoint = geo_route_node_at(g, gt)
+    gim_gj_pt(gj, qs.lon, qs.lat)
+    hub_slice_puts(gj, "}},{\"type\":\"Feature\",\"properties\":{\"kind\":\"end\"},\"geometry\":{\"type\":\"Point\",\"coordinates\":" as Ptr)
+    gim_gj_pt(gj, qe.lon, qe.lat)
+    hub_slice_puts(gj, "}}]}" as Ptr)
+    slice_wbyte(gj, 0)
+
+    let out: HubSlice = slice_create(1, 1024)
+    hub_slice_puts(out, "{\"ok\":true,\"from_index\":" as Ptr)
+    mcp_push_i32(out, gi)
+    hub_slice_puts(out, ",\"to_index\":" as Ptr)
+    mcp_push_i32(out, gt)
+    hub_slice_puts(out, ",\"snapped_from\":" as Ptr)
+    when sf != 0:
+        hub_slice_puts(out, "true" as Ptr)
+    else:
+        hub_slice_puts(out, "false" as Ptr)
+    hub_slice_puts(out, ",\"snapped_to\":" as Ptr)
+    when st != 0:
+        hub_slice_puts(out, "true" as Ptr)
+    else:
+        hub_slice_puts(out, "false" as Ptr)
+    hub_slice_puts(out, ",\"path\":[" as Ptr)
+    k = 0
+    loop:
+        when k >= cnt:
+            break
+        when k > 0:
+            hub_slice_puts(out, "," as Ptr)
+        mcp_push_i32(out, *(ptr_add(outn, k * 4) as *I32))
+        k = k + 1
+    hub_slice_puts(out, "],\"coords\":[" as Ptr)
+    k = 0
+    loop:
+        when k >= cnt:
+            break
+        let q: HubGeoPoint = geo_route_node_at(g, *(ptr_add(outn, k * 4) as *I32))
+        when k > 0:
+            hub_slice_puts(out, "," as Ptr)
+        gim_gj_pt(out, q.lon, q.lat)
+        k = k + 1
+    hub_slice_puts(out, "],\"meters\":" as Ptr)
+    gim_push_f64(out, meters)
+    hub_slice_puts(out, ",\"km\":" as Ptr)
+    gim_push_f64(out, meters / 1000.0 as F64)
+    hub_slice_puts(out, ",\"geojson\":" as Ptr)
+    let gv: HubSlice = gj
+    json_write_quoted(out, gv.data)
+    hub_slice_puts(out, "}" as Ptr)
+    slice_wbyte(out, 0)
+
+    let ov: HubSlice = out
+    let r: Ptr = mcp_tool_text(s, a, idh, ov.data, 0)
+    slice_free(out)
+    slice_free(gj)
+    ptr_free(outn)
+    ptr_free(oc)
+    ptr_free(om)
+    ptr_free(of)
+    ptr_free(ot)
+    ptr_free(sfp)
+    ptr_free(stp)
+    geo_route_free(g)
+    return r
+
+# ----------------------------------------------------------------
+# 七、render：GeoJSON → SVG → PNG
+# ----------------------------------------------------------------
+
+fn gim_color(a: Ptr, ah: U64, key: Ptr, dr: I32, dg: I32, db: I32) -> HubColor:
+    let h: U64 = ir_map_find(a, ah, key)
+    when h != 0 as U64 && ir_kind(a, h) == IR_KIND_SEQ && ir_child_count(a, h) >= 3:
+        let r: I32 = hub_ir_num_f64(a, ir_child_at(a, h, 0)) as I32
+        let g: I32 = hub_ir_num_f64(a, ir_child_at(a, h, 1)) as I32
+        let b: I32 = hub_ir_num_f64(a, ir_child_at(a, h, 2)) as I32
+        return hub_color_rgba(hub_math_clamp_i32(r, 0, 255) as U8, hub_math_clamp_i32(g, 0, 255) as U8, hub_math_clamp_i32(b, 0, 255) as U8, 255 as U8)
+    return hub_color_rgba(dr as U8, dg as U8, db as U8, 255 as U8)
+
+fn gim_hex(c: HubColor) -> Ptr:
+    return hub_format("#%02x%02x%02x" as Ptr, c.r as I32, c.g as I32, c.b as I32) as Ptr
+
+# 投影上下文：归一化坐标 → 像素
+view GimView:
+    w: I32 @ 0
+    h: I32 @ 8
+    minx: F64 @ 16
+    miny: F64 @ 24
+    maxx: F64 @ 32
+    maxy: F64 @ 40
+    scale: F64 @ 48
+    offx: F64 @ 56
+    offy: F64 @ 64
+    merc: I32 @ 72
+
+const GIM_VIEW_SIZE = 80
+
+fn gim_proj(v: GimView, lon: F64, lat: F64, out: Ptr) -> Void:
+    let x: F64 = 0.0 as F64
+    let y: F64 = 0.0 as F64
+    when v.merc != 0:
+        x = (lon + 180.0 as F64) / 360.0 as F64
+        let s: F64 = hub_sin(geo_deg2rad(geo_merc_lat(lat)))
+        y = 0.5 as F64 - hub_log((1.0 as F64 + s) / (1.0 as F64 - s)) / (4.0 as F64 * GEO_PI)
+    else:
+        x = (lon + 180.0 as F64) / 360.0 as F64
+        y = (90.0 as F64 - lat) / 180.0 as F64
+    let px: F64 = (x - v.minx) * v.scale + v.offx
+    let py: F64 = (y - v.miny) * v.scale + v.offy
+    *(out as *F64) = px
+    *(ptr_add(out, 8) as *F64) = py
+    return
+
+fn gim_view_bounds(v: GimView, b: HubGeoBBox) -> GimView:
+    let r: GimView = v
+    r.minx = (b.min_lon + 180.0 as F64) / 360.0 as F64
+    r.maxx = (b.max_lon + 180.0 as F64) / 360.0 as F64
+    when b.min_lon > b.max_lon:
+        r.minx = 0.0 as F64
+        r.maxx = 1.0 as F64
+    when v.merc != 0:
+        let s1: F64 = hub_sin(geo_deg2rad(geo_merc_lat(b.max_lat)))
+        let s2: F64 = hub_sin(geo_deg2rad(geo_merc_lat(b.min_lat)))
+        r.miny = 0.5 as F64 - hub_log((1.0 as F64 + s1) / (1.0 as F64 - s1)) / (4.0 as F64 * GEO_PI)
+        r.maxy = 0.5 as F64 - hub_log((1.0 as F64 + s2) / (1.0 as F64 - s2)) / (4.0 as F64 * GEO_PI)
+    else:
+        r.miny = (90.0 as F64 - b.max_lat) / 180.0 as F64
+        r.maxy = (90.0 as F64 - b.min_lat) / 180.0 as F64
+    return r
+
+fn gim_svg_num(out: HubSlice, v: F64) -> Void:
+    let s: Ptr = hub_format("%.2f" as Ptr, v) as Ptr
+    hub_slice_puts(out, s)
+    return
+
+fn gim_svg_pt(out: HubSlice, v: GimView, lon: F64, lat: F64) -> Void:
+    let p: Ptr = ptr_calloc(2, 8 as U64)
+    gim_proj(v, lon, lat, p)
+    gim_svg_num(out, *(p as *F64))
+    hub_slice_puts(out, "," as Ptr)
+    gim_svg_num(out, *(ptr_add(p, 8) as *F64))
+    ptr_free(p)
+    return
+
+fn gim_svg_pos(a: Ptr, h: U64, v: GimView, out: HubSlice) -> Void:
+    when ir_kind(a, h) != IR_KIND_SEQ || ir_child_count(a, h) < 2:
+        return
+    gim_svg_pt(out, v, hub_ir_num_f64(a, ir_child_at(a, h, 0)), hub_ir_num_f64(a, ir_child_at(a, h, 1)))
+    return
+
+fn gim_svg_line(a: Ptr, h: U64, v: GimView, out: HubSlice, stroke: Ptr) -> Void:
+    when ir_kind(a, h) != IR_KIND_SEQ || ir_child_count(a, h) < 2:
+        return
+    hub_slice_puts(out, "<polyline points=\"" as Ptr)
+    let n: I32 = ir_child_count(a, h) as I32
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        when i > 0:
+            hub_slice_puts(out, " " as Ptr)
+        gim_svg_pos(a, ir_child_at(a, h, i), v, out)
+        i = i + 1
+    hub_slice_puts(out, "\" fill=\"none\" stroke=\"" as Ptr)
+    hub_slice_puts(out, stroke)
+    hub_slice_puts(out, "\" stroke-width=\"2\" stroke-linejoin=\"round\"/>" as Ptr)
+    return
+
+fn gim_svg_ring(a: Ptr, h: U64, v: GimView, out: HubSlice) -> Void:
+    when ir_kind(a, h) != IR_KIND_SEQ || ir_child_count(a, h) < 2:
+        return
+    hub_slice_puts(out, "M" as Ptr)
+    let n: I32 = ir_child_count(a, h) as I32
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        when i > 0:
+            hub_slice_puts(out, "L" as Ptr)
+        gim_svg_pos(a, ir_child_at(a, h, i), v, out)
+        i = i + 1
+    hub_slice_puts(out, "Z" as Ptr)
+    return
+
+fn gim_svg_poly(a: Ptr, h: U64, v: GimView, out: HubSlice, stroke: Ptr, fill: Ptr) -> Void:
+    when ir_kind(a, h) != IR_KIND_SEQ || ir_child_count(a, h) < 1:
+        return
+    hub_slice_puts(out, "<path d=\"" as Ptr)
+    let n: I32 = ir_child_count(a, h) as I32
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        when i > 0:
+            hub_slice_puts(out, " " as Ptr)
+        gim_svg_ring(a, ir_child_at(a, h, i), v, out)
+        i = i + 1
+    hub_slice_puts(out, "\" fill=\"" as Ptr)
+    hub_slice_puts(out, fill)
+    hub_slice_puts(out, "\" fill-opacity=\"0.35\" fill-rule=\"evenodd\" stroke=\"" as Ptr)
+    hub_slice_puts(out, stroke)
+    hub_slice_puts(out, "\" stroke-width=\"1.5\"/>" as Ptr)
+    return
+
+fn gim_svg_node(a: Ptr, h: U64, v: GimView, out: HubSlice, stroke: Ptr, fill: Ptr, point: Ptr) -> Void:
+    when ir_kind(a, h) != IR_KIND_MAP:
+        return
+    let t: Ptr = hub_ir_map_text(a, h, "type" as Ptr)
+    when t == 0 as Ptr:
+        return
+    when hub_str_eq(t, "FeatureCollection" as Ptr) == true:
+        let fs: U64 = ir_map_find(a, h, "features" as Ptr)
+        when fs != 0 as U64:
+            let n: I32 = ir_child_count(a, fs) as I32
+            let i: I32 = 0
+            loop:
+                when i >= n:
+                    break
+                gim_svg_node(a, ir_child_at(a, fs, i), v, out, stroke, fill, point)
+                i = i + 1
+        return
+    when hub_str_eq(t, "Feature" as Ptr) == true:
+        let g: U64 = ir_map_find(a, h, "geometry" as Ptr)
+        when g != 0 as U64:
+            gim_svg_node(a, g, v, out, stroke, fill, point)
+        return
+    when hub_str_eq(t, "GeometryCollection" as Ptr) == true:
+        let gs: U64 = ir_map_find(a, h, "geometries" as Ptr)
+        when gs != 0 as U64:
+            let n2: I32 = ir_child_count(a, gs) as I32
+            let i2: I32 = 0
+            loop:
+                when i2 >= n2:
+                    break
+                gim_svg_node(a, ir_child_at(a, gs, i2), v, out, stroke, fill, point)
+                i2 = i2 + 1
+        return
+    let c: U64 = ir_map_find(a, h, "coordinates" as Ptr)
+    when c == 0 as U64:
+        return
+    when hub_str_eq(t, "Point" as Ptr) == true:
+        let pp: Ptr = ptr_calloc(2, 8 as U64)
+        when ir_kind(a, c) == IR_KIND_SEQ && ir_child_count(a, c) >= 2:
+            gim_proj(v, hub_ir_num_f64(a, ir_child_at(a, c, 0)), hub_ir_num_f64(a, ir_child_at(a, c, 1)), pp)
+            hub_slice_puts(out, "<circle cx=\"" as Ptr)
+            gim_svg_num(out, *(pp as *F64))
+            hub_slice_puts(out, "\" cy=\"" as Ptr)
+            gim_svg_num(out, *(ptr_add(pp, 8) as *F64))
+            hub_slice_puts(out, "\" r=\"3\" fill=\"" as Ptr)
+            hub_slice_puts(out, point)
+            hub_slice_puts(out, "\"/>" as Ptr)
+        ptr_free(pp)
+    else when hub_str_eq(t, "MultiPoint" as Ptr) == true:
+        let n3: I32 = ir_child_count(a, c) as I32
+        let i3: I32 = 0
+        loop:
+            when i3 >= n3:
+                break
+            let qh: U64 = ir_child_at(a, c, i3)
+            let p: Ptr = ptr_calloc(2, 8 as U64)
+            when ir_kind(a, qh) == IR_KIND_SEQ && ir_child_count(a, qh) >= 2:
+                gim_proj(v, hub_ir_num_f64(a, ir_child_at(a, qh, 0)), hub_ir_num_f64(a, ir_child_at(a, qh, 1)), p)
+                hub_slice_puts(out, "<circle cx=\"" as Ptr)
+                gim_svg_num(out, *(p as *F64))
+                hub_slice_puts(out, "\" cy=\"" as Ptr)
+                gim_svg_num(out, *(ptr_add(p, 8) as *F64))
+                hub_slice_puts(out, "\" r=\"3\" fill=\"" as Ptr)
+                hub_slice_puts(out, point)
+                hub_slice_puts(out, "\"/>" as Ptr)
+            ptr_free(p)
+            i3 = i3 + 1
+    else when hub_str_eq(t, "LineString" as Ptr) == true:
+        gim_svg_line(a, c, v, out, stroke)
+    else when hub_str_eq(t, "MultiLineString" as Ptr) == true:
+        let n4: I32 = ir_child_count(a, c) as I32
+        let i4: I32 = 0
+        loop:
+            when i4 >= n4:
+                break
+            gim_svg_line(a, ir_child_at(a, c, i4), v, out, stroke)
+            i4 = i4 + 1
+    else when hub_str_eq(t, "Polygon" as Ptr) == true:
+        gim_svg_poly(a, c, v, out, stroke, fill)
+    else when hub_str_eq(t, "MultiPolygon" as Ptr) == true:
+        let n5: I32 = ir_child_count(a, c) as I32
+        let i5: I32 = 0
+        loop:
+            when i5 >= n5:
+                break
+            gim_svg_poly(a, ir_child_at(a, c, i5), v, out, stroke, fill)
+            i5 = i5 + 1
+    return
+
+fn gim_tool_render(s: HubSlice, a: Ptr, idh: U64, ah: U64) -> Ptr:
+    gim_clear_err()
+    when ah == 0 as U64:
+        return mcp_tool_text(s, a, idh, "render: missing arguments" as Ptr, 1)
+    let ch: U64 = ir_map_find(a, ah, "content" as Ptr)
+    when ch == 0 as U64 || ir_kind(a, ch) != IR_KIND_TEXT:
+        return mcp_tool_text(s, a, idh, "render: content must be GeoJSON text" as Ptr, 1)
+    let src: Ptr = ir_text_of(a, ch)
+    let n: I32 = ir_len_of(a, ch) as I32
+    let m: Ptr = geojson_decode(src, n)
+    when m == 0 as Ptr:
+        let msg: Ptr = geojson_last_msg()
+        when msg == 0 as Ptr:
+            msg = "render: invalid GeoJSON" as Ptr
+        return mcp_tool_text(s, a, idh, msg, 1)
+
+    let w: I32 = hub_ir_map_int(a, ah, "w" as Ptr, GIM_DEF_W)
+    let h: I32 = hub_ir_map_int(a, ah, "h" as Ptr, GIM_DEF_H)
+    when w < GIM_MIN_W || w > GIM_MAX_W || h < GIM_MIN_H || h > GIM_MAX_H:
+        ir_model_free(m)
+        return mcp_tool_text(s, a, idh, "render: w/h must be 64..2048" as Ptr, 1)
+    let proj: Ptr = hub_ir_map_text(a, ah, "projection" as Ptr)
+    let merc: I32 = 1
+    when proj != 0 as Ptr && hub_str_eq(proj, "equirect" as Ptr) == true:
+        merc = 0
+    let pad_ratio: F64 = gim_opt_f64(a, ah, "padding" as Ptr, 0.06 as F64)
+    when pad_ratio < 0.0 as F64 || pad_ratio > 0.25 as F64:
+        pad_ratio = 0.06 as F64
+    let bg: HubColor = gim_color(a, ah, "bg" as Ptr, 248, 250, 252)
+    let stroke: HubColor = gim_color(a, ah, "stroke" as Ptr, 37, 99, 235)
+    let fill: HubColor = gim_color(a, ah, "fill" as Ptr, 96, 165, 250)
+    let dot: HubColor = gim_color(a, ah, "point" as Ptr, 220, 38, 38)
+
+    let ar: Ptr = ir_model_arena(m)
+    let root: U64 = ir_model_root(m)
+    GIM_ST_FEAT = 0
+    GIM_ST_GEOM = 0
+    GIM_ST_POS = 0
+    GIM_ST_DEPTH = 0
+    GIM_ST_BB = geo_bbox_invalid()
+    gim_stats_node(ar, root, 0)
+    when GIM_ST_POS == 0:
+        ir_model_free(m)
+        return mcp_tool_text(s, a, idh, "render: GeoJSON has no positions" as Ptr, 1)
+
+    let v: GimView
+    v.w = w
+    v.h = h
+    v.merc = merc
+    v.minx = 0.0 as F64
+    v.miny = 0.0 as F64
+    v.maxx = 1.0 as F64
+    v.maxy = 1.0 as F64
+    v.scale = 1.0 as F64
+    v.offx = 0.0 as F64
+    v.offy = 0.0 as F64
+    v = gim_view_bounds(v, GIM_ST_BB)
+    let dx: F64 = v.maxx - v.minx
+    let dy: F64 = v.maxy - v.miny
+    when dx <= 0.0 as F64:
+        dx = 1.0 as F64
+    when dy <= 0.0 as F64:
+        dy = 1.0 as F64
+    let pad: F64 = pad_ratio * (w as F64)
+    let aw: F64 = (w as F64) - 2.0 as F64 * pad
+    let ah2: F64 = (h as F64) - 2.0 as F64 * pad
+    let sx: F64 = aw / dx
+    let sy: F64 = ah2 / dy
+    let sc: F64 = sx
+    when sy < sc:
+        sc = sy
+    v.scale = sc
+    v.offx = pad + (aw - dx * sc) * 0.5 as F64
+    v.offy = pad + (ah2 - dy * sc) * 0.5 as F64
+
+    let svg: HubSlice = slice_create(1, 4096)
+    hub_slice_puts(svg, "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"" as Ptr)
+    hub_slice_puts(svg, hub_format("%d" as Ptr, w) as Ptr)
+    hub_slice_puts(svg, "\" height=\"" as Ptr)
+    hub_slice_puts(svg, hub_format("%d" as Ptr, h) as Ptr)
+    hub_slice_puts(svg, "\" viewBox=\"0 0 " as Ptr)
+    hub_slice_puts(svg, hub_format("%d %d\"" as Ptr, w, h) as Ptr)
+    hub_slice_puts(svg, "><rect width=\"100%\" height=\"100%\" fill=\"" as Ptr)
+    hub_slice_puts(svg, gim_hex(bg))
+    hub_slice_puts(svg, "\"/>" as Ptr)
+    let stroke_hex: Ptr = gim_hex(stroke)
+    let fill_hex: Ptr = gim_hex(fill)
+    let dot_hex: Ptr = gim_hex(dot)
+    gim_svg_node(ar, root, v, svg, stroke_hex, fill_hex, dot_hex)
+    hub_slice_puts(svg, "</svg>" as Ptr)
+
+    let fmt: Ptr = hub_ir_map_text(a, ah, "format" as Ptr)
+    let path: Ptr = hub_ir_map_text(a, ah, "path" as Ptr)
+    when fmt != 0 as Ptr && hub_str_eq(fmt, "svg" as Ptr) == true:
+        let slen: I32 = slice_len(svg)
+        let sv_saved: I32 = 0
+        when path != 0 as Ptr && hub_strlen(path) > 0:
+            let f: Ptr = hub_fopen(path, "wb" as Ptr)
+            when f != 0 as Ptr:
+                let wr: U64 = hub_fwrite(svg.data, 1 as U64, slen as U64, f)
+                hub_fclose(f)
+                when wr as I32 == slen:
+                    sv_saved = 1
+                else:
+                    sv_saved = 0 - 1
+            else:
+                sv_saved = 0 - 1
+        let svmeta: HubSlice = slice_create(1, 256)
+        hub_slice_puts(svmeta, "{\"ok\":true,\"format\":\"svg\",\"w\":" as Ptr)
+        mcp_push_i32(svmeta, w)
+        hub_slice_puts(svmeta, ",\"h\":" as Ptr)
+        mcp_push_i32(svmeta, h)
+        hub_slice_puts(svmeta, ",\"projection\":" as Ptr)
+        when merc != 0:
+            json_write_quoted(svmeta, "mercator" as Ptr)
+        else:
+            json_write_quoted(svmeta, "equirect" as Ptr)
+        hub_slice_puts(svmeta, ",\"features\":" as Ptr)
+        mcp_push_i32(svmeta, GIM_ST_FEAT)
+        hub_slice_puts(svmeta, ",\"geometries\":" as Ptr)
+        mcp_push_i32(svmeta, GIM_ST_GEOM)
+        hub_slice_puts(svmeta, ",\"positions\":" as Ptr)
+        mcp_push_i32(svmeta, GIM_ST_POS)
+        hub_slice_puts(svmeta, ",\"bytes\":" as Ptr)
+        mcp_push_i32(svmeta, slen)
+        hub_slice_puts(svmeta, ",\"bounds\":" as Ptr)
+        gim_push_bbox(svmeta, GIM_ST_BB)
+        when path != 0 as Ptr && hub_strlen(path) > 0:
+            hub_slice_puts(svmeta, ",\"path\":" as Ptr)
+            json_write_quoted(svmeta, path)
+            hub_slice_puts(svmeta, ",\"written\":" as Ptr)
+            when sv_saved == 1:
+                hub_slice_puts(svmeta, "true" as Ptr)
+            else:
+                hub_slice_puts(svmeta, "false" as Ptr)
+        hub_slice_puts(svmeta, "}" as Ptr)
+        slice_wbyte(svg, 0)
+        let svmv: HubSlice = svmeta
+        let svv: HubSlice = svg
+        let svr: Ptr = 0 as Ptr
+        when path != 0 as Ptr && hub_strlen(path) > 0:
+            svr = mcp_tool_text(s, a, idh, svmv.data, 0)
+        else:
+            svr = mcp_tool_text(s, a, idh, svv.data, 0)
+        slice_free(svmeta)
+        slice_free(svg)
+        ir_model_free(m)
+        return svr
+
+    let img: HubImage = hub_image_create(w as U32, h as U32, 3 as U8, 8 as U8, HUB_IMG_FMT_RGB as U8)
+    when img.width == 0 as U32:
+        slice_free(svg)
+        ir_model_free(m)
+        return mcp_tool_text(s, a, idh, "render: image allocation failed" as Ptr, 1)
+    let ctx: HubCtx = hub_ctx_create()
+    let rc: I32 = svg_render(img, ctx, svg.data, slice_len(svg))
+    hub_ctx_free(ctx)
+    slice_free(svg)
+    ir_model_free(m)
+    when rc < 0:
+        hub_image_free(img)
+        return mcp_tool_text(s, a, idh, "render: SVG raster failed" as Ptr, 1)
+
+    let png: HubSlice = png_encode(img)
+    hub_image_free(img)
+    when png.data == 0 as Ptr || png.len == 0 as U32:
+        return mcp_tool_text(s, a, idh, "render: PNG encode failed" as Ptr, 1)
+    let saved: I32 = 0
+    when path != 0 as Ptr && hub_strlen(path) > 0:
+        let f: Ptr = hub_fopen(path, "wb" as Ptr)
+        when f != 0 as Ptr:
+            let wr: U64 = hub_fwrite(png.data, 1 as U64, png.len as U64, f)
+            hub_fclose(f)
+            when wr as I32 == png.len as I32:
+                saved = 1
+            else:
+                saved = 0 - 1
+        else:
+            saved = 0 - 1
+    let b64: Ptr = base64_encode(png.data, png.len as I32)
+    when b64 == 0 as Ptr:
+        slice_free(png)
+        return mcp_tool_text(s, a, idh, "render: base64 encode failed" as Ptr, 1)
+    let meta: HubSlice = slice_create(1, 256)
+    hub_slice_puts(meta, "{\"ok\":true,\"w\":" as Ptr)
+    mcp_push_i32(meta, w)
+    hub_slice_puts(meta, ",\"h\":" as Ptr)
+    mcp_push_i32(meta, h)
+    hub_slice_puts(meta, ",\"projection\":" as Ptr)
+    when merc != 0:
+        json_write_quoted(meta, "mercator" as Ptr)
+    else:
+        json_write_quoted(meta, "equirect" as Ptr)
+    hub_slice_puts(meta, ",\"features\":" as Ptr)
+    mcp_push_i32(meta, GIM_ST_FEAT)
+    hub_slice_puts(meta, ",\"geometries\":" as Ptr)
+    mcp_push_i32(meta, GIM_ST_GEOM)
+    hub_slice_puts(meta, ",\"positions\":" as Ptr)
+    mcp_push_i32(meta, GIM_ST_POS)
+    hub_slice_puts(meta, ",\"bytes\":" as Ptr)
+    mcp_push_i32(meta, png.len as I32)
+    hub_slice_puts(meta, ",\"bounds\":" as Ptr)
+    gim_push_bbox(meta, GIM_ST_BB)
+    when path != 0 as Ptr && hub_strlen(path) > 0:
+        hub_slice_puts(meta, ",\"path\":" as Ptr)
+        json_write_quoted(meta, path)
+        hub_slice_puts(meta, ",\"written\":" as Ptr)
+        when saved == 1:
+            hub_slice_puts(meta, "true" as Ptr)
+        else:
+            hub_slice_puts(meta, "false" as Ptr)
+    hub_slice_puts(meta, "}" as Ptr)
+    let mv: HubSlice = meta
+    let r: Ptr = mcp_tool_image(s, a, idh, mv.data, b64)
+    slice_free(meta)
+    ptr_free(b64)
+    slice_free(png)
+    return r
+
+# ----------------------------------------------------------------
+# 八、MCP 协议：initialize / tools list / tools call / resources / prompts
+# ----------------------------------------------------------------
+
+const GIM_INIT_JSON = "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{},\"resources\":{},\"prompts\":{}},\"serverInfo\":{\"name\":\"gismcp\",\"version\":\"0.1.0\",\"websiteUrl\":\"https://gitee.com/h3bing/bshubit\"},\"instructions\":\"gismcp (https://gitee.com/h3bing/bshubit) is a GIS toolkit for LLM use. Call help first. calc takes a flat op list: create point/path ids, then measure distance/bearing/bbox/area/contains or convert CRS/tile; every result is a receipt. route runs Dijkstra on a node/edge graph and returns a path plus ready-to-render GeoJSON. geojson validates/stats/normalizes RFC 7946 documents. render turns GeoJSON into a PNG or SVG map. Each calc call is stateless and self-contained.\"}"
+
+const GIM_TOOLS_JSON = "{\"tools\":[{\"name\":\"help\",\"description\":\"Start here. The gismcp manual: workflow, full calc op catalog with field names, conventions and worked examples. topic=all|quick|ops|schema|example; op=<name> narrows the catalog to one op.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"topic\":{\"type\":\"string\"},\"op\":{\"type\":\"string\"}}}},{\"name\":\"calc\",\"description\":\"Run a batch of stateless GIS measurements. ops is a flat JSON list; point/path ops define ids, later ops refer to those ids. Ops: point, path, distance, bearing, destination, midpoint, bbox, length, area, contains, transform, mercator, tile. Results are per-op JSON with the numeric readings; on error the receipt names index/op/code/field/message and nothing is kept. Coordinates are WGS84 degrees. Use geojson for document validation and render for a map image.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"ops\":{\"type\":\"array\",\"items\":{\"type\":\"object\"},\"description\":\"flat list of op objects; see help topic=ops\"}},\"required\":[\"ops\"]}},{\"name\":\"geojson\",\"description\":\"Validate, count or normalize an RFC 7946 GeoJSON document. action=stats|validate (default stats) returns root_type/features/geometries/positions/max_depth/bounds; action=normalize returns canonical JSON from the same IR. Invalid documents return isError with the field-level reason from the decoder.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"description\":\"stats (default) | validate | normalize\"},\"content\":{\"type\":\"string\",\"description\":\"GeoJSON text\"}},\"required\":[\"content\"]}},{\"name\":\"render\",\"description\":\"Render GeoJSON to a PNG map preview and return it as MCP image content. projection=mercator (default) or equirect; w/h=64..2048; padding=0..0.25 of width; bg/stroke/fill/point are [r,g,b] arrays; path optionally saves the PNG; format=svg returns or saves vector SVG. Draws points, lines and polygon rings (holes use even-odd fill). No basemap tiles: this is a geometry preview, not a slippy map.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"content\":{\"type\":\"string\"},\"w\":{\"type\":\"integer\"},\"h\":{\"type\":\"integer\"},\"projection\":{\"type\":\"string\"},\"padding\":{\"type\":\"number\"},\"bg\":{\"type\":\"array\"},\"stroke\":{\"type\":\"array\"},\"fill\":{\"type\":\"array\"},\"point\":{\"type\":\"array\"},\"path\":{\"type\":\"string\"},\"format\":{\"type\":\"string\",\"description\":\"png (default) | svg\"}},\"required\":[\"content\"]}},{\"name\":\"route\",\"description\":\"Find a shortest path on a small graph of geographic nodes. nodes=[[lon,lat],...]; edges=[[a,b] or [a,b,weight_m],...]; from/to are node indices or [lon,lat] (auto-snap to nearest node). directed=false (default) treats an edge as two-way. Returns path indices, coords, meters and a ready-to-render GeoJSON string.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"nodes\":{\"type\":\"array\",\"description\":\"[[lon,lat],...]\"},\"edges\":{\"type\":\"array\",\"description\":\"[[a,b] or [a,b,weight_m],...]\"},\"from\":{\"type\":[\"integer\",\"array\"],\"description\":\"node index or [lon,lat]\"},\"to\":{\"type\":[\"integer\",\"array\"]},\"directed\":{\"type\":\"boolean\"}},\"required\":[\"nodes\",\"edges\",\"from\",\"to\"]}}]}"
+
+const GIM_RES_LIST = "{\"resources\":[{\"uri\":\"gismcp://help\",\"name\":\"gismcp manual\",\"mimeType\":\"text/plain\"},{\"uri\":\"gismcp://ops\",\"name\":\"gismcp op catalog\",\"mimeType\":\"text/plain\"}]}"
+const GIM_PROMPTS_LIST = "{\"prompts\":[{\"name\":\"geo_analysis\",\"description\":\"Measure a geographic question with gismcp\",\"arguments\":[{\"name\":\"question\",\"description\":\"what to measure or compare\",\"required\":true}]}]}"
+
+let GIM_HELP_FILTER: Ptr = 0 as Ptr
+
+fn gim_help_op(out: HubSlice, name: Ptr, detail: Ptr) -> Void:
+    let skip: Bool = false
+    when GIM_HELP_FILTER != 0 as Ptr && hub_str_eq(GIM_HELP_FILTER, name) != true:
+        skip = true
+    when skip:
+        return
+    hub_slice_puts(out, "  " as Ptr)
+    hub_slice_puts(out, name)
+    hub_slice_puts(out, " " as Ptr)
+    mcp_help_line(out, detail)
+    return
+
+fn gim_help_ops(out: HubSlice) -> Void:
+    mcp_help_line(out, "Point/path definitions (id is optional; auto p<index>/l<index>):" as Ptr)
+    gim_help_op(out, "point" as Ptr, "{id?,lon,lat,alt?}  WGS84 degrees; lon [-180,180], lat [-90,90]" as Ptr)
+    gim_help_op(out, "path" as Ptr, "{id?,points=[[lon,lat],...]}  >=2 positions; a closed path is also a ring" as Ptr)
+    mcp_help_line(out, "Measurements (a/b take a point id or index; path ops take a path id or index):" as Ptr)
+    gim_help_op(out, "distance" as Ptr, "{a,b} -> {meters,km}  haversine on a spherical earth (R=6371008.8 m)" as Ptr)
+    gim_help_op(out, "bearing" as Ptr, "{a,b} -> {deg}  initial bearing, north=0, clockwise" as Ptr)
+    gim_help_op(out, "destination" as Ptr, "{a,bearing,distance_m} -> point" as Ptr)
+    gim_help_op(out, "midpoint" as Ptr, "{a,b} -> point" as Ptr)
+    gim_help_op(out, "bbox" as Ptr, "{a} -> [[min_lon,min_lat],[max_lon,max_lat]]; a may be a point or a path" as Ptr)
+    gim_help_op(out, "length" as Ptr, "{a} -> meters  a is a path" as Ptr)
+    gim_help_op(out, "area" as Ptr, "{a} -> m^2  a is a closed ring/path (spherical approximation)" as Ptr)
+    gim_help_op(out, "contains" as Ptr, "{a,lon,lat} or {a,point} -> {inside:-1|0|1,where:\"boundary\"|\"outside\"|\"inside\"}; a is a ring" as Ptr)
+    mcp_help_line(out, "Coordinates, CRS and tiles:" as Ptr)
+    gim_help_op(out, "transform" as Ptr, "{a,from,to} -> point; from/to = wgs84|gcj02|bd09 (China offsets)" as Ptr)
+    gim_help_op(out, "mercator" as Ptr, "{a} or {lon,lat} -> {x,y}  normalized Web Mercator [0,1]" as Ptr)
+    gim_help_op(out, "tile" as Ptr, "{a,z} or {lon,lat,z} -> {x,y,z,bbox}  XYZ tile at zoom 0..30" as Ptr)
+    mcp_help_line(out, "Path planning (separate tool, not a calc op):" as Ptr)
+    gim_help_op(out, "route" as Ptr, "{nodes,edges,from,to,directed?} -> {path,coords,meters,geojson}; from/to = index or [lon,lat] (snap); edge = [a,b] or [a,b,weight_m]" as Ptr)
+    return
+
+fn gim_help_rules(out: HubSlice) -> Void:
+    mcp_help_line(out, "Conventions:" as Ptr)
+    mcp_help_line(out, "  Coordinates are WGS84 degrees, longitude first; distances/areas use a spherical earth model." as Ptr)
+    mcp_help_line(out, "  calc is stateless: ids live only inside one batch; send point/path ops in the same call." as Ptr)
+    mcp_help_line(out, "  ids are write-once inside a batch; auto ids are p0,l1,... when omitted." as Ptr)
+    mcp_help_line(out, "  a/b take a text id or an integer index; point ops and path ops use separate index spaces." as Ptr)
+    mcp_help_line(out, "  A bad op aborts the batch with index/op/code/field/message; nothing is kept." as Ptr)
+    mcp_help_line(out, "  GeoJSON is RFC 7946: WGS84, longitude first, polygon rings closed." as Ptr)
+    mcp_help_line(out, "  render draws geometry only: no basemap, no label placement, no slippy tiles." as Ptr)
+    return
+
+fn gim_help_workflow(out: HubSlice) -> Void:
+    mcp_help_line(out, "Workflow:" as Ptr)
+    mcp_help_line(out, "  1 help -> 2 calc a small batch (or route for a graph) -> 3 geojson action=stats -> 4 render PNG/SVG -> 5 adjust" as Ptr)
+    mcp_help_line(out, "  Keep batches small; the receipt lists every result in order." as Ptr)
+    mcp_help_line(out, "  For a document, call geojson action=stats first; the counts and bounds tell you what you got." as Ptr)
+    mcp_help_line(out, "  render returns image content plus a metadata text item; save path=<file> to export the PNG, or use format=svg for a vector file." as Ptr)
+    return
+
+fn gim_help_example(out: HubSlice) -> Void:
+    mcp_help_line(out, "Example calc arguments:" as Ptr)
+    mcp_help_line(out, "  {\"ops\":[" as Ptr)
+    mcp_help_line(out, "    {\"op\":\"point\",\"id\":\"bj\",\"lon\":116.397428,\"lat\":39.90923}," as Ptr)
+    mcp_help_line(out, "    {\"op\":\"point\",\"id\":\"sh\",\"lon\":121.473701,\"lat\":31.230416}," as Ptr)
+    mcp_help_line(out, "    {\"op\":\"distance\",\"id\":\"d\",\"a\":\"bj\",\"b\":\"sh\"}," as Ptr)
+    mcp_help_line(out, "    {\"op\":\"bearing\",\"id\":\"brg\",\"a\":\"bj\",\"b\":\"sh\"}" as Ptr)
+    mcp_help_line(out, "  ]}" as Ptr)
+    mcp_help_line(out, "  polygon contains: {\"op\":\"path\",\"id\":\"sq\",\"points\":[[0,0],[1,0],[1,1],[0,1],[0,0]]}," as Ptr)
+    mcp_help_line(out, "    {\"op\":\"contains\",\"a\":\"sq\",\"lon\":0.5,\"lat\":0.5}" as Ptr)
+    mcp_help_line(out, "  CRS: {\"op\":\"transform\",\"a\":\"bj\",\"from\":\"wgs84\",\"to\":\"gcj02\"}" as Ptr)
+    mcp_help_line(out, "  tile: {\"op\":\"tile\",\"a\":\"bj\",\"z\":12}" as Ptr)
+    mcp_help_line(out, "  route: {\"nodes\":[[0,0],[1,0],[1,1]],\"edges\":[[0,1],[1,2],[0,2]],\"from\":0,\"to\":2}" as Ptr)
+    return
+
+fn gim_help_make(topic0: Ptr, filt: Ptr) -> HubSlice:
+    let topic: Ptr = topic0
+    when topic == 0 as Ptr:
+        topic = "all" as Ptr
+    when filt != 0 as Ptr:
+        topic = "ops" as Ptr
+    GIM_HELP_FILTER = filt
+    let out: HubSlice = slice_create(1, 2048)
+    mcp_help_line(out, "gismcp 0.1.0 - GIS toolkit for LLM use (hub_geo + GeoJSON)" as Ptr)
+    mcp_help_line(out, "Project: https://gitee.com/h3bing/bshubit" as Ptr)
+    mcp_help_line(out, "Tools: help, calc, geojson, render. The model decides, the GIS kernel evaluates." as Ptr)
+    mcp_help_line(out, "" as Ptr)
+    when hub_str_eq(topic, "quick" as Ptr) == true:
+        mcp_help_line(out, "QUICK: calc -> geojson action=stats -> render -> adjust; every call returns a receipt." as Ptr)
+        mcp_help_line(out, "  calc op: {\"op\":\"<name>\", ...fields, \"id\":\"<name>\"}" as Ptr)
+        mcp_help_line(out, "  defs: point{id,lon,lat}; path{id,points:[[lon,lat],...]}" as Ptr)
+        mcp_help_line(out, "  refs: a/b take an id string or an index; ids are write-once inside a batch." as Ptr)
+        mcp_help_line(out, "  calc is stateless; route plans a graph path; geojson is for documents; render gives PNG/SVG." as Ptr)
+        mcp_help_line(out, "  more: help topic=ops | schema | example | workflow" as Ptr)
+    when hub_str_eq(topic, "all" as Ptr) == true || hub_str_eq(topic, "workflow" as Ptr) == true:
+        gim_help_workflow(out)
+        mcp_help_line(out, "" as Ptr)
+    when hub_str_eq(topic, "all" as Ptr) == true || hub_str_eq(topic, "ops" as Ptr) == true:
+        gim_help_ops(out)
+        mcp_help_line(out, "" as Ptr)
+    when hub_str_eq(topic, "all" as Ptr) == true || hub_str_eq(topic, "schema" as Ptr) == true:
+        gim_help_rules(out)
+        mcp_help_line(out, "" as Ptr)
+    when hub_str_eq(topic, "all" as Ptr) == true || hub_str_eq(topic, "example" as Ptr) == true:
+        gim_help_example(out)
+    GIM_HELP_FILTER = 0 as Ptr
+    slice_wbyte(out, 0)
+    return out
+
+fn gim_tool_help(s: HubSlice, a: Ptr, idh: U64, ah: U64) -> Ptr:
+    let topic: Ptr = hub_ir_map_text(a, ah, "topic" as Ptr)
+    let filt: Ptr = hub_ir_map_text(a, ah, "op" as Ptr)
+    let hs: HubSlice = gim_help_make(topic, filt)
+    let hv: HubSlice = hs
+    let r: Ptr = mcp_tool_text(s, a, idh, hv.data, 0)
+    slice_free(hs)
+    return r
+
+fn gim_call_tool(s: HubSlice, a: Ptr, idh: U64, root: U64) -> Ptr:
+    let ph: U64 = ir_map_find(a, root, "params" as Ptr)
+    when ph == 0 as U64:
+        return mcp_err(s, a, idh, 0 - 32602, "missing params" as Ptr)
+    let nh: U64 = ir_map_find(a, ph, "name" as Ptr)
+    let ah: U64 = ir_map_find(a, ph, "arguments" as Ptr)
+    when nh == 0 as U64 || ir_kind(a, nh) != IR_KIND_TEXT:
+        return mcp_err(s, a, idh, 0 - 32602, "missing tool name" as Ptr)
+    let nm: Ptr = ir_text_of(a, nh)
+    GIM_LOG_TOOL = nm
+    when hub_str_eq(nm, "help" as Ptr) == true:
+        return gim_tool_help(s, a, idh, ah)
+    when hub_str_eq(nm, "calc" as Ptr) == true:
+        return gim_tool_calc(s, a, idh, ah)
+    when hub_str_eq(nm, "geojson" as Ptr) == true:
+        return gim_tool_geojson(s, a, idh, ah)
+    when hub_str_eq(nm, "route" as Ptr) == true:
+        return gim_tool_route(s, a, idh, ah)
+    when hub_str_eq(nm, "render" as Ptr) == true:
+        return gim_tool_render(s, a, idh, ah)
+    return mcp_err(s, a, idh, 0 - 32602, "unknown tool" as Ptr)
+
+fn gim_read_resource(s: HubSlice, a: Ptr, idh: U64, root: U64) -> Ptr:
+    let ph: U64 = ir_map_find(a, root, "params" as Ptr)
+    when ph == 0 as U64:
+        return mcp_err(s, a, idh, 0 - 32602, "missing params" as Ptr)
+    let uh: U64 = ir_map_find(a, ph, "uri" as Ptr)
+    when uh == 0 as U64 || ir_kind(a, uh) != IR_KIND_TEXT:
+        return mcp_err(s, a, idh, 0 - 32602, "missing uri" as Ptr)
+    let uri: Ptr = ir_text_of(a, uh)
+    let mime: Ptr = "text/plain" as Ptr
+    let tmp: HubSlice = slice_create(1, 512)
+    when hub_str_eq(uri, "gismcp://help" as Ptr) == true:
+        let hs: HubSlice = gim_help_make(0 as Ptr, 0 as Ptr)
+        let hv: HubSlice = hs
+        hub_slice_puts(tmp, hv.data)
+        slice_free(hs)
+    else when hub_str_eq(uri, "gismcp://ops" as Ptr) == true:
+        gim_help_ops(tmp)
+    else:
+        slice_free(tmp)
+        return mcp_err(s, a, idh, 0 - 32602, "unknown resource uri" as Ptr)
+    slice_wbyte(tmp, 0)
+    let resp: HubSlice = slice_create(1, 1024)
+    hub_slice_puts(resp, "{\"jsonrpc\":\"2.0\",\"id\":" as Ptr)
+    mcp_push_id(resp, a, idh)
+    hub_slice_puts(resp, ",\"result\":{\"contents\":[{\"uri\":" as Ptr)
+    json_write_quoted(resp, uri)
+    hub_slice_puts(resp, ",\"mimeType\":" as Ptr)
+    json_write_quoted(resp, mime)
+    hub_slice_puts(resp, ",\"text\":" as Ptr)
+    let tv: HubSlice = tmp
+    json_write_quoted(resp, tv.data)
+    hub_slice_puts(resp, "}]}}" as Ptr)
+    slice_free(tmp)
+    return hub_slice_finish(resp)
+
+fn gim_get_prompt(s: HubSlice, a: Ptr, idh: U64, root: U64) -> Ptr:
+    let ph: U64 = ir_map_find(a, root, "params" as Ptr)
+    when ph == 0 as U64:
+        return mcp_err(s, a, idh, 0 - 32602, "missing params" as Ptr)
+    let nh: U64 = ir_map_find(a, ph, "name" as Ptr)
+    when nh == 0 as U64 || ir_kind(a, nh) != IR_KIND_TEXT:
+        return mcp_err(s, a, idh, 0 - 32602, "missing prompt name" as Ptr)
+    let nm: Ptr = ir_text_of(a, nh)
+    when hub_str_eq(nm, "geo_analysis" as Ptr) != true:
+        return mcp_err(s, a, idh, 0 - 32602, "unknown prompt" as Ptr)
+    let q: Ptr = "a geographic question" as Ptr
+    let argh: U64 = ir_map_find(a, ph, "arguments" as Ptr)
+    when argh != 0 as U64:
+        let qh: U64 = ir_map_find(a, argh, "question" as Ptr)
+        when qh != 0 as U64 && ir_kind(a, qh) == IR_KIND_TEXT:
+            q = ir_text_of(a, qh)
+    let text: Ptr = hub_format("Answer this with gismcp: %s. Call help once, then send a calc op list (point/path first, then measurements). Use geojson action=stats for document shape and render for a map preview. Keep the receipt numbers, not guesses." as Ptr, q) as Ptr
+    let resp: HubSlice = slice_create(1, 512)
+    hub_slice_puts(resp, "{\"jsonrpc\":\"2.0\",\"id\":" as Ptr)
+    mcp_push_id(resp, a, idh)
+    hub_slice_puts(resp, ",\"result\":{\"description\":\"measure a geographic question with gismcp\",\"messages\":[{\"role\":\"user\",\"content\":{\"type\":\"text\",\"text\":" as Ptr)
+    json_write_quoted(resp, text)
+    hub_slice_puts(resp, "}}]}}" as Ptr)
+    hub_free(text)
+    return hub_slice_finish(resp)
+
+fn gismcp_init() -> I32:
+    let lv: Ptr = hub_getenv("GISMCP_LOG" as Ptr)
+    when lv != 0 as Ptr && hub_strlen(lv) > 0:
+        GIM_LOG = 1
+    return 0
+
+fn gismcp_handle(line: Ptr) -> Ptr:
+    let t0: I64 = hub_time_now()
+    GIM_LOG_TOOL = 0 as Ptr
+    let s: HubSlice = slice_create(1, 1024)
+    when line == 0 as Ptr || hub_strlen(line) == 0:
+        slice_free(s)
+        return 0 as Ptr
+    let m: Ptr = json_decode(line, hub_strlen(line))
+    when m == 0 as Ptr:
+        hub_slice_puts(s, "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"parse error (gismcp)\"}}" as Ptr)
+        return hub_slice_finish(s)
+    let ar: Ptr = ir_model_arena(m)
+    let rt: U64 = ir_model_root(m)
+    let idh: U64 = ir_map_find(ar, rt, "id" as Ptr)
+    let mh: U64 = ir_map_find(ar, rt, "method" as Ptr)
+    let notify: I32 = 0
+    when idh == 0 as U64:
+        notify = 1
+    let out: Ptr = 0 as Ptr
+    when mh != 0 as U64 && ir_kind(ar, mh) == IR_KIND_TEXT:
+        let meth: Ptr = ir_text_of(ar, mh)
+        when hub_str_eq(meth, "initialize" as Ptr) == true:
+            out = mcp_result(s, ar, idh, GIM_INIT_JSON as Ptr)
+        else when hub_str_eq(meth, "tools/list" as Ptr) == true:
+            out = mcp_result(s, ar, idh, GIM_TOOLS_JSON as Ptr)
+        else when hub_str_eq(meth, "tools/call" as Ptr) == true:
+            out = gim_call_tool(s, ar, idh, rt)
+        else when hub_str_eq(meth, "ping" as Ptr) == true:
+            out = mcp_result(s, ar, idh, "{}" as Ptr)
+        else when hub_str_eq(meth, "resources/list" as Ptr) == true:
+            out = mcp_result(s, ar, idh, GIM_RES_LIST as Ptr)
+        else when hub_str_eq(meth, "resources/read" as Ptr) == true:
+            out = gim_read_resource(s, ar, idh, rt)
+        else when hub_str_eq(meth, "prompts/list" as Ptr) == true:
+            out = mcp_result(s, ar, idh, GIM_PROMPTS_LIST as Ptr)
+        else when hub_str_eq(meth, "prompts/get" as Ptr) == true:
+            out = gim_get_prompt(s, ar, idh, rt)
+        else:
+            when idh != 0 as U64:
+                out = mcp_err(s, ar, idh, 0 - 32601, "method not found" as Ptr)
+    else:
+        out = mcp_err(s, ar, idh, 0 - 32600, "invalid request" as Ptr)
+    when notify != 0:
+        when out != 0 as Ptr:
+            ptr_free(out)
+        out = 0 as Ptr
+    when GIM_LOG != 0:
+        let meth2: Ptr = "-" as Ptr
+        when mh != 0 as U64 && ir_kind(ar, mh) == IR_KIND_TEXT:
+            meth2 = ir_text_of(ar, mh)
+        let tool2: Ptr = GIM_LOG_TOOL
+        when tool2 == 0 as Ptr:
+            tool2 = "-" as Ptr
+        hub_fprintf(hub_stderr(), "gismcp method=%s tool=%s ms=%lld\n" as Ptr, meth2, tool2, hub_time_now() - t0)
+        hub_fflush(hub_stderr())
+    ir_model_free(m)
+    ptr_free(m)
+    return out

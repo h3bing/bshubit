@@ -13,6 +13,8 @@ L4 是面向具体应用场景的高层 Hub 层，直接可用。所有领域结
 5. **行协议收发**：复用 `network/net_common.bs`（连接/完整发送/行读写），禁止重复实现
 6. **确定性布局**：字段大小固定、偏移显式，跨平台字节级一致
 
+> 值视图例外：`HubGPath`（media）与 `HubGeoPoint`/`HubGeoBBox`/`HubGeoPath`/`HubRouteGraph`（gis）是**按值传递的几何视图**，不挂 `HubHeader`（与 §2.4 的「带视图的」同形态）。它们的类型由 `core.bs` 的 `HUB_GPATH` / `HUB_GEO_*` 常量标识；需要头部时由调用方包一层。
+
 ## 新域准入规则（2026-12-29）
 
 新增一个 L4 子域（`L4-domain/<domain>/`）前必须回答：**它至少被两个 L5/L6 消费者复用吗？**
@@ -20,7 +22,7 @@ L4 是面向具体应用场景的高层 Hub 层，直接可用。所有领域结
 - **是** ⇒ 落 L4，并在本 README 的领域表里登记「消费者」一列。
 - **否**（只服务一个 agent / gui 用例）⇒ 落 L6 对应子系统，**不要**为它开 L4 域。
 
-理由：L4 已有 13 个子域 / 231 只 `.bs` / 15.6 万行；`ARCH_REVIEW.md` §3.3 已指出「L4 这个层名把多个不相关关注点放在一起」。这条准入规则是防止它继续膨胀成「什么都能挂」。挂载点的完整约定见 `hub.md` §2.2（依赖铁律）与 §6.1（codec 挂载）。
+理由：L4 已有 14 个子域 / 231 只 `.bs` / 15.6 万行；`ARCH_REVIEW.md` §3.3 已指出「L4 这个层名把多个不相关关注点放在一起」。这条准入规则是防止它继续膨胀成「什么都能挂」。挂载点的完整约定见 `hub.md` §2.2（依赖铁律）与 §6.1（codec 挂载）。
 
 ## 类型常量表（core.bs 网络段 400 段）
 
@@ -43,7 +45,17 @@ L4 是面向具体应用场景的高层 Hub 层，直接可用。所有领域结
 | HUB_URL | 414 | URL | 80 字节 |
 | HUB_REDIS_CONN | 416 | Redis RESP 连接 | 80 字节 |
 
-其余领域常量：WEBSOCKET=420、FILE=500、PROCESS=510、TIME=520、RESULT_SET=600、ARCHIVE=700、HASH=800、KEY=801、CERT=802、TLS_SESSION=803、TENSOR=900、MODEL=901、SPARSE_TENSOR=902、OPTIMIZER=903、TRAIN_CTX=904、INFER_CTX=905、WIDGET=1000 等，定义见 `core.bs`。
+其余领域常量：WEBSOCKET=420、FILE=500、PROCESS=510、TIME=520、RESULT_SET=600、ARCHIVE=700、HASH=800、KEY=801、CERT=802、TLS_SESSION=803、TENSOR=900、MODEL=901、SPARSE_TENSOR=902、OPTIMIZER=903、TRAIN_CTX=904、INFER_CTX=905、WIDGET=1000、GEO_POINT=1500、GEO_BBOX=1501、GEO_PATH=1502、GEO_GRAPH=1503 等，定义见 `core.bs`。
+
+## 地理信息类 (gis/)
+
+| 模块 | 职责 | 消费者 |
+|---|---|---|
+| `hub_geo.bs` | WGS84 点/包围盒/折线、球面距离/方位角/目的地、折线长度、球面环面积、点在多边形内（含洞）、Web Mercator 正反算、XYZ 瓦片号与瓦片 bbox、地面分辨率、GCJ-02 / BD-09 与 WGS84 互转 | `codec/document/geojson.bs`（坐标合法性/环闭合）、`L5-pipe/doc_pipe.bs`（geojson 行）、`L6-app/agent/tools/tool_doc.bs`（经 doc_pipe 做 GIS 格式转换） |
+| `hub_route.bs` | 点图 + 边权 + Dijkstra 最短路；最近点吸附、有向/无向、自定义边权、节点序列与总距离 | `L6-app/agent/mcp/gismcp_lib.bs` 的 `route` 工具；`hub_route.bs` 单测 `tests/cases/route.bs` |
+| `codec/document/geojson.bs` | RFC 7946 九种形状的解码校验 + 严格 JSON 编码；失败回 0 并在 `geojson_last_msg()` 给字段级理由 | `doc_pipe` 的 `geojson` 行；`doc` 工具可 `geojson → json/yaml/html` |
+
+`HubGeoPoint` / `HubGeoBBox` / `HubGeoPath` / `HubRouteGraph` 是**值视图**（无 `HubHeader` 首字段），与 `HubGPath` 同形态；只在 `core.bs` 登记类型常量，不经过 `hub_header_create`。跨 180° 的包围盒用 `min_lon > max_lon` 表示环绕；多边形边界点返回 `-1`，不是一律折叠成 0/1。
 
 ## 网络类 (network/)
 
@@ -151,7 +163,7 @@ Codec 只管载荷，不管帧——帧归协议与管道层，二者正交。
 
 | 分支 | 模块 | 契约 |
 |---|---|---|
-| `document/` | `json` `csv` `ini` `toml` `yaml` `xml` `html` `markdown` `table_md` `latex` `rst` `svg` 等（**32 支**，2026-12-18 实测 `ls L4-domain/codec/document/*.bs | wc -l` = 32（+`dxf`、`ipynb`、`json5`、`subtitle`）；2026-12-14 为 28 支。下面保留 2026-10-31 的记录：当时 12 支，此处曾写「9 支」而 `latex`/`rst`/`svg` 三支早已在目录里 —— 补录理由与判据见 bug.md §135（2026-10-11：latex+rst 编解码器，门禁 `latex` 35 / `rst` 34 格、14 条注入全红）与 §106（2026-10-07：SVG ⇄ IR ⇄ SVG 逐字节往返 + `svg_render_ir` 双路逐像素一致，门禁 `svg_codec`）） | **IR 原生**：`decode(文本) → HubIrModel` 信封（`header.type = HUB_IR_MODEL(24)`）；`encode` 两连自检（信封 tag + 根 kind），形状不符输出**空切片**（退化不崩溃）。分派只经 L5 `DocFormatOps` 表 |
+| `document/` | `json` `csv` `ini` `toml` `yaml` `xml` `html` `markdown` `table_md` `latex` `rst` `svg` `geojson` 等（**33 支**，2026-12-30 实测 `ls L4-domain/codec/document/*.bs | wc -l` = 33（+`dxf`、`ipynb`、`json5`、`subtitle`、`geojson`）；2026-12-14 为 28 支。下面保留 2026-10-31 的记录：当时 12 支，此处曾写「9 支」而 `latex`/`rst`/`svg` 三支早已在目录里 —— 补录理由与判据见 bug.md §135（2026-10-11：latex+rst 编解码器，门禁 `latex` 35 / `rst` 34 格、14 条注入全红）与 §106（2026-10-07：SVG ⇄ IR ⇄ SVG 逐字节往返 + `svg_render_ir` 双路逐像素一致，门禁 `svg_codec`）） | **IR 原生**：`decode(文本) → HubIrModel` 信封（`header.type = HUB_IR_MODEL(24)`）；`encode` 两连自检（信封 tag + 根 kind），形状不符输出**空切片**（退化不崩溃）。分派只经 L5 `DocFormatOps` 表 |
 | `data/` | `bson` `cbor` `msgpack` `protobuf` `proto_schema` `avro` `parquet` `arrow_stream` 等（**16 支**，2026-12-14 实测 `ls L4-domain/codec/data/*.bs | wc -l`；下面保留 2026-10-31 的记录：当时 8 支 IR 原生，目录实有 10 个 `.bs`，另两支是本表下面两行的 `table_csv` 与 `base64` —— 它们不落信封契约，故不单列在本行。2026-10-31 实测 `ls L4-domain/codec/data/*.bs`；本行曾写「7 支」而漏了 `arrow_stream`） | 与 `document/` 同一信封契约：根 = MAP、二进制载荷 = RAW；门禁 `data_ir_roundtrip`。**读侧三道边界**（bug.md §76）：`b_cstring` 键名上限 `B_KEY_MAX = 255`（原来分到一只 **128 字节**固定缓冲而���标一路加，127 字节以上的键名就是一次**不崩的堆溢出写** —— 实测 200 字节的键解出 **129** 字长，129 = 128+1 本身就是证据；超长**判死不截断**，截断出来的键名是**另一个键**）、`b_raw` 的边界判按「**还剩多少**」而不是「走过多少」（`B_POS + n` 真的绕：`B_POS=11`/`n=0x7FFFFFFF` → -2147483638）。门禁 `bson_neg` 七案 + `tests/mutate_bson_neg.py`。**注意**：同形的 `B_POS + total - 5` 那一处**绕不回来**（那个 `-5` 把它压在 I32 范围内，实测 2147483646），两者形状相同而病不同。**2026-10-09 补一支**：`proto_schema`（最小 `.proto3` 子集编译器 —— syntax/package/message/enum、singular/repeated、标量全集 + 命名引用，产出动态描述符；`protobuf_decode_with(schema,msg,data,n)` 按描述符解码：键=字段名、子消息递归、repeated 并 SEQ、proto3 packed 展平、未识别字段退化号键、坏 schema 明拒；**未把 wire 层 `protobuf_decode(Ptr,I32)` 改签名** —— `codec_registry` 的 decode_fn 固定为 (Ptr,I32)，描述符进不去，故新增带 schema 入口、旧入口原样保留；门禁 `proto_schema` 94 格 + Google protobuf 描述符池独立产出夹具，bug.md §121）。**2026-10-22 补第八支 `arrow_stream`**：Arrow IPC **Stream** 解码 —— **只做 Stream 不做 File**（Stream 每帧自带 `bodyLength`、每个字节归属可就地确定；File 的各列 buffer 偏移挂在尾部 footer 的 Block 表，其字段序**连续四次未解出**且本机无 `.fbs`、外网不通 ⇒ **不猜**，整数列亦整帧明拒）。前置两件：`L2-structure/hub_flatbuf.bs`（通用 FlatBuffers **只读层**，对照 flatbuffers 25.12.19 **官方参考实现逐项验证而非自证**，bug.md §148）与 `fb_vector_struct`（**struct 向量元素是内联的**，对它再逐个 `fb_indirect` 读到的是垃圾 —— Arrow `RecordBatch.buffers` 每元素 16 字节内联正是这一族，此前一度**在调用侧自己算 `vp+4+i*16`**，那是绕过本层、把规则藏进单一消费者且没有独立门禁）。门禁 `flatbuf` 45→**60** 格 / 注入 14→**17/17**、`arrow_stream` **32** 格 / 注入 **13/13**（+「无间隔」6/6）；判据**六条**由门禁逼出：length 按 i32 读致行数变垃圾 / body 切分靠推算致整列错位 / buffers 当 uoffset 解 / `when` 写成并列致值被覆盖成 null / 首帧坏仍返回信封 / EOS 与坏帧混淆（bug.md §150）。**★判据集一变金标必须同步重生成** —— 忘了更新金标，全量门禁立刻报 `FAIL flatbuf: output mismatch`，而单跑该门禁只看「失败 0 项」发现不了 |
 | `data/` | `table_csv` | CSV ↔ `HubTable` 表格载体直转（不经 IR 信封，走 `codec_registry`） |
 | `data/` | `base64` | **裁决豁免**：它是字节转换工具（transport transform，ssh / ws / smtp 直调），不是「格式 ↔ Hub」编解码器，故不落信封契约。**四条判据**（bug.md §74）：长度必须是 4 的倍数（同时是那一道**读越界**的关）、`b64_val` 对字母表外回 **-1**（从前回 0 = 'A'，于是 `'-'`/`' '`/`0x80` 全都「解成功」而内容是错的）、填充按 RFC 4648 §3.2 收全（只在末组、只在第 3/4 格、`c2=='='` 时 `c3` 也必须是）、**失败交回 `data == 0` 而空输入交回 `data != 0`**（两个态分家 —— `hub_ssh_read_file` 早就在判 `dec.data == 0`，而那句话从前**永不成立**）。可达路径是 `hub_ssh_read_file` 收远端 stdout。门禁 `b64_neg` 十一案 + `tests/mutate_b64_neg.py`（含**两条可证的「没有独立靶」**）|

@@ -75,7 +75,8 @@ sudo apt install libtcc-dev tcc
 ```bash
 make            # ① 编译引导器 → bin/bscc（默认用 tcc；实测约 3 秒）
 make bootstrap  # ② 自举出七个交付件：bshost / bslsp / bsagent / bs / bsclientgui / bsagentgui / bsclient（实测约 4.5 秒）
-make mcp        # ③ 可选：MCP 交付件 bin/sdfmcp + bin/imagemcp + bin/audiomcp + bin/videomcp + bin/guimcp（同 make sdfmcp / make imagemcp / make audiomcp / make videomcp / make guimcp）
+make mcp        # ③ 可选：MCP 交付件 bin/sdfmcp + bin/imagemcp + bin/audiomcp + bin/videomcp + bin/guimcp + bin/gismcp + bin/binmcp + bin/docmcp（同 make sdfmcp / imagemcp / audiomcp / videomcp / guimcp / gismcp / binmcp / docmcp）
+make sfx        # ④ 可选：自解压工具链 bin/sfxstub + bin/sfxpack（程序 + 资源打成一个单文件）
 ```
 
 `bin/` 下的可执行产物**不入库**（见 `.gitignore`），必须自己构建。
@@ -125,6 +126,51 @@ make mcp        # ③ 可选：MCP 交付件 bin/sdfmcp + bin/imagemcp + bin/aud
 ```
 
 帧 schema、工具目录与回执读法见 [`docs/guimcp.md`](docs/guimcp.md)。
+
+`bin/gismcp` 是 GIS 侧 MCP：`calc` 收一张扁平 op 表（点/线 + 距离/方位角/包围盒/
+面积/包含/CRS/瓦片），逐条回执数值；`route` 在节点 + 边的小图上做 Dijkstra 最短路
+（可吸附经纬度、可直接拿回渲染用 GeoJSON）；`geojson` 校验并统计 RFC 7946 文档；
+`render` 把 GeoJSON 画成 PNG/SVG 地图（PNG 回 MCP image content）。`calc` 无状态，
+每次请求自带点线：
+
+```json
+{ "mcpServers": { "gismcp": { "command": "<repo>/bin/gismcp" } } }
+```
+
+op 目录、回执读法与边界见 [`docs/gismcp.md`](docs/gismcp.md)。
+
+`binmcp` 是二进制结构查询 MCP：只读地给出 ELF/PE/Mach-O 的格式、位宽、依赖、符号、
+节表、导入导出、PE 资源/重定位/PDB、ELF 动态依赖/build-id。适合让工作台在
+“跑一个二进制 / 部署一个 DLL / 排查崩溃”之前先看结构：
+
+```json
+{ "mcpServers": { "binmcp": { "command": "<repo>/bin/binmcp" } } }
+```
+
+工具与边界见 [`docs/binmcp.md`](docs/binmcp.md)。
+
+`bin/docmcp` 是文档处理 MCP：把 `doc_pipe` 的 58 种文档格式（markdown/html/json/docx/xlsx/pptx/pdf/epub/rtf/odt/…）
+统一 IR 暴露成 `formats` / `convert` / `extract` / `render`：
+任意格式互转（文本 JSON / 二进制 base64 / `out` 落盘）、任意格式抽纯文本或 Markdown、文档渲染成 PNG image content：
+
+```json
+{ "mcpServers": { "docmcp": { "command": "<repo>/bin/docmcp" } } }
+```
+
+格式清单、回执读法与边界见 [`docs/docmcp.md`](docs/docmcp.md)。
+
+`sfx` 是「自解压可执行文件」工具链：`bin/sfxstub` 是原生外壳，`bin/sfxpack` 把一棵目录
+（内层程序 + 资源）打成 ZIP 追加到外壳后面。运行产物时，外壳解包到临时目录、`chdir`
+进去再 `exec` 内层程序，参数与退出码原样透传——交付时只有一个文件：
+
+```bash
+make sfx
+bin/bshost hello.bs -o payload/hello
+bin/sfxpack bin/sfxstub payload app hello
+./app arg1 arg2
+```
+
+格式（`外壳 + ZIP + 128B trailer`）、平台差异与边界见 [`docs/sfx.md`](docs/sfx.md)。
 
 ### 3. 起一次智能体
 
@@ -184,11 +230,11 @@ sudo supervisorctl reread && sudo supervisorctl update
 
 | 能力线 | 现状 | 代表实现 | 尚缺 |
 |---|---|---|---|
-| **文档解析** | 文本 / 结构化 / 二进制文档均已覆盖（55 支格式注册在 `L5-pipe/doc_pipe.bs:G_DOC_OPS`，统一 `HubIrModel`） | XML、PLIST、JSON、JSONC、JSON5、IPYNB、YAML、TOML、CSV、Markdown、LaTeX、reST、Mermaid、SVG、DXF、HTML、INI、TXT、TSV、NDJSON、Env、Properties、CommonMark、GFM、MDX、DOCX、XLSX、PPTX、PDF、XHTML、MHTML、EML、ODT/ODS/ODP/ODG、RTF、EPUB、man/roff、RSS/Atom、iCalendar/vCard、SRT/VTT、AsciiDoc、Org… | PDF/DOCX 已按结构解析：标题/列表/表格/图像/链接/页眉页脚/脚注/元数据/分页；2D 矢量图形落 `DOC_BLOCK_FIGURE`（规范矢量子树 → SVG 光栅）；PDF 字体走 ToUnicode。行内样式已建模（markdown/html/latex/rst/docx/pptx/odt/odp/pdf 可读写；渲染侧粗/斜/下划线/删除线，其余格式聚合纯文本） |
+| **文档解析** | 文本 / 结构化 / 二进制文档均已覆盖（58 支格式注册在 `L5-pipe/doc_pipe.bs:G_DOC_OPS`，统一 `HubIrModel`） | XML、PLIST、JSON、JSONC、JSON5、GeoJSON、IPYNB、YAML、TOML、CSV、Markdown、LaTeX、reST、Mermaid、SVG、DXF、HTML、INI、TXT、TSV、NDJSON、Env、Properties、CommonMark、GFM、MDX、DOCX、XLSX、PPTX、PDF、XHTML、MHTML、EML、ODT/ODS/ODP/ODG、RTF、EPUB、man/roff、RSS/Atom、iCalendar/vCard、SRT/VTT、TTML、ASS、AsciiDoc、Org… | PDF/DOCX 已按结构解析：标题/列表/表格/图像/链接/页眉页脚/脚注/元数据/分页；2D 矢量图形落 `DOC_BLOCK_FIGURE`（规范矢量子树 → SVG 光栅）；PDF 字体走 ToUnicode。行内样式已建模（markdown/html/latex/rst/docx/pptx/odt/odp/pdf 可读写；渲染侧粗/斜/下划线/删除线，其余格式聚合纯文本） |
 | **网络通讯** | 最厚的一块 | HTTP/1.1、HTTP/2、TLS、WebSocket、SSE、MQTT、Redis、SMTP/IMAP/POP3、FTP、DNS、SSH | SSH 密钥族已闭环（X25519 落地，`_unimplemented/` 已清空，2026-11-19）；服务端 TLS 仍缺 |
 | **机器学习** | 推理闭环 + 训练引擎 | 张量/稀疏/算子（含卷积与池化）、GGUF 读写（全常见量化）、字节级 BPE、Qwen2 前向/prefill/会话/生成/评测/ChatML、数据管道、反向模式 autograd（多头注意力/RoPE/批 mask）、LoRA 与合并导出 | 无 GPU 与服务化；真实规模训练仍待补 |
 
-三者之上还覆盖了图像（PNG / JPEG / GIF / BMP / TIFF…）、音视频、3D 网格（OBJ / STL / GLB / glTF / PLY，含场景图、相机与线框/光栅渲染）、压缩、可执行容器（ELF / PE / Mach-O）等格式——它们同样服务于「智能体要看懂、要产出各类材料」。
+三者之上还覆盖了图像（PNG / JPEG / GIF / BMP / TIFF…）、音视频、3D 网格（OBJ / STL / GLB / glTF / PLY，含场景图、相机与线框/光栅渲染）、压缩、可执行容器（ELF / PE / Mach-O，含动态依赖、build-id、PE 数据目录/资源/PDB）等格式——它们同样服务于「智能体要看懂、要产出各类材料」。
 
 ---
 
@@ -275,7 +321,7 @@ powershell -File tests\run.ps1 -TempRedirect
 - **平台**：Linux x86-64 是主开发环境；Windows（MinGW-w64）构建链已闭合，2026-12-20 原生全量实测 `tests/run.ps1 -TempRedirect` **PASS=351 FAIL=1 SKIPPED=44（SCOPE=396，唯一红为缺 `lz4` 外部包）**，`mingw32-make` / `deps_preflight` / 门禁子集均已修通；macOS / Android 未验证。
 - **距最终交付的差距**：
   - 客户端 GUI：21 件控件、手风琴/选页/滚动/裁剪/光标形状/布局复用已落地；`GuiSurface` 之外的离屏面与 `present` 已裁决不做（`L6-app/gui/README.md` §十四 G11）；事件队列/帧循环未单独成模块（路由在 `gui_app_route` / `gui_interact.bs`，帧循环在 `gui_app_run()`，见 `L6-app/gui/README.md` §12.1）；中文 IME 的平台桥仍缺（UI 与事件链已就绪）。
-  - 智能体三线：文档解析已注册 **55 支格式**（含 PDF / DOCX / XLSX / PPTX 文本子集，2026-12-18 实测 `G_DOC_OPS`）；SSH 加密族已闭环（X25519，2026-11-19）；机器学习已能在真实 GGUF 权重上推理（0.5B Qwen2 实测）并在图上训练/导出，真实规模任务仍待补。
+  - 智能体三线：文档解析已注册 **58 支格式**（含 PDF / DOCX / XLSX / PPTX 文本子集，2026-12-30 实测 `G_DOC_OPS`）；SSH 加密族已闭环（X25519，2026-11-19）；机器学习已能在真实 GGUF 权重上推理（0.5B Qwen2 实测）并在图上训练/导出，真实规模任务仍待补。
 - **内部材料**：`bug.md`（3.7 MB / 38,219 行的缺陷账）、`DEBT.md`（36 条已知欠账）、`ARCH_REVIEW.md`（架构自审）、`plans/`（就绪计划与缺口表）是作者的过程记录，不是入门读物。
 
 ---
@@ -302,7 +348,7 @@ powershell -File tests\run.ps1 -TempRedirect
 | 运行时全量审计 | [`docs/runtime_audit.md`](docs/runtime_audit.md) |
 | 跨平台桩清单（Windows） | [`docs/platform_stubs.md`](docs/platform_stubs.md) |
 | **Hub 库分层与逐模块审计** | [`docs/hub_audit.md`](docs/hub_audit.md) |
-| **Hub 逐模块审计附录（382 模块）** | [`docs/hub_audit_modules.md`](docs/hub_audit_modules.md) |
+| **Hub 逐模块审计附录（387 模块）** | [`docs/hub_audit_modules.md`](docs/hub_audit_modules.md) |
 | **Hub 可达性台账（60 条处置建议）** | [`docs/hub_reachability.md`](docs/hub_reachability.md) |
 | **Hub 结构重复清单** | [`docs/hub_structural_dupes.md`](docs/hub_structural_dupes.md) |
 | agent 技能索引（审计/扩展/进化） | [`docs/agent_skills.md`](docs/agent_skills.md) |

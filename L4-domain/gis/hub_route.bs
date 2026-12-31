@@ -1,0 +1,319 @@
+# ================================================================
+# @title: HubRoute — 简单路径规划（点图 + Dijkstra）
+# @layer: L4-domain/gis
+# @category: gis
+# @description: 在地理坐标点上建一张无向/有向图，边权缺省取两点球面距离；提供最近点吸附、
+#   Dijkstra 最短路（节点序列 + 总距离）与按经纬度吸附起终点的路线查询。图规模面向
+#   日常小图（路口/站点/兴趣点），用 O(N^2) 的最小扫描而不是堆，代码短、读数确定。
+# @related: core.bs, L1-base/hub_ptr.bs, L4-domain/gis/hub_geo.bs
+# @ai_keywords: hub, gis, route, 路径规划, dijkstra, 最短路, 图, 导航, 吸附, L4
+# @usage: g = geo_route_create(0); a = geo_route_add_node(g, ...); geo_route_add_edge(g, a, b, 0);
+#         n = geo_route_solve(g, a, b, out_nodes, max, out_count, out_m)
+# @complexity: medium
+# @score: doc=4 fn=4 perf=2 test=4 avg=3.50 grade=A trust=yes
+# ================================================================
+#
+# 边界（如实）：
+#   · 这是「图上的最短路」，不是路网/OSRM；边由调用方给，本模块不抓路网。
+#   · 无向图一条边两个方向都能走；有向图只按 a→b 走。
+#   · 不存转向限制、单行道参数、实时封路；这些在使用方建图时处理。
+#   · 规模上限 200k 节点 / 1M 边；Dijkstra 用线性扫描最小节点，O(N^2+E)。
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L4-domain/gis/hub_geo.bs"
+
+const GEO_ROUTE_ERR_ARG: I32 = -171
+const GEO_ROUTE_ERR_NOPATH: I32 = -172
+const GEO_ROUTE_ERR_RANGE: I32 = -173
+const GEO_ROUTE_ERR_MEM: I32 = -174
+
+const GEO_ROUTE_NODE_STRIDE = 24     # lon F64 / lat F64 / pad F64
+const GEO_ROUTE_EDGE_STRIDE = 24     # a I32 / b I32 / w F64 / pad
+const GEO_ROUTE_MAX_NODES = 200000
+const GEO_ROUTE_MAX_EDGES = 1000000
+const GEO_ROUTE_INF: F64 = 100000000000000000000.0 as F64
+
+view HubRouteGraph:
+    nodes: Ptr @ 0
+    node_count: I32 @ 8
+    node_cap: I32 @ 12
+    edges: Ptr @ 16
+    edge_count: I32 @ 24
+    edge_cap: I32 @ 28
+    directed: U8 @ 32
+    reserved: U8 @ 33
+    reserved2: U16 @ 34
+    pad: U32 @ 36
+
+const HUB_ROUTE_GRAPH_SIZE = 40
+
+fn geo_route_create(directed: I32) -> HubRouteGraph:
+    let g: HubRouteGraph
+    g.nodes = 0 as Ptr
+    g.node_count = 0
+    g.node_cap = 0
+    g.edges = 0 as Ptr
+    g.edge_count = 0
+    g.edge_cap = 0
+    g.directed = 0 as U8
+    when directed != 0:
+        g.directed = 1 as U8
+    g.reserved = 0 as U8
+    g.reserved2 = 0 as U16
+    g.pad = 0 as U32
+    return g
+
+fn geo_route_free(g: HubRouteGraph):
+    ptr_free(g.nodes)
+    ptr_free(g.edges)
+    g.nodes = 0 as Ptr
+    g.edges = 0 as Ptr
+    g.node_count = 0
+    g.node_cap = 0
+    g.edge_count = 0
+    g.edge_cap = 0
+    return
+
+fn geo_route_grow_nodes(g: HubRouteGraph) -> I32:
+    let nc: I32 = g.node_cap * 2
+    when nc < 16:
+        nc = 16
+    when nc > GEO_ROUTE_MAX_NODES:
+        nc = GEO_ROUTE_MAX_NODES
+    let np: Ptr = ptr_calloc(nc as U64, GEO_ROUTE_NODE_STRIDE as U64)
+    when np == 0 as Ptr:
+        return GEO_ROUTE_ERR_MEM
+    when g.node_count > 0:
+        ptr_memcpy(np, g.nodes, (g.node_count * GEO_ROUTE_NODE_STRIDE) as U64)
+    ptr_free(g.nodes)
+    g.nodes = np
+    g.node_cap = nc
+    return 0
+
+fn geo_route_grow_edges(g: HubRouteGraph) -> I32:
+    let nc: I32 = g.edge_cap * 2
+    when nc < 16:
+        nc = 16
+    when nc > GEO_ROUTE_MAX_EDGES:
+        nc = GEO_ROUTE_MAX_EDGES
+    let np: Ptr = ptr_calloc(nc as U64, GEO_ROUTE_EDGE_STRIDE as U64)
+    when np == 0 as Ptr:
+        return GEO_ROUTE_ERR_MEM
+    when g.edge_count > 0:
+        ptr_memcpy(np, g.edges, (g.edge_count * GEO_ROUTE_EDGE_STRIDE) as U64)
+    ptr_free(g.edges)
+    g.edges = np
+    g.edge_cap = nc
+    return 0
+
+fn geo_route_add_node(g: HubRouteGraph, lon: F64, lat: F64) -> I32:
+    when !geo_coord_ok(lon, lat):
+        return GEO_ROUTE_ERR_RANGE
+    when g.node_count >= GEO_ROUTE_MAX_NODES:
+        return GEO_ROUTE_ERR_RANGE
+    when g.node_count >= g.node_cap:
+        when geo_route_grow_nodes(g) != 0:
+            return GEO_ROUTE_ERR_MEM
+    let i: I32 = g.node_count
+    let base: Ptr = ptr_add(g.nodes, i * GEO_ROUTE_NODE_STRIDE)
+    *(base as *F64) = lon
+    *(ptr_add(base, 8) as *F64) = lat
+    *(ptr_add(base, 16) as *F64) = 0.0 as F64
+    g.node_count = i + 1
+    return i
+
+fn geo_route_node_count(g: HubRouteGraph) -> I32:
+    return g.node_count
+
+fn geo_route_edge_count(g: HubRouteGraph) -> I32:
+    return g.edge_count
+
+fn geo_route_node(g: HubRouteGraph, i: I32, out: Ptr) -> I32:
+    when out == 0 as Ptr || i < 0 || i >= g.node_count:
+        return GEO_ROUTE_ERR_ARG
+    let base: Ptr = ptr_add(g.nodes, i * GEO_ROUTE_NODE_STRIDE)
+    *(out as *F64) = *(base as *F64)
+    *(ptr_add(out, 8) as *F64) = *(ptr_add(base, 8) as *F64)
+    *(ptr_add(out, 16) as *F64) = 0.0 as F64
+    return 0
+
+fn geo_route_node_at(g: HubRouteGraph, i: I32) -> HubGeoPoint:
+    when i < 0 || i >= g.node_count:
+        return geo_invalid_point()
+    let base: Ptr = ptr_add(g.nodes, i * GEO_ROUTE_NODE_STRIDE)
+    return geo_point(*(base as *F64), *(ptr_add(base, 8) as *F64))
+
+fn geo_route_add_edge(g: HubRouteGraph, a: I32, b: I32, weight_m: F64) -> I32:
+    when a < 0 || b < 0 || a >= g.node_count || b >= g.node_count || a == b:
+        return GEO_ROUTE_ERR_RANGE
+    when g.edge_count >= GEO_ROUTE_MAX_EDGES:
+        return GEO_ROUTE_ERR_RANGE
+    let w: F64 = weight_m
+    when w <= 0.0 as F64:
+        let pa: HubGeoPoint = geo_route_node_at(g, a)
+        let pb: HubGeoPoint = geo_route_node_at(g, b)
+        w = geo_haversine_m(pa.lon, pa.lat, pb.lon, pb.lat)
+    when w <= 0.0 as F64:
+        w = 0.001 as F64
+    when g.edge_count >= g.edge_cap:
+        when geo_route_grow_edges(g) != 0:
+            return GEO_ROUTE_ERR_MEM
+    let i: I32 = g.edge_count
+    let base: Ptr = ptr_add(g.edges, i * GEO_ROUTE_EDGE_STRIDE)
+    *(base as *I32) = a
+    *(ptr_add(base, 4) as *I32) = b
+    *(ptr_add(base, 8) as *F64) = w
+    g.edge_count = i + 1
+    return i
+
+fn geo_route_edge(g: HubRouteGraph, i: I32, out: Ptr) -> I32:
+    when out == 0 as Ptr || i < 0 || i >= g.edge_count:
+        return GEO_ROUTE_ERR_ARG
+    let base: Ptr = ptr_add(g.edges, i * GEO_ROUTE_EDGE_STRIDE)
+    *(out as *I32) = *(base as *I32)
+    *(ptr_add(out, 4) as *I32) = *(ptr_add(base, 4) as *I32)
+    *(ptr_add(out, 8) as *F64) = *(ptr_add(base, 8) as *F64)
+    return 0
+
+fn geo_route_nearest(g: HubRouteGraph, lon: F64, lat: F64) -> I32:
+    when g.node_count <= 0 || !geo_coord_ok(lon, lat):
+        return 0 - 1
+    let best: I32 = 0 - 1
+    let bd: F64 = GEO_ROUTE_INF
+    let i: I32 = 0
+    loop:
+        when i >= g.node_count:
+            break
+        let base: Ptr = ptr_add(g.nodes, i * GEO_ROUTE_NODE_STRIDE)
+        let d: F64 = geo_haversine_m(lon, lat, *(base as *F64), *(ptr_add(base, 8) as *F64))
+        when d < bd:
+            bd = d
+            best = i
+        i = i + 1
+    return best
+
+# Dijkstra：out_nodes 由调用方给 max_nodes 个 I32 槽；成功回 0，填 out_count/out_m。
+fn geo_route_solve(g: HubRouteGraph, from: I32, to: I32, out_nodes: Ptr, max_nodes: I32, out_count: Ptr, out_m: Ptr) -> I32:
+    when g.node_count <= 0 || from < 0 || to < 0 || from >= g.node_count || to >= g.node_count:
+        return GEO_ROUTE_ERR_ARG
+    when out_nodes == 0 as Ptr || out_count == 0 as Ptr || out_m == 0 as Ptr || max_nodes <= 0:
+        return GEO_ROUTE_ERR_ARG
+    let n: I32 = g.node_count
+    let dist: Ptr = ptr_calloc(n as U64, 8 as U64)
+    let prev: Ptr = ptr_calloc(n as U64, 4 as U64)
+    let done: Ptr = ptr_calloc(n as U64, 1 as U64)
+    let stack: Ptr = ptr_calloc(n as U64, 4 as U64)
+    when dist == 0 as Ptr || prev == 0 as Ptr || done == 0 as Ptr || stack == 0 as Ptr:
+        ptr_free(dist)
+        ptr_free(prev)
+        ptr_free(done)
+        ptr_free(stack)
+        return GEO_ROUTE_ERR_MEM
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        *(ptr_add(dist, i * 8) as *F64) = GEO_ROUTE_INF
+        *(ptr_add(prev, i * 4) as *I32) = 0 - 1
+        i = i + 1
+    *(ptr_add(dist, from * 8) as *F64) = 0.0 as F64
+
+    let step: I32 = 0
+    loop:
+        when step >= n:
+            break
+        let u: I32 = 0 - 1
+        let ud: F64 = GEO_ROUTE_INF
+        let k: I32 = 0
+        loop:
+            when k >= n:
+                break
+            when *(ptr_add(done, k) as *U8) == 0 as U8:
+                let dk: F64 = *(ptr_add(dist, k * 8) as *F64)
+                when dk < ud:
+                    ud = dk
+                    u = k
+            k = k + 1
+        when u < 0:
+            break
+        when u == to:
+            break
+        *(ptr_add(done, u) as *U8) = 1 as U8
+        let ei: I32 = 0
+        loop:
+            when ei >= g.edge_count:
+                break
+            let eb: Ptr = ptr_add(g.edges, ei * GEO_ROUTE_EDGE_STRIDE)
+            let ea: I32 = *(eb as *I32)
+            let eb2: I32 = *(ptr_add(eb, 4) as *I32)
+            let v: I32 = 0 - 1
+            when ea == u:
+                v = eb2
+            else when g.directed == 0 as U8 && eb2 == u:
+                v = ea
+            when v >= 0 && *(ptr_add(done, v) as *U8) == 0 as U8:
+                let w: F64 = *(ptr_add(eb, 8) as *F64)
+                let alt: F64 = *(ptr_add(dist, u * 8) as *F64) + w
+                let dv: F64 = *(ptr_add(dist, v * 8) as *F64)
+                when alt < dv:
+                    *(ptr_add(dist, v * 8) as *F64) = alt
+                    *(ptr_add(prev, v * 4) as *I32) = u
+            ei = ei + 1
+        step = step + 1
+
+    let total: F64 = *(ptr_add(dist, to * 8) as *F64)
+    when total >= GEO_ROUTE_INF:
+        ptr_free(dist)
+        ptr_free(prev)
+        ptr_free(done)
+        ptr_free(stack)
+        return GEO_ROUTE_ERR_NOPATH
+
+    # 反向着栈，再正着写回调用方的 out_nodes
+    let cnt: I32 = 0
+    let cur: I32 = to
+    loop:
+        when cnt >= n:
+            break
+        *(ptr_add(stack, cnt * 4) as *I32) = cur
+        cnt = cnt + 1
+        when cur == from:
+            break
+        cur = *(ptr_add(prev, cur * 4) as *I32)
+        when cur < 0:
+            cnt = 0
+            break
+    when cnt <= 0 || cnt > max_nodes:
+        ptr_free(dist)
+        ptr_free(prev)
+        ptr_free(done)
+        ptr_free(stack)
+        return GEO_ROUTE_ERR_RANGE
+    let j: I32 = 0
+    loop:
+        when j >= cnt:
+            break
+        *(ptr_add(out_nodes, j * 4) as *I32) = *(ptr_add(stack, (cnt - 1 - j) * 4) as *I32)
+        j = j + 1
+    *(out_count as *I32) = cnt
+    *(out_m as *F64) = total
+    ptr_free(dist)
+    ptr_free(prev)
+    ptr_free(done)
+    ptr_free(stack)
+    return 0
+
+# 经纬度吸附到最近节点，再跑 solve；out_from/out_to 可传 0。
+fn geo_route_snap_route(g: HubRouteGraph, flon: F64, flat: F64, tlon: F64, tlat: F64, out_nodes: Ptr, max_nodes: I32, out_count: Ptr, out_m: Ptr, out_from: Ptr, out_to: Ptr) -> I32:
+    let a: I32 = geo_route_nearest(g, flon, flat)
+    let b: I32 = geo_route_nearest(g, tlon, tlat)
+    when a < 0 || b < 0:
+        return GEO_ROUTE_ERR_ARG
+    let rc: I32 = geo_route_solve(g, a, b, out_nodes, max_nodes, out_count, out_m)
+    when rc == 0:
+        when out_from != 0 as Ptr:
+            *(out_from as *I32) = a
+        when out_to != 0 as Ptr:
+            *(out_to as *I32) = b
+    return rc
