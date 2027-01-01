@@ -145,7 +145,10 @@ def run_arm(agent, w, tag, extra, script):
     env = dict(os.environ)
     env["MSYS_NO_PATHCONV"] = "1"
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE, text=True, bufsize=1, env=env)
+                            stderr=subprocess.PIPE, text=True, bufsize=1, env=env,
+                            # Windows 默认 locale 是 GBK，而 bsagent 输出 UTF-8：
+                            # 不显式给编码时 _pump 线程会 UnicodeDecodeError（D-Win 适配）。
+                            encoding="utf-8", errors="replace")
     try:
         io = AgentIO(proc)
         io.send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})

@@ -1768,6 +1768,94 @@ static inline int hub_job_terminate(HANDLE job, UINT code) {
     hub_job_api_init();
     return (job && hub_p_term_job) ? (hub_p_term_job(job, code) ? 1 : 0) : 0;
 }
+
+/* Toolhelp32 进程快照整树击杀：Job Object 只能约束「留在 Job 内」的进程；
+ * Windows 10 的 Store 应用别名（WindowsApps\python.exe 等 AppExecLink）经系统
+ * 激活代理起的子进程会脱离本 Job（实测 child in_job=0），单靠 TerminateJobObject
+ * 杀不到它们。这里按 PPID 快照走一遍后代闭包，对每个后代 OpenProcess+
+ * TerminateProcess 兜底；PID 链在别名场景下仍是连通的（cmd → python3.11 → 孙）。
+ * kernel32.def 没导出 Toolhelp32 三件套给 TCC 直接链接，仍经 GetProcAddress 取址。
+ * 返回成功终止的后代数（不含 root 自身；root 由调用方 TerminateProcess）。 */
+typedef struct hub_pe32a {
+    DWORD dwSize;
+    DWORD cntUsage;
+    DWORD th32ProcessID;
+    unsigned long long th32DefaultHeapID;
+    DWORD th32ModuleID;
+    DWORD cntThreads;
+    DWORD th32ParentProcessID;
+    long pcPriClassBase;
+    DWORD dwFlags;
+    char szExeFile[260];
+} hub_pe32a;
+typedef HANDLE (WINAPI *hub_fn_snap32)(DWORD, DWORD);
+typedef BOOL (WINAPI *hub_fn_p32first)(HANDLE, hub_pe32a *);
+typedef BOOL (WINAPI *hub_fn_p32next)(HANDLE, hub_pe32a *);
+static inline int hub_kill_tree_win(DWORD root_pid, UINT code) {
+    if (root_pid == 0) return 0;
+    HMODULE k = GetModuleHandleA("kernel32.dll");
+    if (!k) return 0;
+    hub_fn_snap32 psnap = (hub_fn_snap32)GetProcAddress(k, "CreateToolhelp32Snapshot");
+    hub_fn_p32first pfirst = (hub_fn_p32first)GetProcAddress(k, "Process32First");
+    hub_fn_p32next pnext = (hub_fn_p32next)GetProcAddress(k, "Process32Next");
+    if (!psnap || !pfirst || !pnext) return 0;
+    HANDLE snap = psnap(0x00000002u /*TH32CS_SNAPPROCESS*/, 0);
+    if (snap == INVALID_HANDLE_VALUE) return 0;
+    enum { HUB_PT_MAX = 2048 };
+    DWORD *pids = (DWORD *)malloc(sizeof(DWORD) * HUB_PT_MAX);
+    DWORD *ppids = (DWORD *)malloc(sizeof(DWORD) * HUB_PT_MAX);
+    int *mark = (int *)calloc(HUB_PT_MAX, sizeof(int));
+    if (!pids || !ppids || !mark) {
+        free(pids); free(ppids); free(mark); CloseHandle(snap); return 0;
+    }
+    int n = 0;
+    hub_pe32a pe;
+    memset(&pe, 0, sizeof(pe));
+    pe.dwSize = (DWORD)sizeof(pe);
+    if (pfirst(snap, &pe)) {
+        do {
+            if (n < HUB_PT_MAX) {
+                pids[n] = pe.th32ProcessID;
+                ppids[n] = pe.th32ParentProcessID;
+                n++;
+            }
+        } while (pnext(snap, &pe));
+    }
+    CloseHandle(snap);
+    /* 从 root_pid 求后代闭包；root 已退出时快照里没有 root 行，直接按
+     * ppid == root_pid 种下第一层子进程，后续按 ppid 链逐层扩展。 */
+    int changed = 1;
+    while (changed) {
+        int i, j;
+        changed = 0;
+        for (i = 0; i < n; i++) {
+            if (mark[i]) continue;
+            int reach = (pids[i] == root_pid || ppids[i] == root_pid);
+            if (!reach) {
+                for (j = 0; j < n; j++) {
+                    if (mark[j] && ppids[i] == pids[j]) { reach = 1; break; }
+                }
+            }
+            if (reach) { mark[i] = 1; changed = 1; }
+        }
+    }
+    DWORD self = GetCurrentProcessId();
+    int killed = 0;
+    {
+        int i;
+        for (i = 0; i < n; i++) {
+            if (!mark[i] || pids[i] == root_pid || pids[i] == self) continue;
+            HANDLE h = OpenProcess(0x0001u /*PROCESS_TERMINATE*/, FALSE, pids[i]);
+            if (h) {
+                if (TerminateProcess(h, code)) killed++;
+                CloseHandle(h);
+            }
+        }
+    }
+    free(pids); free(ppids); free(mark);
+    return killed;
+}
+
 static inline HANDLE hub_job_create_for_proc(HANDLE proc_h, I32 memlimit_kb, int kill_on_close) {
     hub_job_api_init();
     if (!hub_p_create_job || !hub_p_set_job || !hub_p_assign_job) return NULL;
@@ -1922,12 +2010,13 @@ static inline I32 hub_spawn_io_err(char *exe, char *const argv[], Ptr fds_out, c
      * 裸名改传 NULL，让 CreateProcess 从 cmd 首参按标准 PATH/App Paths 规则解析。
      * 带目录的 exe_w 仍显式传 lpApplicationName 保持精确指向。 */
     int bare_name = (strchr(exe_w, '\\') == NULL && strchr(exe_w, '/') == NULL && strchr(exe_w, ':') == NULL);
-    BOOL ok = CreateProcessA(bare_name ? NULL : exe_w, cmd, NULL, NULL, TRUE, 0x08000000u /*CREATE_NO_WINDOW*/, NULL, NULL, &si, &pi);
+    /* CREATE_SUSPENDED(0x4)：先挂 Job 再恢复线程，避免 cmd/解释器在 Assign 前就
+     * 拉起子进程导致后代漏出 Job（挂载竞态）。 */
+    BOOL ok = CreateProcessA(bare_name ? NULL : exe_w, cmd, NULL, NULL, TRUE, 0x08000000u /*CREATE_NO_WINDOW*/ | 0x00000004u /*CREATE_SUSPENDED*/, NULL, NULL, &si, &pi);
     free(cmd);
     if (!ok) { free(exe_w); CloseHandle(in_r); CloseHandle(in_w); CloseHandle(out_r); CloseHandle(out_w); if (err_h) CloseHandle(err_h); return -1; }
     free(exe_w);
     if (err_h) CloseHandle(err_h);
-    CloseHandle(pi.hThread);
     CloseHandle(in_r);
     CloseHandle(out_w);
     int fd_in_w = _open_osfhandle((intptr_t)in_w, _O_WRONLY | _O_BINARY);
@@ -1935,7 +2024,7 @@ static inline I32 hub_spawn_io_err(char *exe, char *const argv[], Ptr fds_out, c
     if (fd_in_w < 0 || fd_out_r < 0) {
         if (fd_in_w >= 0) _close(fd_in_w); else CloseHandle(in_w);
         if (fd_out_r >= 0) _close(fd_out_r); else CloseHandle(out_r);
-        TerminateProcess(pi.hProcess, 1); CloseHandle(pi.hProcess);
+        TerminateProcess(pi.hProcess, 1); CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
         return -1;
     }
     HANDLE job_h = hub_job_create_for_proc(pi.hProcess, 0, 1);
@@ -1953,9 +2042,12 @@ static inline I32 hub_spawn_io_err(char *exe, char *const argv[], Ptr fds_out, c
         hub_job_terminate(job_h, 1);
         TerminateProcess(pi.hProcess, 1);
         if (job_h) CloseHandle(job_h);
+        CloseHandle(pi.hThread);
         CloseHandle(pi.hProcess);
         return -1;
     }
+    ResumeThread(pi.hThread);
+    CloseHandle(pi.hThread);
     ((I32 *)fds_out)[0] = fd_in_w;
     ((I32 *)fds_out)[1] = fd_out_r;
     return (I32)pi.dwProcessId;
@@ -2119,14 +2211,17 @@ static inline I32 hub_kill(I32 pid, int sig) {
     hub_sp_lock_leave();
     if (h != NULL) {
         int ok = 0;
-        /* 有 Job 先 TerminateJobObject 杀整棵进程树（cmd.exe → python/node → 孙进程），
-         * 同时补 TerminateProcess 兜底根进程。handle 所有权仍归 waitpid 关闭。 */
+        /* 先按 PPID 快照树杀兜底（覆盖 WindowsApps 别名等脱离 Job 的后代），
+         * 再 TerminateJobObject 杀 Job 内整棵树，最后 TerminateProcess 兜底根进程。
+         * handle 所有权仍归 waitpid 关闭。 */
+        hub_kill_tree_win((DWORD)pid, 1);
         if (hub_job_terminate(job, 1)) ok = 1;
         if (TerminateProcess(h, 1)) ok = 1;
         return ok ? 0 : -1;
     }
-    /* 非本表 spawn 的 pid：与 POSIX hub_kill 一样允许按 pid 杀（单进程）。 */
-    { HANDLE ph = OpenProcess(1u /*PROCESS_TERMINATE*/, 0, (DWORD)pid);
+    /* 非本表 spawn 的 pid：与 POSIX hub_kill 一样允许按 pid 杀（整树 + 根进程）。 */
+    { hub_kill_tree_win((DWORD)pid, 1);
+      HANDLE ph = OpenProcess(1u /*PROCESS_TERMINATE*/, 0, (DWORD)pid);
       if (!ph) return -1;
       int ok = TerminateProcess(ph, 1) ? 0 : -1;
       CloseHandle(ph);
@@ -2157,14 +2252,17 @@ static inline I32 hub_run_wait(char *cmdline, I32 timeout_ms) {
     si.cb = sizeof(si);
     memset(&pi, 0, sizeof(pi));
     I32 rc;
-    /* CREATE_NO_WINDOW(0x08000000)：被测程序是控制台程序，别给它弹窗 */
-    if (!CreateProcessA(NULL, buf, NULL, NULL, TRUE, 0x08000000u, NULL, NULL, &si, &pi)) {
+    /* CREATE_NO_WINDOW(0x08000000)：被测程序是控制台程序，别给它弹窗；
+     * CREATE_SUSPENDED(0x4)：先挂 Job 再恢复，避免子进程在 Assign 前抢跑。 */
+    if (!CreateProcessA(NULL, buf, NULL, NULL, TRUE, 0x08000000u | 0x00000004u, NULL, NULL, &si, &pi)) {
         free(buf);
         return -1;
     }
     HANDLE job_h = hub_job_create_for_proc(pi.hProcess, 0, 0);
+    ResumeThread(pi.hThread);
     DWORD w = WaitForSingleObject(pi.hProcess, (timeout_ms > 0) ? (DWORD)timeout_ms : 0xFFFFFFFFu);
     if (w == 0x00000102u /* WAIT_TIMEOUT */) {
+        hub_kill_tree_win(pi.dwProcessId, 124);
         hub_job_terminate(job_h, 124);
         TerminateProcess(pi.hProcess, 124);
         WaitForSingleObject(pi.hProcess, 5000);
@@ -2886,23 +2984,34 @@ static inline I32 hub_recv(int sockfd, char *buf, U64 len, int flags) {
  * timeout_ms <= 0 退化为阻塞 recv。 */
 static inline I32 hub_recv_timeout(int sockfd, char *buf, U64 len, int flags, I32 timeout_ms) {
     if (timeout_ms <= 0) return hub_recv(sockfd, buf, len, flags);
+#ifdef _WIN32
+#if defined(_WINSOCKAPI_) || defined(_WINSOCK2API_) || defined(_WINSOCK2_H)
+    /* 与 hub_connect_timeout 同一条能力探测：内嵌 libtcc 的 win32 头集合里没有
+     * winsock.h（fd_set/SOCKET 未声明），有 winsock 才走 select 超时路径。 */
     fd_set rfds;
     FD_ZERO(&rfds);
-#ifdef _WIN32
     FD_SET((SOCKET)sockfd, &rfds);
-#else
-    FD_SET(sockfd, &rfds);
-#endif
     struct timeval tv;
     tv.tv_sec  = timeout_ms / 1000;
     tv.tv_usec = (timeout_ms % 1000) * 1000;
-#ifdef _WIN32
     int pr = select(0, &rfds, NULL, NULL, &tv);
-#else
-    int pr = select(sockfd + 1, &rfds, NULL, NULL, &tv);
-#endif
     if (pr <= 0) return -1;
     return hub_recv(sockfd, buf, len, flags);
+#else
+    /* 没有 winsock 就退化为阻塞 recv（超时是可选优化，编译不过才是致命的）。 */
+    return hub_recv(sockfd, buf, len, flags);
+#endif
+#else
+    fd_set rfds;
+    FD_ZERO(&rfds);
+    FD_SET(sockfd, &rfds);
+    struct timeval tv;
+    tv.tv_sec  = timeout_ms / 1000;
+    tv.tv_usec = (timeout_ms % 1000) * 1000;
+    int pr = select(sockfd + 1, &rfds, NULL, NULL, &tv);
+    if (pr <= 0) return -1;
+    return hub_recv(sockfd, buf, len, flags);
+#endif
 }
 
 /* 关闭套接字 */
@@ -2941,14 +3050,17 @@ static inline I32 hub_run_wait_to(char *cmdline, I32 timeout_ms, char *out_path,
     si.hStdInput = GetStdHandle((unsigned long)-10 /* STD_INPUT_HANDLE */);
     memset(&pi, 0, sizeof(pi));
     I32 rc;
-    if (!CreateProcessA(NULL, buf, NULL, NULL, TRUE, 0x08000000u, NULL, NULL, &si, &pi)) {
+    if (!CreateProcessA(NULL, buf, NULL, NULL, TRUE, 0x08000000u | 0x00000004u, NULL, NULL, &si, &pi)) {
         free(buf); CloseHandle(hf);
         return -1;
     }
     HANDLE job_h = hub_job_create_for_proc(pi.hProcess, memlimit_kb, 0);
+    ResumeThread(pi.hThread);
     DWORD w = WaitForSingleObject(pi.hProcess, (timeout_ms > 0) ? (DWORD)timeout_ms : 0xFFFFFFFFu);
     if (w == 0x00000102u) {
-        /* 超时杀整棵 cmd 子树（含孙进程），不再只杀顶层 cmd.exe 让孙进程继续占着句柄跑。 */
+        /* 超时杀整棵 cmd 子树（含孙进程）：快照树杀兜底脱离 Job 的后代（如 WindowsApps
+         * 别名），再 TerminateJobObject 清 Job 内剩余进程，最后 TerminateProcess 根。 */
+        hub_kill_tree_win(pi.dwProcessId, 124);
         hub_job_terminate(job_h, 124);
         TerminateProcess(pi.hProcess, 124);
         WaitForSingleObject(pi.hProcess, 5000);

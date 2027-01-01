@@ -62,7 +62,7 @@
   支持共面分类、多边形分裂/裁剪/反转、结果焊接与 T 形接缝自动分裂修复；经 `stepmcp boolean` 暴露；
   另含轴对齐盒倒角 `hub_step_mesh_chamfer_box` 与盒圆角 `hub_step_mesh_fillet_box`（6 面矩形 + 12 条 1/4 圆柱边 + 8 个球面八分角，接缝点一致、焊接水密）
 - `L4-domain/cad/hub_step_mesh.bs` 追加 Phase 3 偏移/薄壁：`hub_step_mesh_offset`（顶点面积加权法线偏移）、
-  `hub_step_mesh_shell`（外表面 + 内缩翻转背面，双封闭壳），经 `stepmcp offset` / `stepmcp shell` 暴露
+  `hub_step_mesh_shell`（标准面等距薄壁：盒子走外表面 + 6 个内缩面（共边闭合、壁厚均匀 t，体积=外盒−(w−2t)(h−2t)(d−2t)），非盒回退顶点法线偏移；双封闭壳），经 `stepmcp offset` / `stepmcp shell` 暴露
 - `L4-domain/cad/hub_step_view.bs`：网格预览与导出
   - `hub_step_render_png` / `hub_step_render_png_view`：归一化居中 → `HubScene3d` + `hub_scene_render` → PNG 字节；后者支持 `yaw`/`pitch` 轨道角与 `zoom` 距离系数
   - `hub_step_export_stl`（二进制/ASCII）、`hub_step_export_obj`、`hub_step_export_glb`（glTF 2.0 GLB）、
@@ -112,3 +112,5 @@
 - 不覆盖裁剪/非整椭圆 pcurve 情形
 - 写回为最小 AP203 `FACETED_BREP` 网格（不保留颜色、产品层级与装配关系）
 - Part 21 字符串转义（`\X2\...\X0\` / `\X4\...\X0\` / `\S\c` / `\X\hh` / `\N\` / `\\`）已解码为 UTF-8
+
+> AI生成

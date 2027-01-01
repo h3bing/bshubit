@@ -68,7 +68,7 @@ payload_off/payload_len/crc/desc/entry` 落到 `HubBinary` 的 `sfx_*` 字段。
 2. 读最后 128B，验 magic、version；取 `payload_len`；
 3. `argv[1] == --bsfx-info` 时只打印标识/描述/入口，直接退出（不解包）；
 4. `hub_zip_parse` 载荷；
-5. 解到 `$TMPDIR/bsfx-<crc>`（`TMPDIR`/`TEMP`/`TMP`/`/tmp` 依次回退）：
+5. 解到 `$TMPDIR/bsfx-<crc>-<pid>-<rnd>-<attempt>`（`TMPDIR`/`TEMP`/`TMP`/`/tmp` 依次回退；
    - 条目名过 `sfx_rel_ok`（拒绝对路径 / `..` / 反斜杠 / 盘符），防 zip-slip；
    - `hub_path_mkparents` 建父层，`hub_file_write_all` 落盘；
 6. 从尾部读 `entry`，拼绝对路径，`chmod 0755`；
@@ -118,7 +118,7 @@ bar
 ```
 
 - `bin/sfxstub` ≈ 142 KiB；内层 `hello` ≈ 29 KiB；打成一个 ≈ 154 KiB 的单文件。
-- 解包目录 `bsfx-<crc>`；同一载荷重复运行覆盖同目录，不随运行次数增长。
+- 解包目录 `bsfx-<crc>-<pid>-<rnd>-<attempt>`（每次运行 mkdtemp 语义新建；已存在则换名重试，绝不复用/不沿预放目录写入；不自动删除）。
 - 退出码透传：内层 `return 7` ⇒ 外层 `$? == 7`；Linux 上是 exec 替换、天然一致。
 - 裸 `bin/sfxstub`（没有尾部）必须报 `不是自解压文件（magic 不符）` 并退出 1。
 
@@ -129,7 +129,7 @@ bar
 - **不适合**：想改载荷却不重新打包（尾部长度/CRC 是打包时写死的）；想完全不落盘
   （Linux 可用 `memfd_create`+`fexecve`，本版没接）；想用外层签名覆盖内层（签的是外层）。
 - **杀软**：自解压 + 落地可执行是典型误报形态；分发前用真实杀软/签名流程验。
-- **临时目录**：解包根按载荷 CRC 命名，永不自动删除；需要清理就删 `$TMPDIR/bsfx-*`。
+- **临时目录**：解包根每次运行唯一（`bsfx-<crc>-<pid>-<rnd>-<attempt>`），永不自动删除；需要清理就删 `$TMPDIR/bsfx-*`。
 - **`--bsfx-info` 占位**：外壳会拦截第一个参数 `--bsfx-info`；内层程序若也要这个参数，
   用其他名字（或放进资源里）。
 - **Windows**：`hub_execvp` 会等内层结束并回传退出码；落盘路径用 `TEMP`/`TMP`。
@@ -148,3 +148,8 @@ bash tests/all_gates.sh --gate=sfx_gate.sh
 判线（`tests/sfx_gate.sh`）：编内层 → 打包 → 产物比 stub 大 → 运行输出
 `SFXHELLO bundle-data` / `ARGC 3` / 转发 `alpha` `beta` → 解包目录里确有 `data.txt` →
 `seven` 参数必须退出 7 → 裸 stub 必须退出 1 → `--bsfx-info` 必须含 `entry=hello` 与描述。
+
+两个负例（伪造定长字段无 NUL 的 trailer、带 `../zipslip_evil.txt` 的 ZIP 条目）依赖
+Python 生成夹具；没有 `python3`/`python` 时它们打印 `SKIP (no python)` 并**计入失败**
+（最终 `RESULT: FAIL`），不会假绿。zip-slip 的落盘检查只覆盖 `$W/tmp_slip` 子树
+（含实际解包根 `$W/tmp_slip/keep`），不代表检查了工作区内其他位置或仓外位置。

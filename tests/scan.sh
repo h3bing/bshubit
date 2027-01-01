@@ -2,6 +2,7 @@
 # Scan all library .bs files with the compiler --check and print per-file error counts.
 set -u
 BSCC=${BSCC:-bin/bshost}   # 主力编译器 bshost；BSCC=bin/bscc 可切回 C 引导器做差分
+source "$(dirname "$0")/paths.sh"
 cd "$(dirname "$0")/.." || exit 1
 # ★清单里原先还有 `codec` 与 `protocol` 两项，而**这两个顶层目录在仓里不存在**
 #   （2026-11-04 实测：`ls -d codec protocol` 均无；`git log --all --diff-filter=A -- 'codec/*'`
@@ -13,7 +14,10 @@ cd "$(dirname "$0")/.." || exit 1
 #   net_pipe 等文件，可**单独改坏一个没被任何入口 import 的 L5 文件**，扫描门
 #   不会变色（run.sh 里也只有 compile_pipe_drv 这一个驱动件，且缺金标被跳过）。
 #   默认清单 = 全部库层，L5 必须在里面。
-dirs="${1:-L1-base L2-structure L3-interaction L4-domain L5-pipe L6-app}"
+dirs=("$@")
+if [ "${#dirs[@]}" -eq 0 ]; then
+  dirs=(L1-base L2-structure L3-interaction L4-domain L5-pipe L6-app)
+fi
 # 显式跳过「写下但没写完」的一层（bug.md §78.17）。**跳过要有名有姓**：
 # `L4-domain/network/_unimplemented/` 里那两个文件引用的一批 API 全项目不存在
 # （`fe_*` 有限域算术 / `x25519_*` / `cryp_*` / `rng_crypaesencblk`），
@@ -54,36 +58,77 @@ if [ "$neg" -eq 0 ]; then
     echo "RESULT: FAIL"
     exit 1
 fi
+W=$(mktemp -d "$BSH_TEMP/scan.XXXXXX") || { echo "!! 无法创建临时目录"; echo "RESULT: FAIL"; exit 1; }
+trap 'rm -rf "$W"' EXIT
 total=0; clean=0; files=0; missdir=0
-for d in $dirs; do
+LIST="$W/list"
+: > "$LIST"
+for d in "${dirs[@]}"; do
   # 目录清单是**手写的契约**：少一个目录 = 少扫一层，不能静默跳过（§77.2 同一口径）
   [ -d "$d" ] || { echo "!! 语料目录不存在: $d"; missdir=$((missdir+1)); continue; }
-  while IFS= read -r f; do
+  while IFS= read -r -d '' f; do
     case "$f" in
       */_unimplemented/*) continue ;;   # 见上面那段：显式跳过，理由在那一层的 README
     esac
+    printf '%d\n%s\0' "$files" "$f" >> "$LIST"
     files=$((files+1))
-    # 单文件上限 120（2026-12-28）：`L6-app/agent/bs_agent.bs` 实测 64.7 秒
-    # （本树）/ 65.3 秒（同一棵树的 HEAD 基线，`git worktree` 复核）—— 旧的 60 秒
-    # 低于真实耗时，于是这一份**恒红**，且红的是「退出码 124 而无可数诊断」，
-    # 看起来像编译器崩了。120 = 实测约 1.8 倍余量；负对照那处仍是 60（毫秒级）。
-    out=$(timeout 120 "$BSCC" "$f" --check --quiet 2>&1); rc=$?
-    n=$(printf '%s' "$out" | grep -cE '\[E[0-9]+\]|[^导入]错误|找不到|类型不匹配|未定义|不匹配|必须|不能' )
-    # count actual error lines more robustly: lines starting with spaces + path:line:
-    n=$(printf '%s' "$out" | grep -cE '^  [^ ].*:[0-9]+:[0-9]+:')
-    # ★**退出码非零却数不出一条诊断** ⇒ 这次运行不可信（崩了、超时、被 killed、
-    #   或诊断换了格式而这里的正则跟不上）。一律按红算并**把原文贴出来**，
-    #   而不是让它进 `clean` —— 「编译器报错但没人看得出它报了什么」正是 §207 那一族。
-    if [ "$rc" -ne 0 ] && [ "$n" -eq 0 ]; then
-        n=1
-        printf '%-52s 退出码 %s 而无可数诊断:\n' "$f" "$rc"
-        printf '%s\n' "$out" | head -4 | sed 's/^/      /'
-    fi
-    total=$((total+n))
-    if [ "$n" -eq 0 ]; then clean=$((clean+1)); printf '%-52s OK\n' "$f"
-    else printf '%-52s %s\n' "$f" "$n"; fi
-  done < <(find "$d" -name '*.bs' | sort)
+  done < <(find "$d" -name '*.bs' -print0 | sort -z)
 done
+# 全库 1000+ 份逐个起编译器检查，串行在 Windows 上要 12 分钟以上（超 720 秒预算被杀）。
+# 各文件相互独立，按 SCAN_JOBS（默认 nproc，上限 8）并行；结果按原序号落盘、收尾按序打印，
+# 输出与串行逐行同序；判据/计数/退出码口径不变。
+JOBS=${SCAN_JOBS:-${CROSS_JOBS:-$(nproc 2>/dev/null || echo 1)}}
+case "$JOBS" in ''|*[!0-9]*|0) JOBS=1;; esac
+[ "$JOBS" -gt 8 ] && JOBS=8
+# 单文件 --check 超时：Windows（MSYS）实测 bs_agent.bs 单独 ≈120 秒（Linux ≈65 秒），
+# 沿用 120 会把「慢」误判成「超时红」；默认按平台给，环境变量可覆盖。
+case "$(uname -s)" in
+  MINGW*|MSYS*|CYGWIN*) _def_fto=360 ;;
+  *) _def_fto=120 ;;
+esac
+SCAN_FILE_TIMEOUT=${SCAN_FILE_TIMEOUT:-$_def_fto}
+case "$SCAN_FILE_TIMEOUT" in ''|*[!0-9]*|0) SCAN_FILE_TIMEOUT=$_def_fto;; esac
+WORK="$W/wk.sh"
+cat > "$WORK" <<'SH'
+#!/bin/bash
+record="$1"
+idx="${record%%$'\n'*}"
+f="${record#*$'\n'}"
+out=$(timeout "$SCAN_FILE_TIMEOUT" "$BSCC" "$f" --check --quiet 2>&1); rc=$?
+n=$(printf '%s' "$out" | grep -cE '^  [^ ].*:[0-9]+:[0-9]+:')
+{
+if [ "$rc" -ne 0 ] && [ "$n" -eq 0 ]; then
+    n=1
+    printf '%-52s 退出码 %s 而无可数诊断:\n' "$f" "$rc"
+    printf '%s\n' "$out" | head -4 | sed 's/^/      /'
+fi
+if [ "$n" -eq 0 ]; then clean=1; printf '%-52s OK\n' "$f"
+else clean=0; printf '%-52s %s\n' "$f" "$n"; fi
+} > "$W_DIR/out.$idx"
+if [ "$n" -eq 0 ]; then printf '0 1\n' > "$W_DIR/st.$idx"
+else printf '%s 0\n' "$n" > "$W_DIR/st.$idx"; fi
+SH
+export BSCC W_DIR="$W" SCAN_FILE_TIMEOUT
+if ! xargs -0 -r -P "$JOBS" -n 1 bash "$WORK" < "$LIST" 2>/dev/null; then
+    echo "文件静态扫描: **调度器失败**（xargs 非零退出）—— 这不是通过" >&2
+    echo "RESULT: FAIL"
+    exit 1
+fi
+while IFS= read -r -d '' record; do
+    idx="${record%%$'\n'*}"
+    f="${record#*$'\n'}"
+    # ★落盘文件名用的是清单里自带的序号（0 起、逐条递增），不另设计数器 ——
+    #   枚举、worker、收尾读回三处必须读同一个 idx；少一处接线就把结果串到别人头上。
+    if [ -f "$W/st.$idx" ]; then
+        read -r n c < "$W/st.$idx"
+        [ -f "$W/out.$idx" ] && cat "$W/out.$idx"
+        total=$((total+n))
+        clean=$((clean+c))
+    else
+        printf '%-52s 并行子进程无结果（按红算）\n' "$f"
+        total=$((total+1))
+    fi
+done < "$LIST"
 echo "------------------------------"
 echo "files=$files clean=$clean total_errors=$total"
 # ★空集护栏（与 `codegen_cross` / `bshost_cross` / `sema_cross` 同一条规则）：
@@ -99,4 +144,3 @@ if [ "$missdir" -ne 0 ] || [ "$total" -ne 0 ] || [ "$clean" -ne "$files" ]; then
 fi
 echo "RESULT: PASS"
 exit 0
-

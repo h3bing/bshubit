@@ -1,0 +1,893 @@
+# ================================================================
+# @title: HubStepPbr — CAD 网格 PBR 工作室渲染
+# @layer: L4-domain
+# @category: cad
+# @description: 面向 STEP/特征树求值网格的离线 PBR 渲染器：Z-buffer + 透视校正插值 +
+#   法线平滑/硬边分离 + 方向光阴影图（PCF 软阴影与接触 AO）+ GGX Cook-Torrance 金属/
+#   粗糙度材质 + 棚拍环境软箱反射 + 地面接触阴影 + 2×2 超采样 + ACES 色调映射 + sRGB。
+#   输入为若干带材质项的 {mesh, color, metal, rough, emit} 记录，输出 PNG 字节。
+# @related: L4-domain/cad/hub_step_view.bs, L4-domain/cad/hub_step_feature.bs,
+#   L4-domain/media/hub_mesh.bs, L4-domain/codec/image/png.bs
+# @ai_keywords: cad, step, pbr, render, material, metal, roughness, shadow, L4
+# @usage: png = hub_step_render_pbr_items(items, 800, 600, 0.6, 0.42, 1.25)
+# @complexity: high
+# @score: doc=4 fn=4 perf=2 test=3 avg=3.25 grade=A trust=yes
+# ================================================================
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_math.bs"
+import "L1-base/hub_text.bs"
+import "L2-structure/hub_slice.bs"
+import "L4-domain/media/hub_image.bs"
+import "L4-domain/media/hub_mesh.bs"
+import "L4-domain/codec/image/png.bs"
+
+extern fn pow(x: F64, y: F64) -> F64
+extern fn exp(x: F64) -> F64
+
+# 材质项：mesh:Ptr@0, color:U32@8, metal:F32@12, rough:F32@16, emit:F32@20
+const PBR_ITEM = 24
+# 归一化三角：V0@0 V1@48 V2@96（每顶点 6×F64: px,py,pz,nx,ny,nz）
+#   faceN@144（3×F64）, ar@168 ag@176 ab@184（线性色）,
+#   metal:F32@192 rough:F32@196 emit:F32@200 color:U32@204
+const PBR_VTX = 48
+const PBR_TRI = 208
+const PBR_HSIZE = 8192
+const PBR_ENT = 48
+const PBR_SHADOW = 512
+const PBR_PI: F64 = 3.141592653589793 as F64
+
+fn pbr_clamp(v: F64, lo: F64, hi: F64) -> F64:
+    return hub_math_clamp_f64(v, lo, hi)
+
+fn pbr_dot3(ax: F64, ay: F64, az: F64, bx: F64, by: F64, bz: F64) -> F64:
+    return ax * bx + ay * by + az * bz
+
+fn pbr_norm3(x: F64, y: F64, z: F64, out: Ptr) -> Void:
+    let l: F64 = hub_sqrt(x * x + y * y + z * z)
+    when l < 0.000000001 as F64:
+        l = 1.0 as F64
+    *(out as *F64) = x / l
+    *(ptr_add(out, 8) as *F64) = y / l
+    *(ptr_add(out, 16) as *F64) = z / l
+
+fn pbr_q(v: F64) -> I32:
+    return (v * 10000.0 as F64) as I32
+
+fn pbr_hash(qx: I32, qy: I32, qz: I32) -> I32:
+    let h: I32 = (qx * 73856093 as I32) ^ (qy * 19349663 as I32) ^ (qz * 83492791 as I32)
+    when h < 0:
+        h = 0 - h
+    return h & (PBR_HSIZE - 1)
+
+fn pbr_srgb2lin(v: F64) -> F64:
+    return pow(pbr_clamp(v, 0.0 as F64, 1.0 as F64), 2.2 as F64)
+
+fn pbr_aces(x: F64) -> F64:
+    let v: F64 = pbr_clamp(x, 0.0 as F64, 20.0 as F64)
+    return pbr_clamp((v * (2.51 as F64 * v + 0.03 as F64)) / (v * (2.43 as F64 * v + 0.59 as F64) + 0.14 as F64), 0.0 as F64, 1.0 as F64)
+
+# 棚拍环境近似：上柔光箱 + 侧补光软箱 + 地平线暖带 + 地面反弹
+fn pbr_env(rx: F64, ry: F64, rz: F64, out: Ptr) -> Void:
+    let t: F64 = pbr_clamp(rz * 0.5 as F64 + 0.5 as F64, 0.0 as F64, 1.0 as F64)
+    let r: F64 = 0.20 as F64 + 0.46 as F64 * t
+    let g: F64 = 0.22 as F64 + 0.50 as F64 * t
+    let b: F64 = 0.26 as F64 + 0.56 as F64 * t
+    let top: F64 = pbr_clamp((rz - 0.38 as F64) * 3.2 as F64, 0.0 as F64, 1.0 as F64)
+    let topx: F64 = pbr_clamp((0.95 as F64 - pbr_clamp(rx * rx, 0.0 as F64, 2.0 as F64)) * 1.4 as F64, 0.0 as F64, 1.0 as F64)
+    let box: F64 = top * topx * 1.15 as F64
+    let side: F64 = pbr_clamp((0.45 as F64 - pbr_clamp(ry * ry, 0.0 as F64, 2.0 as F64)) * 3.0 as F64, 0.0 as F64, 1.0 as F64)
+    let sidez: F64 = pbr_clamp((rz + 0.05 as F64) * 2.4 as F64, 0.0 as F64, 1.0 as F64) * pbr_clamp((0.9 as F64 - rz) * 2.0 as F64, 0.0 as F64, 1.0 as F64)
+    let strip: F64 = side * sidez * 0.75 as F64
+    let horiz: F64 = exp(0.0 as F64 - rz * rz * 36.0 as F64) * 0.14 as F64
+    *(out as *F64) = r + box + strip + horiz * 1.1 as F64
+    *(ptr_add(out, 8) as *F64) = g + box * 1.01 as F64 + strip * 1.04 as F64 + horiz
+    *(ptr_add(out, 16) as *F64) = b + box * 1.04 as F64 + strip * 1.10 as F64 + horiz * 0.8 as F64
+
+# 光空间基向量：右 = up × L，上 = L × 右（Z-up）
+fn pbr_light_basis(lx: F64, ly: F64, lz: F64, out: Ptr) -> Void:
+    let rlen: F64 = hub_sqrt(lx * lx + ly * ly)
+    let rx: F64 = 0.0 as F64
+    let ry: F64 = 0.0 as F64
+    when rlen >= 0.000001 as F64:
+        rx = 0.0 as F64 - ly / rlen
+        ry = lx / rlen
+    *(out as *F64) = rx
+    *(ptr_add(out, 8) as *F64) = ry
+    *(ptr_add(out, 16) as *F64) = 0.0 as F64
+    *(ptr_add(out, 24) as *F64) = 0.0 as F64 - lz * ry
+    *(ptr_add(out, 32) as *F64) = lz * rx
+    *(ptr_add(out, 40) as *F64) = lx * ry - ly * rx
+
+fn pbr_light_uvd(px: F64, py: F64, pz: F64, lb: Ptr, lx: F64, ly: F64, lz: F64, se: F64, out: Ptr) -> Void:
+    let rx: F64 = *(lb as *F64)
+    let ry: F64 = *(ptr_add(lb, 8) as *F64)
+    let ux: F64 = *(ptr_add(lb, 24) as *F64)
+    let uy: F64 = *(ptr_add(lb, 32) as *F64)
+    let uz: F64 = *(ptr_add(lb, 40) as *F64)
+    *(out as *F64) = ((px * rx + py * ry) / se * 0.5 as F64 + 0.5 as F64) * PBR_SHADOW as F64
+    *(ptr_add(out, 8) as *F64) = ((px * ux + py * uy + pz * uz) / se * 0.5 as F64 + 0.5 as F64) * PBR_SHADOW as F64
+    *(ptr_add(out, 16) as *F64) = 0.0 as F64 - (px * lx + py * ly + pz * lz)
+
+# 阴影图：把归一化场景投到主光正交平面，存沿 -L 的最小深度
+fn pbr_shadow_build(tris: HubSlice, smap: Ptr, lx: F64, ly: F64, lz: F64, se: F64) -> Void:
+    let lb: Ptr = ptr_calloc(6, 8 as U64)
+    pbr_light_basis(lx, ly, lz, lb)
+    let n: I32 = slice_len(tris)
+    let su: Ptr = ptr_calloc(3, 8 as U64)
+    let sv: Ptr = ptr_calloc(3, 8 as U64)
+    let sd: Ptr = ptr_calloc(3, 8 as U64)
+    let uv: Ptr = ptr_calloc(3, 8 as U64)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let t: Ptr = slice_get(tris, i)
+        let k: I32 = 0
+        loop:
+            when k >= 3:
+                break
+            let vp: Ptr = ptr_add(t, k * PBR_VTX)
+            pbr_light_uvd(*(vp as *F64), *(ptr_add(vp, 8) as *F64), *(ptr_add(vp, 16) as *F64), lb, lx, ly, lz, se, uv)
+            *(ptr_add(su, k * 8) as *F64) = *(uv as *F64)
+            *(ptr_add(sv, k * 8) as *F64) = *(ptr_add(uv, 8) as *F64)
+            *(ptr_add(sd, k * 8) as *F64) = *(ptr_add(uv, 16) as *F64)
+            k = k + 1
+        let u0: F64 = *(su as *F64)
+        let v0: F64 = *(sv as *F64)
+        let u1: F64 = *(ptr_add(su, 8) as *F64)
+        let v1: F64 = *(ptr_add(sv, 8) as *F64)
+        let u2: F64 = *(ptr_add(su, 16) as *F64)
+        let v2: F64 = *(ptr_add(sv, 16) as *F64)
+        let area: F64 = (u1 - u0) * (v2 - v0) - (v1 - v0) * (u2 - u0)
+        when pbr_clamp(area, -1000000000.0 as F64, 1000000000.0 as F64) == 0.0 as F64:
+            i = i + 1
+            continue
+        when area < 0.0 as F64:
+            let tu: F64 = u1
+            let tv: F64 = v1
+            let td: F64 = *(ptr_add(sd, 8) as *F64)
+            u1 = u2
+            v1 = v2
+            *(ptr_add(sd, 8) as *F64) = *(ptr_add(sd, 16) as *F64)
+            u2 = tu
+            v2 = tv
+            *(ptr_add(sd, 16) as *F64) = td
+            area = 0.0 as F64 - area
+        let x0: I32 = pbr_clamp(u0, 0.0 as F64, PBR_SHADOW as F64 - 1.0 as F64) as I32
+        let x1: I32 = pbr_clamp(u1, 0.0 as F64, PBR_SHADOW as F64 - 1.0 as F64) as I32
+        let x2: I32 = pbr_clamp(u2, 0.0 as F64, PBR_SHADOW as F64 - 1.0 as F64) as I32
+        let xmin: I32 = x0
+        let xmax: I32 = x0
+        when x1 < xmin:
+            xmin = x1
+        when x2 < xmin:
+            xmin = x2
+        when x1 > xmax:
+            xmax = x1
+        when x2 > xmax:
+            xmax = x2
+        let ymin: I32 = pbr_clamp(v0, 0.0 as F64, PBR_SHADOW as F64 - 1.0 as F64) as I32
+        let ymax: I32 = ymin
+        let y1: I32 = pbr_clamp(v1, 0.0 as F64, PBR_SHADOW as F64 - 1.0 as F64) as I32
+        let y2: I32 = pbr_clamp(v2, 0.0 as F64, PBR_SHADOW as F64 - 1.0 as F64) as I32
+        when y1 < ymin:
+            ymin = y1
+        when y2 < ymin:
+            ymin = y2
+        when y1 > ymax:
+            ymax = y1
+        when y2 > ymax:
+            ymax = y2
+        let inv: F64 = 1.0 as F64 / area
+        let d0: F64 = *(sd as *F64)
+        let d1: F64 = *(ptr_add(sd, 8) as *F64)
+        let d2: F64 = *(ptr_add(sd, 16) as *F64)
+        let yy: I32 = ymin
+        loop:
+            when yy > ymax:
+                break
+            let pyc: F64 = yy as F64 + 0.5 as F64
+            let xx: I32 = xmin
+            loop:
+                when xx > xmax:
+                    break
+                let pxc: F64 = xx as F64 + 0.5 as F64
+                let w0: F64 = ((u1 - pxc) * (v2 - pyc) - (v1 - pyc) * (u2 - pxc)) * inv
+                let w1: F64 = ((u2 - pxc) * (v0 - pyc) - (v2 - pyc) * (u0 - pxc)) * inv
+                let w2: F64 = 1.0 as F64 - w0 - w1
+                when w0 >= 0.0 as F64 && w1 >= 0.0 as F64 && w2 >= 0.0 as F64:
+                    let d: F64 = w0 * d0 + w1 * d1 + w2 * d2
+                    let idx: I32 = yy * PBR_SHADOW + xx
+                    when d < *(ptr_add(smap, idx * 8) as *F64):
+                        *(ptr_add(smap, idx * 8) as *F64) = d
+                xx = xx + 1
+            yy = yy + 1
+        i = i + 1
+    ptr_free(lb)
+    ptr_free(uv)
+    ptr_free(su)
+    ptr_free(sv)
+    ptr_free(sd)
+
+# 单点阴影可见度（PCF）：0=全遮挡, 1=全亮
+fn pbr_shadow_vis(smap: Ptr, lb: Ptr, lx: F64, ly: F64, lz: F64, se: F64, px: F64, py: F64, pz: F64, bias: F64, rad: I32) -> F64:
+    let uv: Ptr = ptr_calloc(3, 8 as U64)
+    pbr_light_uvd(px, py, pz, lb, lx, ly, lz, se, uv)
+    let u: F64 = *(uv as *F64)
+    let v: F64 = *(ptr_add(uv, 8) as *F64)
+    let d: F64 = *(ptr_add(uv, 16) as *F64) - bias
+    ptr_free(uv)
+    when u < 3.0 as F64 || u > PBR_SHADOW as F64 - 4.0 as F64 || v < 3.0 as F64 || v > PBR_SHADOW as F64 - 4.0 as F64:
+        return 1.0 as F64
+    let cu: I32 = u as I32
+    let cv: I32 = v as I32
+    let vis: F64 = 0.0 as F64
+    let cnt: I32 = 0
+    let dy: I32 = 0 - rad
+    loop:
+        when dy > rad:
+            break
+        let dx: I32 = 0 - rad
+        loop:
+            when dx > rad:
+                break
+            let idx: I32 = (cv + dy) * PBR_SHADOW + (cu + dx)
+            when d <= *(ptr_add(smap, idx * 8) as *F64):
+                vis = vis + 1.0 as F64
+            cnt = cnt + 1
+            dx = dx + 1
+        dy = dy + 1
+    return vis / cnt as F64
+
+# 法线附近阴影图采样近似 AO（接触缝隙变暗）
+fn pbr_ao(smap: Ptr, lb: Ptr, lx: F64, ly: F64, lz: F64, se: F64, px: F64, py: F64, pz: F64, nx: F64, ny: F64, nz: F64) -> F64:
+    let occ: F64 = 0.0 as F64
+    let i: I32 = 1
+    loop:
+        when i > 4:
+            break
+        let dist: F64 = (i as F64) * 0.035 as F64
+        let v: F64 = pbr_shadow_vis(smap, lb, lx, ly, lz, se,
+            px + nx * dist, py + ny * dist, pz + nz * dist, 0.018 as F64, 0)
+        occ = occ + (1.0 as F64 - v)
+        i = i + 1
+    return pbr_clamp(1.0 as F64 - occ * 0.14 as F64, 0.35 as F64, 1.0 as F64)
+
+# 单光源 GGX Cook-Torrance 贡献累加
+fn pbr_add_light(out: Ptr, nx: F64, ny: F64, nz: F64, vx: F64, vy: F64, vz: F64, ar: F64, ag: F64, ab: F64, f0r: F64, f0g: F64, f0b: F64, rough: F64, lx: F64, ly: F64, lz: F64, ir: F64, ig: F64, ib: F64, shadow: F64) -> Void:
+    let ndl: F64 = pbr_clamp(nx * lx + ny * ly + nz * lz, 0.0 as F64, 1.0 as F64)
+    when ndl <= 0.000001 as F64:
+        return
+    let hx: F64 = lx + vx
+    let hy: F64 = ly + vy
+    let hz: F64 = lz + vz
+    let hl: F64 = hub_sqrt(hx * hx + hy * hy + hz * hz)
+    when hl < 0.000001 as F64:
+        return
+    let ihl: F64 = 1.0 as F64 / hl
+    let ndh: F64 = pbr_clamp((nx * hx + ny * hy + nz * hz) * ihl, 0.0 as F64, 1.0 as F64)
+    let vdh: F64 = pbr_clamp((vx * hx + vy * hy + vz * hz) * ihl, 0.0 as F64, 1.0 as F64)
+    let ndv: F64 = pbr_clamp(nx * vx + ny * vy + nz * vz, 0.001 as F64, 1.0 as F64)
+    let a: F64 = rough * rough
+    let a2: F64 = a * a
+    let dnm: F64 = ndh * ndh * (a2 - 1.0 as F64) + 1.0 as F64
+    let dd: F64 = a2 / (PBR_PI * dnm * dnm + 0.000001 as F64)
+    let k: F64 = (rough + 1.0 as F64) * (rough + 1.0 as F64) / 8.0 as F64
+    let gv: F64 = ndv / (ndv * (1.0 as F64 - k) + k)
+    let gl: F64 = ndl / (ndl * (1.0 as F64 - k) + k)
+    let gg: F64 = gv * gl
+    let fv: F64 = pow(1.0 as F64 - vdh, 5.0 as F64)
+    let fr: F64 = f0r + (1.0 as F64 - f0r) * fv
+    let fg: F64 = f0g + (1.0 as F64 - f0g) * fv
+    let fb: F64 = f0b + (1.0 as F64 - f0b) * fv
+    let sp: F64 = dd * gg / (4.0 as F64 * ndv * ndl + 0.001 as F64) * ndl * shadow
+    let kdr: F64 = (1.0 as F64 - fr)
+    let kdg: F64 = (1.0 as F64 - fg)
+    let kdb: F64 = (1.0 as F64 - fb)
+    let dr: F64 = kdr * ar / PBR_PI * ndl * shadow
+    let dg: F64 = kdg * ag / PBR_PI * ndl * shadow
+    let db: F64 = kdb * ab / PBR_PI * ndl * shadow
+    *(out as *F64) = *(out as *F64) + (dr + fr * sp) * ir
+    *(ptr_add(out, 8) as *F64) = *(ptr_add(out, 8) as *F64) + (dg + fg * sp) * ig
+    *(ptr_add(out, 16) as *F64) = *(ptr_add(out, 16) as *F64) + (db + fb * sp) * ib
+
+# 三点棚拍光 + GGX + 环境软箱反射；out 写线性 RGB
+fn pbr_shade(px: F64, py: F64, pz: F64, nx: F64, ny: F64, nz: F64, ar: F64, ag: F64, ab: F64, metal: F64, rough: F64, emit: F64, ex: F64, ey: F64, ez: F64, smap: Ptr, lb: Ptr, l1x: F64, l1y: F64, l1z: F64, se: F64, out: Ptr) -> Void:
+    let vx: F64 = ex - px
+    let vy: F64 = ey - py
+    let vz: F64 = ez - pz
+    let vl: F64 = hub_sqrt(vx * vx + vy * vy + vz * vz)
+    let ivl: F64 = 1.0 as F64 / pbr_clamp(vl, 0.0001 as F64, 1000.0 as F64)
+    let vvx: F64 = vx * ivl
+    let vvy: F64 = vy * ivl
+    let vvz: F64 = vz * ivl
+    let ndv: F64 = pbr_clamp(nx * vvx + ny * vvy + nz * vvz, 0.001 as F64, 1.0 as F64)
+    let sh: F64 = pbr_shadow_vis(smap, lb, l1x, l1y, l1z, se, px + nx * 0.006 as F64, py + ny * 0.006 as F64, pz + nz * 0.006 as F64, 0.010 as F64, 1)
+    let ao: F64 = pbr_ao(smap, lb, l1x, l1y, l1z, se, px, py, pz, nx, ny, nz)
+    let f0r: F64 = 0.04 as F64 * (1.0 as F64 - metal) + ar * metal
+    let f0g: F64 = 0.04 as F64 * (1.0 as F64 - metal) + ag * metal
+    let f0b: F64 = 0.04 as F64 * (1.0 as F64 - metal) + ab * metal
+    *(out as *F64) = 0.0 as F64
+    *(ptr_add(out, 8) as *F64) = 0.0 as F64
+    *(ptr_add(out, 16) as *F64) = 0.0 as F64
+    # 主光：暖白高亮（产生阴影）
+    pbr_add_light(out, nx, ny, nz, vvx, vvy, vvz, ar, ag, ab, f0r, f0g, f0b, rough,
+        l1x, l1y, l1z, 2.65 as F64, 2.55 as F64, 2.42 as F64, 0.10 as F64 + 0.90 as F64 * sh)
+    # 补光：冷色（来自右前，弱阴影）
+    pbr_add_light(out, nx, ny, nz, vvx, vvy, vvz, ar, ag, ab, f0r, f0g, f0b, rough,
+        0.74 as F64, -0.22 as F64, 0.36 as F64, 0.72 as F64, 0.84 as F64, 1.05 as F64, 0.55 as F64 + 0.45 as F64 * sh)
+    # 轮廓光：从后上方打亮边缘
+    pbr_add_light(out, nx, ny, nz, vvx, vvy, vvz, ar, ag, ab, f0r, f0g, f0b, rough,
+        0.22 as F64, 0.86 as F64, 0.54 as F64, 0.98 as F64, 1.00 as F64, 1.08 as F64, 1.0 as F64)
+    # 半球环境漫反射
+    let hemi: F64 = pbr_clamp(nz * 0.5 as F64 + 0.5 as F64, 0.0 as F64, 1.0 as F64)
+    let dm: F64 = (1.0 as F64 - metal) * ao * 0.72 as F64
+    *(out as *F64) = *(out as *F64) + ar * (0.26 as F64 + 0.48 as F64 * hemi) * dm
+    *(ptr_add(out, 8) as *F64) = *(ptr_add(out, 8) as *F64) + ag * (0.28 as F64 + 0.52 as F64 * hemi) * dm
+    *(ptr_add(out, 16) as *F64) = *(ptr_add(out, 16) as *F64) + ab * (0.32 as F64 + 0.58 as F64 * hemi) * dm
+    # 环境镜面反射（按粗糙度向平均值模糊）
+    let rx: F64 = vvx - 2.0 as F64 * ndv * nx
+    let ry: F64 = vvy - 2.0 as F64 * ndv * ny
+    let rz: F64 = vvz - 2.0 as F64 * ndv * nz
+    let ev: Ptr = ptr_calloc(3, 8 as U64)
+    pbr_env(rx, ry, rz, ev)
+    let blur: F64 = rough * rough * 0.75 as F64
+    let er: F64 = *(ev as *F64) * (1.0 as F64 - blur) + 0.52 as F64 * blur
+    let eg: F64 = *(ptr_add(ev, 8) as *F64) * (1.0 as F64 - blur) + 0.56 as F64 * blur
+    let eb: F64 = *(ptr_add(ev, 16) as *F64) * (1.0 as F64 - blur) + 0.62 as F64 * blur
+    ptr_free(ev)
+    let fres: F64 = pow(1.0 as F64 - ndv, 5.0 as F64)
+    let em: F64 = (1.0 as F64 - rough * 0.55 as F64) * ao
+    *(out as *F64) = *(out as *F64) + (f0r * (1.0 as F64 - fres) + fres) * er * em
+    *(ptr_add(out, 8) as *F64) = *(ptr_add(out, 8) as *F64) + (f0g * (1.0 as F64 - fres) + fres) * eg * em
+    *(ptr_add(out, 16) as *F64) = *(ptr_add(out, 16) as *F64) + (f0b * (1.0 as F64 - fres) + fres) * eb * em
+    # 自发光
+    *(out as *F64) = *(out as *F64) + ar * emit * 1.6 as F64
+    *(ptr_add(out, 8) as *F64) = *(ptr_add(out, 8) as *F64) + ag * emit * 1.6 as F64
+    *(ptr_add(out, 16) as *F64) = *(ptr_add(out, 16) as *F64) + ab * emit * 1.6 as F64
+
+# 背景/地面：工作室渐变背景 + 地面软接触阴影 + 掠射光泽
+fn pbr_background(rdx: F64, rdy: F64, rdz: F64, ex: F64, ey: F64, ez: F64, smap: Ptr, lb: Ptr, l1x: F64, l1y: F64, l1z: F64, se: F64, out: Ptr) -> Void:
+    let t: F64 = pbr_clamp(rdz * 0.5 as F64 + 0.5 as F64, 0.0 as F64, 1.0 as F64)
+    let br: F64 = 0.76 as F64 + 0.16 as F64 * t
+    let bg: F64 = 0.78 as F64 + 0.16 as F64 * t
+    let bb: F64 = 0.81 as F64 + 0.15 as F64 * t
+    when rdz < -0.002 as F64:
+        let tt: F64 = 0.0 as F64 - ez / rdz
+        when tt > 0.0 as F64 && tt < 60.0 as F64:
+            let gx: F64 = ex + rdx * tt
+            let gy: F64 = ey + rdy * tt
+            let rr: F64 = hub_sqrt(gx * gx + gy * gy)
+            let fade: F64 = pbr_clamp(1.0 as F64 - rr / 5.5 as F64, 0.0 as F64, 1.0 as F64)
+            let sh: F64 = pbr_shadow_vis(smap, lb, l1x, l1y, l1z, se, gx, gy, 0.004 as F64, 0.006 as F64, 2)
+            let lit: F64 = (0.35 as F64 + 0.65 as F64 * sh) * (0.62 as F64 + 0.38 as F64 * fade)
+            let fres: F64 = 0.03 as F64 + 0.22 as F64 * pow(1.0 as F64 - pbr_clamp(0.0 as F64 - rdz, 0.0 as F64, 1.0 as F64), 4.0 as F64)
+            *(out as *F64) = (0.66 as F64 * lit) * (1.0 as F64 - fres) + br * fres * 0.55 as F64
+            *(ptr_add(out, 8) as *F64) = (0.68 as F64 * lit) * (1.0 as F64 - fres) + bg * fres * 0.55 as F64
+            *(ptr_add(out, 16) as *F64) = (0.71 as F64 * lit) * (1.0 as F64 - fres) + bb * fres * 0.55 as F64
+            return
+    *(out as *F64) = br
+    *(ptr_add(out, 8) as *F64) = bg
+    *(ptr_add(out, 16) as *F64) = bb
+
+# 将各材质项三角化并归一化到 Z-up 的工作台空间（底面 z=0，最大尺寸 1.8）
+fn pbr_build_tris(items: HubSlice, tris: HubSlice) -> Void:
+    let ni: I32 = slice_len(items)
+    let minx: F64 = 100000000000000000000.0 as F64
+    let miny: F64 = minx
+    let minz: F64 = minx
+    let maxx: F64 = 0.0 as F64 - minx
+    let maxy: F64 = maxx
+    let maxz: F64 = maxx
+    let bb: Ptr = ptr_calloc(6, 8 as U64)
+    let i: I32 = 0
+    loop:
+        when i >= ni:
+            break
+        let it: Ptr = slice_get(items, i)
+        let m: Ptr = *(it as *Ptr)
+        when m != 0 as Ptr:
+            hub_mesh_bounds_f64(m, bb)
+            when *(bb as *F64) < minx:
+                minx = *(bb as *F64)
+            when *(ptr_add(bb, 8) as *F64) < miny:
+                miny = *(ptr_add(bb, 8) as *F64)
+            when *(ptr_add(bb, 16) as *F64) < minz:
+                minz = *(ptr_add(bb, 16) as *F64)
+            when *(ptr_add(bb, 24) as *F64) > maxx:
+                maxx = *(ptr_add(bb, 24) as *F64)
+            when *(ptr_add(bb, 32) as *F64) > maxy:
+                maxy = *(ptr_add(bb, 32) as *F64)
+            when *(ptr_add(bb, 40) as *F64) > maxz:
+                maxz = *(ptr_add(bb, 40) as *F64)
+        i = i + 1
+    ptr_free(bb)
+    when maxx < minx:
+        return
+    let ext: F64 = maxx - minx
+    when maxy - miny > ext:
+        ext = maxy - miny
+    when maxz - minz > ext:
+        ext = maxz - minz
+    when ext < 0.000001 as F64:
+        ext = 1.0 as F64
+    let sc: F64 = 1.8 as F64 / ext
+    let cx: F64 = (minx + maxx) * 0.5 as F64
+    let cy: F64 = (miny + maxy) * 0.5 as F64
+    let vb: Ptr = ptr_calloc(3, 4 as U64)
+    let tb: Ptr = ptr_calloc(3, 4 as U64)
+    let rec: Ptr = ptr_calloc(1 as U64, PBR_TRI as U64)
+    i = 0
+    loop:
+        when i >= ni:
+            break
+        let it2: Ptr = slice_get(items, i)
+        let m2: Ptr = *(it2 as *Ptr)
+        when m2 != 0 as Ptr:
+            let col: U32 = ptr_read_u32(ptr_add(it2, 8))
+            let ar: F64 = pbr_srgb2lin(((col >> 16) & 255) as F64 / 255.0 as F64)
+            let ag: F64 = pbr_srgb2lin(((col >> 8) & 255) as F64 / 255.0 as F64)
+            let ab: F64 = pbr_srgb2lin((col & 255) as F64 / 255.0 as F64)
+            let metal: F64 = *(ptr_add(it2, 12) as *F32) as F64
+            let rough: F64 = pbr_clamp(*(ptr_add(it2, 16) as *F32) as F64, 0.05 as F64, 1.0 as F64)
+            let emit: F64 = *(ptr_add(it2, 20) as *F32) as F64
+            let nt: I32 = hub_mesh_tri_count(m2)
+            let ti: I32 = 0
+            loop:
+                when ti >= nt:
+                    break
+                hub_mesh_tri(m2, ti, tb)
+                let k: I32 = 0
+                loop:
+                    when k >= 3:
+                        break
+                    let vi: I32 = ptr_read_u32(ptr_add(tb, k * 4)) as I32
+                    hub_mesh_vertex(m2, vi, vb)
+                    let vp: Ptr = ptr_add(rec, k * PBR_VTX)
+                    *(vp as *F64) = (hub_ptr_read_f32(vb) as F64 - cx) * sc
+                    *(ptr_add(vp, 8) as *F64) = (hub_ptr_read_f32(ptr_add(vb, 4)) as F64 - cy) * sc
+                    *(ptr_add(vp, 16) as *F64) = (hub_ptr_read_f32(ptr_add(vb, 8)) as F64 - minz) * sc
+                    k = k + 1
+                let p0: Ptr = rec
+                let p1: Ptr = ptr_add(rec, PBR_VTX)
+                let p2: Ptr = ptr_add(rec, PBR_VTX * 2)
+                let e1x: F64 = *(p1 as *F64) - *(p0 as *F64)
+                let e1y: F64 = *(ptr_add(p1, 8) as *F64) - *(ptr_add(p0, 8) as *F64)
+                let e1z: F64 = *(ptr_add(p1, 16) as *F64) - *(ptr_add(p0, 16) as *F64)
+                let e2x: F64 = *(p2 as *F64) - *(p0 as *F64)
+                let e2y: F64 = *(ptr_add(p2, 8) as *F64) - *(ptr_add(p0, 8) as *F64)
+                let e2z: F64 = *(ptr_add(p2, 16) as *F64) - *(ptr_add(p0, 16) as *F64)
+                let fnx: F64 = e1y * e2z - e1z * e2y
+                let fny: F64 = e1z * e2x - e1x * e2z
+                let fnz: F64 = e1x * e2y - e1y * e2x
+                let fl: F64 = hub_sqrt(fnx * fnx + fny * fny + fnz * fnz)
+                let ifl: F64 = 1.0 as F64 / pbr_clamp(fl, 0.000000001 as F64, 1000000000.0 as F64)
+                *(ptr_add(rec, 144) as *F64) = fnx * ifl
+                *(ptr_add(rec, 152) as *F64) = fny * ifl
+                *(ptr_add(rec, 160) as *F64) = fnz * ifl
+                *(ptr_add(rec, 168) as *F64) = ar
+                *(ptr_add(rec, 176) as *F64) = ag
+                *(ptr_add(rec, 184) as *F64) = ab
+                *(ptr_add(rec, 192) as *F32) = metal as F32
+                *(ptr_add(rec, 196) as *F32) = rough as F32
+                *(ptr_add(rec, 200) as *F32) = emit as F32
+                ptr_write_u32(ptr_add(rec, 204), col)
+                slice_push(tris, rec)
+                ti = ti + 1
+        i = i + 1
+    ptr_free(rec)
+    ptr_free(vb)
+    ptr_free(tb)
+
+# 按量化位置聚合面法线，>44° 的折角保持硬边，其余平滑插值
+fn pbr_smooth_normals(tris: HubSlice) -> Void:
+    let ht: Ptr = ptr_calloc(PBR_HSIZE as U64, PBR_ENT as U64)
+    when ht == 0 as Ptr:
+        return
+    let n: I32 = slice_len(tris)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let t: Ptr = slice_get(tris, i)
+        let fx: F64 = *(ptr_add(t, 144) as *F64)
+        let fy: F64 = *(ptr_add(t, 152) as *F64)
+        let fz: F64 = *(ptr_add(t, 160) as *F64)
+        let k: I32 = 0
+        loop:
+            when k >= 3:
+                break
+            let vp: Ptr = ptr_add(t, k * PBR_VTX)
+            let qx: I32 = pbr_q(*(vp as *F64))
+            let qy: I32 = pbr_q(*(ptr_add(vp, 8) as *F64))
+            let qz: I32 = pbr_q(*(ptr_add(vp, 16) as *F64))
+            let h: I32 = pbr_hash(qx, qy, qz)
+            let s: I32 = 0
+            loop:
+                when s >= PBR_HSIZE:
+                    break
+                let ep: Ptr = ptr_add(ht, ((h + s) & (PBR_HSIZE - 1)) * PBR_ENT)
+                when ptr_read_i32(ep) == 0:
+                    ptr_write_i32(ep, 1 as I32)
+                    ptr_write_i32(ptr_add(ep, 4), qx)
+                    ptr_write_i32(ptr_add(ep, 8), qy)
+                    ptr_write_i32(ptr_add(ep, 12), qz)
+                    *(ptr_add(ep, 16) as *F64) = fx
+                    *(ptr_add(ep, 24) as *F64) = fy
+                    *(ptr_add(ep, 32) as *F64) = fz
+                    break
+                when ptr_read_i32(ptr_add(ep, 4)) == qx && ptr_read_i32(ptr_add(ep, 8)) == qy && ptr_read_i32(ptr_add(ep, 12)) == qz:
+                    *(ptr_add(ep, 16) as *F64) = *(ptr_add(ep, 16) as *F64) + fx
+                    *(ptr_add(ep, 24) as *F64) = *(ptr_add(ep, 24) as *F64) + fy
+                    *(ptr_add(ep, 32) as *F64) = *(ptr_add(ep, 32) as *F64) + fz
+                    break
+                s = s + 1
+            k = k + 1
+        i = i + 1
+    i = 0
+    loop:
+        when i >= n:
+            break
+        let t2: Ptr = slice_get(tris, i)
+        let fx2: F64 = *(ptr_add(t2, 144) as *F64)
+        let fy2: F64 = *(ptr_add(t2, 152) as *F64)
+        let fz2: F64 = *(ptr_add(t2, 160) as *F64)
+        let k2: I32 = 0
+        loop:
+            when k2 >= 3:
+                break
+            let vp2: Ptr = ptr_add(t2, k2 * PBR_VTX)
+            let qx2: I32 = pbr_q(*(vp2 as *F64))
+            let qy2: I32 = pbr_q(*(ptr_add(vp2, 8) as *F64))
+            let qz2: I32 = pbr_q(*(ptr_add(vp2, 16) as *F64))
+            let h2: I32 = pbr_hash(qx2, qy2, qz2)
+            let vx: F64 = fx2
+            let vy: F64 = fy2
+            let vz: F64 = fz2
+            let s2: I32 = 0
+            loop:
+                when s2 >= PBR_HSIZE:
+                    break
+                let ep2: Ptr = ptr_add(ht, ((h2 + s2) & (PBR_HSIZE - 1)) * PBR_ENT)
+                when ptr_read_i32(ep2) == 0:
+                    break
+                when ptr_read_i32(ptr_add(ep2, 4)) == qx2 && ptr_read_i32(ptr_add(ep2, 8)) == qy2 && ptr_read_i32(ptr_add(ep2, 12)) == qz2:
+                    let ax: F64 = *(ptr_add(ep2, 16) as *F64)
+                    let ay: F64 = *(ptr_add(ep2, 24) as *F64)
+                    let az: F64 = *(ptr_add(ep2, 32) as *F64)
+                    let al: F64 = hub_sqrt(ax * ax + ay * ay + az * az)
+                    when al > 0.000001 as F64:
+                        let nal: F64 = (ax * fx2 + ay * fy2 + az * fz2) / al
+                        when nal > 0.84 as F64:
+                            vx = ax / al
+                            vy = ay / al
+                            vz = az / al
+                    break
+                s2 = s2 + 1
+            *(ptr_add(vp2, 24) as *F64) = vx
+            *(ptr_add(vp2, 32) as *F64) = vy
+            *(ptr_add(vp2, 40) as *F64) = vz
+            k2 = k2 + 1
+        i = i + 1
+    ptr_free(ht)
+
+# 主 PBR 场景渲染：items 为 24 字节材质项切片，返回 PNG 字节切片
+fn hub_step_render_pbr_items(items: HubSlice, w: I32, h: I32, yaw: F64, pitch: F64, zoom: F64) -> HubSlice:
+    let empty: HubSlice = slice_create(1 as U8, 0)
+    when w <= 0 || h <= 0 || slice_len(items) <= 0:
+        return empty
+    let ww: I32 = w
+    let hh: I32 = h
+    when ww > 1024:
+        ww = 1024
+    when hh > 1024:
+        hh = 1024
+    let tris: HubSlice = slice_create(PBR_TRI as U8, 64)
+    pbr_build_tris(items, tris)
+    let nt: I32 = slice_len(tris)
+    when nt == 0:
+        slice_free(tris)
+        return empty
+    pbr_smooth_normals(tris)
+    let ss: I32 = 2
+    when ww * hh > 640000:
+        ss = 1
+    let W: I32 = ww * ss
+    let H: I32 = hh * ss
+    let zbuf: Ptr = ptr_calloc((W * H) as U64, 8 as U64)   # 存 1/view_z，越大越近
+    let cbuf: Ptr = ptr_calloc((W * H * 3) as U64, 8 as U64) # 线性 HDR RGB
+    when zbuf == 0 as Ptr || cbuf == 0 as Ptr:
+        when zbuf != 0 as Ptr:
+            ptr_free(zbuf)
+        when cbuf != 0 as Ptr:
+            ptr_free(cbuf)
+        slice_free(tris)
+        return empty
+    # 三点光（Z-up）：主光来自左前上方，阴影投向右后地面
+    let l1: Ptr = ptr_calloc(3, 8 as U64)
+    pbr_norm3(-0.48 as F64, -0.56 as F64, 0.72 as F64, l1)
+    let l1x: F64 = *(l1 as *F64)
+    let l1y: F64 = *(ptr_add(l1, 8) as *F64)
+    let l1z: F64 = *(ptr_add(l1, 16) as *F64)
+    let se: F64 = 1.75 as F64
+    let smap: Ptr = ptr_calloc((PBR_SHADOW * PBR_SHADOW) as U64, 8 as U64)
+    let lb: Ptr = ptr_calloc(6, 8 as U64)
+    pbr_light_basis(l1x, l1y, l1z, lb)
+    let i: I32 = 0
+    loop:
+        when i >= PBR_SHADOW * PBR_SHADOW:
+            break
+        *(ptr_add(smap, i * 8) as *F64) = 1000000000.0 as F64
+        i = i + 1
+    pbr_shadow_build(tris, smap, l1x, l1y, l1z, se)
+    # 相机（Z-up 轨道）：pitch 夹到 (-1.45, 1.45)
+    let cp: F64 = pbr_clamp(pitch, -1.45 as F64, 1.45 as F64)
+    let cy: F64 = hub_cos(cp)
+    let sy: F64 = hub_sin(cp)
+    # 场景最大高度 1.8，中心略偏上让地面入画
+    let tx: F64 = 0.0 as F64
+    let ty: F64 = 0.0 as F64
+    let tz: F64 = 0.62 as F64
+    let zf: F64 = pbr_clamp(zoom, 0.45 as F64, 4.0 as F64)
+    let dist: F64 = 3.55 as F64 * zf
+    let ex: F64 = tx + dist * cy * hub_sin(yaw)
+    let ey: F64 = ty - dist * cy * hub_cos(yaw)
+    let ez: F64 = tz + dist * sy
+    let fwd: Ptr = ptr_calloc(3, 8 as U64)
+    let rgt: Ptr = ptr_calloc(3, 8 as U64)
+    let upv: Ptr = ptr_calloc(3, 8 as U64)
+    pbr_norm3(tx - ex, ty - ey, tz - ez, fwd)
+    # right = normalize(fwd × (0,0,1)) = (fwd.y, -fwd.x, 0)
+    pbr_norm3(*(ptr_add(fwd, 8) as *F64), 0.0 as F64 - *(fwd as *F64), 0.0 as F64, rgt)
+    pbr_norm3(
+        *(ptr_add(rgt, 8) as *F64) * *(ptr_add(fwd, 16) as *F64) - *(ptr_add(rgt, 16) as *F64) * *(ptr_add(fwd, 8) as *F64),
+        *(ptr_add(rgt, 16) as *F64) * *(fwd as *F64) - *(rgt as *F64) * *(ptr_add(fwd, 16) as *F64),
+        *(rgt as *F64) * *(ptr_add(fwd, 8) as *F64) - *(ptr_add(rgt, 8) as *F64) * *(fwd as *F64), upv)
+    let fx: F64 = *(fwd as *F64)
+    let fy: F64 = *(ptr_add(fwd, 8) as *F64)
+    let fz: F64 = *(ptr_add(fwd, 16) as *F64)
+    let rx: F64 = *(rgt as *F64)
+    let ry: F64 = *(ptr_add(rgt, 8) as *F64)
+    let rz: F64 = *(ptr_add(rgt, 16) as *F64)
+    let ux: F64 = *(upv as *F64)
+    let uy: F64 = *(ptr_add(upv, 8) as *F64)
+    let uz: F64 = *(ptr_add(upv, 16) as *F64)
+    let tanh: F64 = 0.40 as F64     # FOV ~43.6°
+    let aspect: F64 = W as F64 / H as F64
+    let invw: F64 = 1.0 as F64 / W as F64
+    let invh: F64 = 1.0 as F64 / H as F64
+    # 逐三角光栅化到 Z-buffer
+    let sx: Ptr = ptr_calloc(3, 8 as U64)
+    let sy2: Ptr = ptr_calloc(3, 8 as U64)
+    let iz: Ptr = ptr_calloc(3, 8 as U64)
+    i = 0
+    loop:
+        when i >= nt:
+            break
+        let tr: Ptr = slice_get(tris, i)
+        let ok: I32 = 1
+        let k: I32 = 0
+        loop:
+            when k >= 3:
+                break
+            let vp: Ptr = ptr_add(tr, k * PBR_VTX)
+            let dx: F64 = *(vp as *F64) - ex
+            let dy: F64 = *(ptr_add(vp, 8) as *F64) - ey
+            let dz: F64 = *(ptr_add(vp, 16) as *F64) - ez
+            let vz2: F64 = dx * fx + dy * fy + dz * fz
+            when vz2 <= 0.05 as F64:
+                ok = 0
+                break
+            let ivz: F64 = 1.0 as F64 / vz2
+            let cx2: F64 = (dx * rx + dy * ry + dz * rz) * ivz / (tanh * aspect)
+            let cy2: F64 = (dx * ux + dy * uy + dz * uz) * ivz / tanh
+            *(ptr_add(sx, k * 8) as *F64) = (cx2 * 0.5 as F64 + 0.5 as F64) * W as F64
+            *(ptr_add(sy2, k * 8) as *F64) = (0.5 as F64 - cy2 * 0.5 as F64) * H as F64
+            *(ptr_add(iz, k * 8) as *F64) = ivz
+            k = k + 1
+        when ok == 1:
+            let x0: F64 = *(sx as *F64)
+            let y0: F64 = *(sy2 as *F64)
+            let x1: F64 = *(ptr_add(sx, 8) as *F64)
+            let y1: F64 = *(ptr_add(sy2, 8) as *F64)
+            let x2: F64 = *(ptr_add(sx, 16) as *F64)
+            let y2: F64 = *(ptr_add(sy2, 16) as *F64)
+            let area: F64 = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0)
+            when pbr_clamp(area, -1000000000.0 as F64, 1000000000.0 as F64) != 0.0 as F64:
+                let ax0: F64 = x0
+                let ay0: F64 = y0
+                let ax1: F64 = x1
+                let ay1: F64 = y1
+                let ax2: F64 = x2
+                let ay2: F64 = y2
+                let i0: F64 = *(iz as *F64)
+                let i1: F64 = *(ptr_add(iz, 8) as *F64)
+                let i2: F64 = *(ptr_add(iz, 16) as *F64)
+                let a: F64 = area
+                let v0p: Ptr = tr
+                let v1p: Ptr = ptr_add(tr, PBR_VTX)
+                let v2p: Ptr = ptr_add(tr, PBR_VTX * 2)
+                when a < 0.0 as F64:
+                    a = 0.0 as F64 - a
+                    ax1 = x2
+                    ay1 = y2
+                    ax2 = x1
+                    ay2 = y1
+                    i1 = i2
+                    i2 = *(ptr_add(iz, 8) as *F64)
+                    let tmpv: Ptr = v1p
+                    v1p = v2p
+                    v2p = tmpv
+                let minx2: I32 = pbr_clamp(ax0, 0.0 as F64, W as F64 - 1.0 as F64) as I32
+                let maxx2: I32 = pbr_clamp(ax0, 0.0 as F64, W as F64 - 1.0 as F64) as I32
+                let t1: I32 = pbr_clamp(ax1, 0.0 as F64, W as F64 - 1.0 as F64) as I32
+                let t2: I32 = pbr_clamp(ax2, 0.0 as F64, W as F64 - 1.0 as F64) as I32
+                when t1 < minx2:
+                    minx2 = t1
+                when t2 < minx2:
+                    minx2 = t2
+                when t1 > maxx2:
+                    maxx2 = t1
+                when t2 > maxx2:
+                    maxx2 = t2
+                let miny3: I32 = pbr_clamp(ay0, 0.0 as F64, H as F64 - 1.0 as F64) as I32
+                let maxy3: I32 = miny3
+                let u1: I32 = pbr_clamp(ay1, 0.0 as F64, H as F64 - 1.0 as F64) as I32
+                let u2: I32 = pbr_clamp(ay2, 0.0 as F64, H as F64 - 1.0 as F64) as I32
+                when u1 < miny3:
+                    miny3 = u1
+                when u2 < miny3:
+                    miny3 = u2
+                when u1 > maxy3:
+                    maxy3 = u1
+                when u2 > maxy3:
+                    maxy3 = u2
+                let inva: F64 = 1.0 as F64 / a
+                let ar: F64 = *(ptr_add(tr, 168) as *F64)
+                let ag: F64 = *(ptr_add(tr, 176) as *F64)
+                let ab: F64 = *(ptr_add(tr, 184) as *F64)
+                let metal: F64 = *(ptr_add(tr, 192) as *F32) as F64
+                let rough: F64 = *(ptr_add(tr, 196) as *F32) as F64
+                let emit: F64 = *(ptr_add(tr, 200) as *F32) as F64
+                let yy: I32 = miny3
+                loop:
+                    when yy > maxy3:
+                        break
+                    let pyc: F64 = yy as F64 + 0.5 as F64
+                    let xx: I32 = minx2
+                    loop:
+                        when xx > maxx2:
+                            break
+                        let pxc: F64 = xx as F64 + 0.5 as F64
+                        let b0: F64 = ((ax1 - pxc) * (ay2 - pyc) - (ay1 - pyc) * (ax2 - pxc)) * inva
+                        let b1: F64 = ((ax2 - pxc) * (ay0 - pyc) - (ay2 - pyc) * (ax0 - pxc)) * inva
+                        let b2: F64 = 1.0 as F64 - b0 - b1
+                        when b0 >= 0.0 as F64 && b1 >= 0.0 as F64 && b2 >= 0.0 as F64:
+                            let w0: F64 = b0 * i0
+                            let w1: F64 = b1 * i1
+                            let w2: F64 = b2 * i2
+                            let invz: F64 = w0 + w1 + w2
+                            let pix: I32 = yy * W + xx
+                            when invz > *(ptr_add(zbuf, pix * 8) as *F64):
+                                *(ptr_add(zbuf, pix * 8) as *F64) = invz
+                                let iv: F64 = 1.0 as F64 / invz
+                                let w0n: F64 = w0 * iv
+                                let w1n: F64 = w1 * iv
+                                let w2n: F64 = w2 * iv
+                                let px2: F64 = w0n * *(v0p as *F64) + w1n * *(v1p as *F64) + w2n * *(v2p as *F64)
+                                let py2: F64 = w0n * *(ptr_add(v0p, 8) as *F64) + w1n * *(ptr_add(v1p, 8) as *F64) + w2n * *(ptr_add(v2p, 8) as *F64)
+                                let pz2: F64 = w0n * *(ptr_add(v0p, 16) as *F64) + w1n * *(ptr_add(v1p, 16) as *F64) + w2n * *(ptr_add(v2p, 16) as *F64)
+                                let nx2: F64 = w0n * *(ptr_add(v0p, 24) as *F64) + w1n * *(ptr_add(v1p, 24) as *F64) + w2n * *(ptr_add(v2p, 24) as *F64)
+                                let ny2: F64 = w0n * *(ptr_add(v0p, 32) as *F64) + w1n * *(ptr_add(v1p, 32) as *F64) + w2n * *(ptr_add(v2p, 32) as *F64)
+                                let nz2: F64 = w0n * *(ptr_add(v0p, 40) as *F64) + w1n * *(ptr_add(v1p, 40) as *F64) + w2n * *(ptr_add(v2p, 40) as *F64)
+                                let nl: F64 = hub_sqrt(nx2 * nx2 + ny2 * ny2 + nz2 * nz2)
+                                let inl: F64 = 1.0 as F64 / pbr_clamp(nl, 0.000001 as F64, 1000000.0 as F64)
+                                nx2 = nx2 * inl
+                                ny2 = ny2 * inl
+                                nz2 = nz2 * inl
+                                when nx2 * (ex - px2) + ny2 * (ey - py2) + nz2 * (ez - pz2) < 0.0 as F64:
+                                    nx2 = 0.0 as F64 - nx2
+                                    ny2 = 0.0 as F64 - ny2
+                                    nz2 = 0.0 as F64 - nz2
+                                let co: Ptr = ptr_calloc(3, 8 as U64)
+                                pbr_shade(px2, py2, pz2, nx2, ny2, nz2, ar, ag, ab, metal, rough, emit,
+                                    ex, ey, ez, smap, lb, l1x, l1y, l1z, se, co)
+                                let cb: I32 = pix * 3
+                                *(ptr_add(cbuf, cb * 8) as *F64) = *(co as *F64)
+                                *(ptr_add(cbuf, (cb + 1) * 8) as *F64) = *(ptr_add(co, 8) as *F64)
+                                *(ptr_add(cbuf, (cb + 2) * 8) as *F64) = *(ptr_add(co, 16) as *F64)
+                                ptr_free(co)
+                        xx = xx + 1
+                    yy = yy + 1
+        i = i + 1
+    # 背景 / 地面像素
+    let bg: Ptr = ptr_calloc(3, 8 as U64)
+    let y: I32 = 0
+    loop:
+        when y >= H:
+            break
+        let ndc_y: F64 = 1.0 as F64 - (y as F64 + 0.5 as F64) * 2.0 as F64 * invh
+        let x: I32 = 0
+        loop:
+            when x >= W:
+                break
+            let pix2: I32 = y * W + x
+            when *(ptr_add(zbuf, pix2 * 8) as *F64) <= 0.0 as F64:
+                let ndc_x: F64 = (x as F64 + 0.5 as F64) * 2.0 as F64 * invw - 1.0 as F64
+                let dvx: F64 = fx + rx * (ndc_x * tanh * aspect) + ux * (ndc_y * tanh)
+                let dvy: F64 = fy + ry * (ndc_x * tanh * aspect) + uy * (ndc_y * tanh)
+                let dvz: F64 = fz + rz * (ndc_x * tanh * aspect) + uz * (ndc_y * tanh)
+                pbr_background(dvx, dvy, dvz, ex, ey, ez, smap, lb, l1x, l1y, l1z, se, bg)
+                let cb2: I32 = pix2 * 3
+                *(ptr_add(cbuf, cb2 * 8) as *F64) = *(bg as *F64)
+                *(ptr_add(cbuf, (cb2 + 1) * 8) as *F64) = *(ptr_add(bg, 8) as *F64)
+                *(ptr_add(cbuf, (cb2 + 2) * 8) as *F64) = *(ptr_add(bg, 16) as *F64)
+            x = x + 1
+        y = y + 1
+    # 超采样降采样 + ACES 色调映射 + sRGB gamma
+    let img: HubImage = hub_image_create(ww as U32, hh as U32, 3 as U8, 8 as U8, HUB_IMG_FMT_RGB as U8)
+    when img.width == 0 as U32:
+        ptr_free(bg)
+        ptr_free(zbuf)
+        ptr_free(cbuf)
+        ptr_free(smap)
+        ptr_free(lb)
+        ptr_free(l1)
+        ptr_free(sx)
+        ptr_free(sy2)
+        ptr_free(iz)
+        ptr_free(fwd)
+        ptr_free(rgt)
+        ptr_free(upv)
+        slice_free(tris)
+        return empty
+    let invn: F64 = 1.0 as F64 / (ss * ss) as F64
+    let oy: I32 = 0
+    loop:
+        when oy >= hh:
+            break
+        let ox: I32 = 0
+        loop:
+            when ox >= ww:
+                break
+            let rr: F64 = 0.0 as F64
+            let gg: F64 = 0.0 as F64
+            let bb2: F64 = 0.0 as F64
+            let dy2: I32 = 0
+            loop:
+                when dy2 >= ss:
+                    break
+                let dx2: I32 = 0
+                loop:
+                    when dx2 >= ss:
+                        break
+                    let p: I32 = ((oy * ss + dy2) * W + (ox * ss + dx2)) * 3
+                    rr = rr + *(ptr_add(cbuf, p * 8) as *F64)
+                    gg = gg + *(ptr_add(cbuf, (p + 1) * 8) as *F64)
+                    bb2 = bb2 + *(ptr_add(cbuf, (p + 2) * 8) as *F64)
+                    dx2 = dx2 + 1
+                dy2 = dy2 + 1
+            let px3: Ptr = hub_image_pixel(img, ox as U32, oy as U32)
+            hub_ptr_write_u8(px3, (pow(pbr_aces(rr * invn), 0.45454545454545453 as F64) * 255.0 as F64 + 0.5 as F64) as U8)
+            hub_ptr_write_u8(ptr_add(px3, 1), (pow(pbr_aces(gg * invn), 0.45454545454545453 as F64) * 255.0 as F64 + 0.5 as F64) as U8)
+            hub_ptr_write_u8(ptr_add(px3, 2), (pow(pbr_aces(bb2 * invn), 0.45454545454545453 as F64) * 255.0 as F64 + 0.5 as F64) as U8)
+            ox = ox + 1
+        oy = oy + 1
+    let png: HubSlice = png_encode(img)
+    hub_image_free(img)
+    ptr_free(bg)
+    ptr_free(zbuf)
+    ptr_free(cbuf)
+    ptr_free(smap)
+    ptr_free(lb)
+    ptr_free(l1)
+    ptr_free(sx)
+    ptr_free(sy2)
+    ptr_free(iz)
+    ptr_free(fwd)
+    ptr_free(rgt)
+    ptr_free(upv)
+    slice_free(tris)
+    return png

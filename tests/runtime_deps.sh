@@ -20,8 +20,10 @@ if [ ! -f "$BASE" ] || [ ! -f "$SRC" ]; then
   exit 1
 fi
 
-cur=$(grep '^extern fn' "$SRC" | sed -E 's/^extern fn ([A-Za-z0-9_]+).*/\1/' | sort)
-base=$(sort "$BASE")
+# 去 CR：Windows 检出（core.autocrlf=true）下基线文件可能是 CRLF，而 runtime.bs 带
+# eol=lf 属性——不对齐换行时 comm 会把 223 条全部当成「新增」，门禁在 Windows 恒红。
+cur=$(grep '^extern fn' "$SRC" | sed -E 's/^extern fn ([A-Za-z0-9_]+).*/\1/' | tr -d '\r' | sort)
+base=$(tr -d '\r' < "$BASE" | sort)
 new=$(comm -13 <(printf '%s\n' "$base") <(printf '%s\n' "$cur"))
 gone=$(comm -23 <(printf '%s\n' "$base") <(printf '%s\n' "$cur"))
 
@@ -54,7 +56,8 @@ fi
 # 两条合起来才是「运行时最小化」；任何一侧漂移都会在这里判红。
 cand_miss=""
 if [ -f tests/tools/runtime_audit.py ] && [ -f docs/RUNTIME_DEPS.md ]; then
-  cands=$(python3 tests/tools/runtime_audit.py --names 2>/dev/null || true)
+  # Windows 的 python stdout 是 CRLF，不剔 \r 会把候选名当成「`hub_cos\r`」去对表 → 全判缺失
+  cands=$(python3 tests/tools/runtime_audit.py --names 2>/dev/null | tr -d '\r' || true)
   n_cand=$(printf '%s\n' "$cands" | grep -c . || true)
   for n in $cands; do
     if ! grep -q "\`$n\`" docs/RUNTIME_DEPS.md; then

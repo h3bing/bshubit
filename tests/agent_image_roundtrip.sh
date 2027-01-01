@@ -104,13 +104,15 @@ esac
 echo "工作区: $WSABS"
 
 KEY="sk-gate-secret-do-not-leak"
+# Windows 上 bshost 冷编译该驱动（含 import 闭包）比 Linux 慢得多，60 秒会把
+# 正常驱动掐成 124（实测 >60s）；放宽到 180（门自身上限也随之放宽）。
 env BSH_IMAGE_GATE_WS="$WSABS" \
     BSAGENT_IMAGE_HOST="127.0.0.1" \
     BSAGENT_IMAGE_PORT="$PORT" \
     BSAGENT_IMAGE_TLS="0" \
     BSAGENT_IMAGE_MODEL="mock-image-1" \
     BSAGENT_IMAGE_KEY="$KEY" \
-    timeout 60 bin/bshost tests/fixtures/agent_image_driver.bs --run --quiet > "$GOT" 2>&1
+    timeout 180 bin/bshost tests/fixtures/agent_image_driver.bs --run --quiet > "$GOT" 2>&1
 RC=$?
 kill "$SRV" 2>/dev/null; wait "$SRV" 2>/dev/null
 

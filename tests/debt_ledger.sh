@@ -76,84 +76,88 @@ total=$prev
 # UTC 时区下本地日即 UTC 日，Linux CI 行为不变。
 today=$(date +%Y-%m-%d)
 
-# ---- 逐条校验 ①②④ ------------------------------------------------
-for n in "${NUMS[@]}"; do
-    # 取该小节正文：从 '## D-NN' 到下一个 '## ' 之前
-    body=$(awk -v pat="^## D-$n( |\$)" '
-        $0 ~ pat { f = 1; next }
-        f && /^## / { exit }
-        f { print }
-    ' "$LEDGER")
-
-    # ① 四行齐全
-    for k in 登记 严重度 现状 消账; do
-        if ! printf '%s\n' "$body" | grep -qE "^- $k: .+"; then
-            err "D-$n 缺 '- $k: …' 一行（四行缺一，这条欠账就不可执行）"
-        fi
-    done
-
-    # ④ 登记日期合法且不晚于今天
-    # ★ 取值用「冒号后整段」而不是 `\([0-9-]*\)`：后者对 `2027/01/01` 或中文会匹配**空串**，
-    #   于是 `[ -n "$d" ]` 为假 ⇒ 整段校验被**静默跳过**。本门禁第一版就栽在这里：
-    #   注入「登记: 2027-01-01」时它红，注入「登记: 明年」时它绿 —— 而后者才是更该抓的形状。
-    #   同一族见 §297「静默通过比报错更危险」、§118「字段被读才对一半」。
-    d=$(printf '%s\n' "$body" | sed -n 's/^- 登记: *//p' | head -1 | sed 's/[[:space:]]*$//')
-    if [ -n "$d" ]; then
-        if ! printf '%s' "$d" | grep -qE '^[0-9]{4}-[0-9]{2}-[0-9]{2}$'; then
-            err "D-$n 的登记日期 '$d' 不是 YYYY-MM-DD"
-        elif [ "$d" \> "$today" ]; then
-            err "D-$n 的登记日期 $d 晚于今天 $today —— 未来日期不是登记，是占位"
-        fi
-    fi
-
-    # ① 严重度取值
-    # ★ 同上：`\([A-Za-z0-9]*\)` 对「高」匹配空串 ⇒ 被当成「缺行」而放过。
-    #   现在取整段再判，`高` / `P9` / `p1` 一律红。
-    sev=$(printf '%s\n' "$body" | sed -n 's/^- 严重度: *//p' | head -1 | sed 's/[[:space:]]*$//')
-    if [ -n "$sev" ]; then
-        case "$sev" in
-            P0|P1|P2|P3) ;;
-            *) err "D-$n 的严重度 '$sev' 不在 P0/P1/P2/P3 里" ;;
-        esac
-    fi
-
-    # ② 消账必须含可执行标记
-    # ★2026-11-23 由「只读第一行」改为**读整段**（bug.md §405）：
-    #   `sed | head -1` 是 §118「字段被读才对一半」的又一格 ——
-    #   D-11 的消账写了三行，第一行含 `bash tests/run.sh` ⇒ 判据绿；
-    #   而**把命令挪到第二行**（首行写「判据见下」）它就照样绿 ——
-    #   判据读的是「第一行有没有命令」，不是「这条欠账有没有消账路径」。
-    #   现在取整段（`- 消账:` 起、续行一并收），再判可执行标记。
-    #   ★续行也收：本仓的消账本来就写得多行（D-11 三行、D-02 三行），
-    #     只读首行等于把作者逼回单行，那是**判据在改文风**，不是判据。
-    fix=$(printf '%s\n' "$body" | awk '
-        /^- 消账: / { f = 1; sub(/^- 消账: */, ""); print; next }
-        f && /^- / { exit }
-        f && /^  / { print; next }   /* 缩进续行 = 同一条的延续 */
-        f { exit }                  /* 顶格正文 = 消账结束，不收 */
-    ' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | grep -v '^$' | tr '\n' ' ')
-    if [ -n "$fix" ]; then
-        if ! printf '%s' "$fix" | grep -qE '`[^`]+`|tests/[A-Za-z0-9_./-]+|make [a-z]+'; then
-            err "D-$n 的消账是空话（没有反引号命令 / tests/ 路径 / make 目标）—— 「以后注意」不是消账路径"
-        fi
-    fi
-done
-
 # ---- ④ 下界：不早于本文件的 git 首次提交 ----------------------------
 # ★ 只在 git 可用且本文件已入库时判；未入库（新加、还没 commit）时跳过并说明，
 #   不静默通过 —— 说清楚「这一半今天没验」比假装验过好（§77.2）。
 first=$(git log --diff-filter=A --format=%ad --date=short -- "$LEDGER" 2>/dev/null | tail -1)
+
+# ---- 逐条校验 ①②④（单次 awk 扫全文）-------------------------------
+# 原先每条调 7+ 个 awk/sed/grep，69 条就是 ~700 次进程创建；Windows 上每次
+# ~0.08–0.1 秒 ⇒ 单跑就要 60–90 秒，all_gates 的 60 秒上限直接误杀。判据一字未改：
+# 四行齐全 / 登记日期与严重度取值 / 消账含可执行标记 / 日期上界与下界。
+awk_out=$(awk -v today="$today" -v first="$first" '
+function trim(s) { sub(/^[ \t\r]+/, "", s); sub(/[ \t\r]+$/, "", s); return s }
+function flush(   ){
+    if (cur == "") return
+    if (!has_reg) { print "  D-" cur " 缺 - 登记: … 一行（四行缺一，这条欠账就不可执行）"; bad = 1 }
+    if (!has_sev) { print "  D-" cur " 缺 - 严重度: … 一行（四行缺一，这条欠账就不可执行）"; bad = 1 }
+    if (!has_st)  { print "  D-" cur " 缺 - 现状: … 一行（四行缺一，这条欠账就不可执行）"; bad = 1 }
+    if (!has_fix) { print "  D-" cur " 缺 - 消账: … 一行（四行缺一，这条欠账就不可执行）"; bad = 1 }
+    if (d != "") {
+        if (d !~ /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]$/) {
+            print "  D-" cur " 的登记日期 " d " 不是 YYYY-MM-DD"; bad = 1
+        } else if (d > today) {
+            print "  D-" cur " 的登记日期 " d " 晚于今天 " today " —— 未来日期不是登记，是占位"; bad = 1
+        } else if (first != "" && d < first) {
+            print "  D-" cur " 的登记日期 " d " 早于本账本首次入库 " first " —— 伪造历史（新欠账不该有旧日期）"; bad = 1
+        }
+    }
+    if (sev != "") {
+        if (sev != "P0" && sev != "P1" && sev != "P2" && sev != "P3") {
+            print "  D-" cur " 的严重度 " sev " 不在 P0/P1/P2/P3 里"; bad = 1
+        }
+    }
+    if (fixtext != "") {
+        if (fixtext !~ /`[^`]+`|tests\/[A-Za-z0-9_./-]+|make [a-z]+/) {
+            print "  D-" cur " 的消账是空话（没有反引号命令 / tests/ 路径 / make 目标）—— 「以后注意」不是消账路径"; bad = 1
+        }
+    }
+    cur = ""; d = ""; sev = ""; fixtext = ""
+    has_reg = 0; has_sev = 0; has_st = 0; has_fix = 0; infix = 0
+}
+BEGIN { bad = 0; cur = ""; infix = 0 }
+{
+    line = $0; sub(/\r$/, "", line)
+    if (line ~ /^## /) {
+        flush()
+        if (line ~ /^## D-[0-9][0-9]( |$)/) {
+            cur = substr(line, 6, 2)
+            d = ""; sev = ""; fixtext = ""
+            has_reg = 0; has_sev = 0; has_st = 0; has_fix = 0; infix = 0
+        }
+        next
+    }
+    if (cur == "") next
+    if (line ~ /^- 登记:/) {
+        if (line ~ /^- 登记: .+/) has_reg = 1
+        v = line; sub(/^- 登记: */, "", v); v = trim(v); if (d == "" && v != "") d = v
+        infix = 0; next
+    }
+    if (line ~ /^- 严重度:/) {
+        if (line ~ /^- 严重度: .+/) has_sev = 1
+        v = line; sub(/^- 严重度: */, "", v); v = trim(v); if (sev == "" && v != "") sev = v
+        infix = 0; next
+    }
+    if (line ~ /^- 现状: .+/) { has_st = 1; infix = 0; next }
+    if (line ~ /^- 消账: /) {
+        if (line ~ /^- 消账: .+/) has_fix = 1
+        v = line; sub(/^- 消账: */, "", v); v = trim(v)
+        if (v != "") fixtext = fixtext " " v
+        infix = 1; next
+    }
+    if (infix) {
+        if (line ~ /^- /) infix = 0
+        else if (line ~ /^  /) { v = trim(line); if (v != "") fixtext = fixtext " " v }
+        else infix = 0
+    }
+}
+END { flush(); exit bad }
+' "$LEDGER")
+rc=$?
+if [ -n "$awk_out" ]; then printf '%s\n' "$awk_out"; fi
+if [ "$rc" -ne 0 ]; then bad=1; fi
+
 if [ -n "$first" ]; then
-    for n in "${NUMS[@]}"; do
-        d=$(awk -v pat="^## D-$n( |\$)" '
-            $0 ~ pat { f = 1; next }
-            f && /^## / { exit }
-            f { print }
-        ' "$LEDGER" | sed -n 's/^- 登记: *//p' | head -1 | sed 's/[[:space:]]*$//')
-        if [ -n "$d" ] && [ "$d" \< "$first" ]; then
-            err "D-$n 的登记日期 $d 早于本账本首次入库 $first —— 伪造历史（新欠账不该有旧日期）"
-        fi
-    done
     date_note="登记下界 = 本文件首次入库 $first"
 else
     date_note="登记下界**未验**（本文件尚未入库，git 取不到首次提交日期）"

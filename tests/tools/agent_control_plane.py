@@ -167,7 +167,10 @@ def start_agent(port, w, tag, extra=None):
     if extra:
         cmd.extend(extra)
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE, text=True, bufsize=1)
+                            stderr=subprocess.PIPE, text=True, bufsize=1,
+                            # Windows 默认 locale 是 GBK，而 bsagent 输出 UTF-8：
+                            # 不显式给编码时读线程会 UnicodeDecodeError（Windows 适配）。
+                            encoding="utf-8", errors="replace")
     import queue
     q = queue.Queue()
     proc._bs_q = q
@@ -763,7 +766,13 @@ def main():
     port = free_port()
     srv = HTTPServer(("127.0.0.1", port), Handler)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
-    w = tempfile.mkdtemp(prefix="agentctl.")
+    # 工作目录锚在仓库内 .temp/bsctl：tempfile 默认走 TMPDIR（本机是
+    # C:\Users\...\AppData\Local\Temp，仓外且随机器变），Windows 受限环境里
+    # agent 写不进仓外临时目录，idle/save 等会假红（见 config/paths.conf 裁定 4）。
+    root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    work_root = os.path.join(root, ".temp", "bsctl")
+    os.makedirs(work_root, exist_ok=True)
+    w = tempfile.mkdtemp(prefix="agentctl.", dir=work_root)
     try:
         e1 = run_cancel(agent, port, w)
         if e1:

@@ -21,9 +21,19 @@ cd "$(dirname "$0")/.."
 # 也不假装支持。聚合器把 SKIP 单记一档「今天没看这一格」，不算绿也不算红。
 case "$(uname -s 2>/dev/null || echo unknown)" in
 Linux) ;;
+MINGW*|MSYS*|CYGWIN*)
+    # Windows 没有 X11 后端（X11 段只在 POSIX 编）；即便环境里带着 DISPLAY 占位值
+    # （本机实测 `DISPLAY=needs-to-be-defined`）也不该去连。标记 platform 让
+    # all_gates 在 Windows 上把它记成「平台不适用」而不是判红。
+    echo "SKIP: gui_x11_key_gate 需要 X11；当前 uname=$(uname -s) 是 Windows，无 X11 服务能力 ⇒ 平台不适用。"
+    echo "SKIP_REASON: platform"
+    echo "RESULT: SKIP"
+    exit 0
+    ;;
 *)
     if [ -z "${DISPLAY:-}" ] && ! command -v xvfb-run >/dev/null 2>&1; then
         echo "SKIP: gui_x11_key_gate 需要 X11（DISPLAY 或 xvfb-run）；当前 uname=$(uname -s) 无 X 服务能力 ⇒ 显式跳过。"
+        echo "SKIP_REASON: platform"
         echo "RESULT: SKIP"
         exit 0
     fi

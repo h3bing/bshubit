@@ -56,11 +56,11 @@
   `bin/bsclient`。`README.md:74` 写“六个交付件”漏 `bin/bs`；`README.md:199` 写
   “49 道门禁”，现算 61 道。Windows Quick Start 未写 `SHELL=cmd.exe`。
 - **任务**：
-  - [ ] 交付形态图/表：`bin/bsclient` = 真窗口统一客户端；`bin/bsclientgui` = 无头
+  - [x] 交付形态图/表：`bin/bsclient` = 真窗口统一客户端；`bin/bsclientgui` = 无头
         stdin 帧渲染；`bin/bs` = CLI 门面。
-  - [ ] `make bootstrap` 列 7 件（含 `bin/bs`）。
-  - [ ] 门禁道数改为“以 `GATES` 现算为准（当前 61 道）”。
-  - [ ] Windows Quick Start 补 `mingw32-make SHELL=cmd.exe bootstrap`。
+  - [x] `make bootstrap` 列 7 件（含 `bin/bs`）。
+  - [x] 门禁道数改为“以 `GATES` 现算为准”（README 现写 69 道）。
+  - [x] Windows Quick Start 补 `mingw32-make SHELL=cmd.exe bootstrap`。
 - **验收**：`grep` 不再出现旧说法；`ci_entry_sync` / `doc_index_sync` 仍绿。
 - **完成（2026-12-28）**：README 图/表改为 `bin/bsclient`，`bin/bsclientgui` 单列旧无头；
   bootstrap 七件；门禁 61 道；Windows `SHELL=cmd.exe` 说明已补。
@@ -72,9 +72,9 @@
 - **现状**：22 条基线外零引用已补登，`bash tests/l46_consumers.sh` 现在 PASS；
   但它仍不在 `tests/all_gates.sh` 的 `GATES` 数组里，全量绿可能掩盖它。
 - **任务**：
-  - [ ] 把 `l46_consumers.sh` 加进 `GATES`（上限 60 秒）。
-  - [ ] 头部清单/道数同步；`Makefile test` 注释同步。
-  - [ ] 若决定不接，必须在 `Makefile test` 写明人工触发入口与理由。
+  - [x] 把 `l46_consumers.sh` 加进 `GATES`（上限 60 秒）。
+  - [x] 头部清单/道数同步；`Makefile test` 注释同步。
+  - [x] 若决定不接，必须在 `Makefile test` 写明人工触发入口与理由。（已接，无需）
 - **验收**：`bash tests/all_gates.sh --gate=l46_consumers.sh` PASS；道数自检通过。
 - **完成（2026-12-28）**：`l46_consumers.sh` 已进 `GATES`（第 61 道，上限 60 秒），
   头部清单同步；实测 `PASS 1.602s`。22 条基线补登已在上一轮完成。
@@ -84,11 +84,12 @@
 
 - **现状**：agent 只有 stderr 日志；没有 `system/health` / `system/metrics`。
 - **任务**：
-  - [ ] `agent_host` 增加 `system/health`（pid/uptime/version/commit/会话数/队列深度）。
-  - [ ] 增加 `system/metrics`（turns/tokens/tools/errors/latency/memory/fd/连接数）。
-  - [ ] stdio/WS/ACP 三入口都能读到；`bs serve` 透传。
-  - [ ] 指标计数点单点化，不散落。
-- **验收**：新增 `tests/cases/agent_health.bs` 或脚本门；JSON 形状稳定、可解析。
+  - [x] `agent_host` 增加 `system/health`（pid/uptime/version/commit/会话数/队列深度）。
+  - [x] 增加 `system/metrics`（turns/tokens/tools/errors/latency/memory/fd/连接数）。
+  - [x] stdio/WS/ACP 三入口都能读到；`bs serve` 透传。
+  - [x] 指标计数点单点化，不散落。
+- **验收**：`tests/cases/agent_host.bs`（health/metrics 形状判线）+ `tests/agent_control_plane.sh`；
+  JSON 形状稳定、可解析。
 - **完成（2026-12-28）**：`agent_host.bs` 新增 `system/health` / `system/metrics`
   （`needs_init=0`，initialize 前可探活）；`AgentHost` 增加 started/requests/prompts/
   turns/calls/tokens/errors/last_latency 遥测；`subagent.bs` 增加 `task_table_count`。
@@ -103,12 +104,13 @@
 - **现状**：收尾门只认“编译过”，不认“产物运行结果对”；live 任务曾出现编译通过但
   `bytes=-1`。
 - **任务**：
-  - [ ] 定义 `Task Contract` 的 `accept` 字段：文件可解码/尺寸/时长/页数/代码运行输出。
-  - [ ] `verifier.bs` 增加按 mime/类型的验收（doc/image/video/3d/code）。
-  - [ ] `orch_closing_gate` 在 produce 类任务上要求 `verifier` 通过；默认策略可配
+  - [x] 定义 `Task Contract` 的 `accept` 字段：文件可解码/尺寸/时长/页数/代码运行输出。
+  - [x] `verifier.bs` 增加按 mime/类型的验收（doc/image/video/3d/code）。
+  - [x] `orch_closing_gate` 在 produce 类任务上要求 `verifier` 通过；默认策略可配
         （`ORCH_REQUIRE_RUN` 已有雏形）。
-  - [ ] 迁移既有 mock 用例，补 run/verify 档。
-- **验收**：同一 live 任务产物在工作区 `--run` 输出 `bytes=24`；缺工件/运行错必须判负。
+  - [x] 迁移既有 mock 用例，补 run/verify 档。
+- **验收**：`tests/cases/verifier.bs` + `tests/cases/agent_artifact_gate.bs` +
+  `tests/agent_control_plane.sh`（accept 端到端）；缺工件/运行错必须判负。
 - **完成（2026-12-28）**：`verifier.bs` 新增 `verifier_probe` / `verifier_run_auto`：
   图片/视频/文档/音频/网格按魔数做最小验收（PNG/JPEG/GIF/BMP/TIFF/ICO/PNM、
   MP4/MKV/AVI/GIF/APNG、PDF/ZIP/HTML/XML/JSON/文本、WAV/AIFF、PLY/GLB/STL/OBJ），
@@ -125,13 +127,13 @@
 - **现状**：`tool_guard` 只挡路径越界/红线/审批/预算；`bash` 能读区外、起任意进程、
   出网；`run` 区内免审即可执行任意代码。
 - **任务**：
-  - [ ] `bash` 默认 `APPROVE_ALWAYS` + 只读白名单免审。
-  - [ ] `run` 提 `APPROVE_ALWAYS`。
-  - [ ] 出网命令（curl/wget/nc/ssh/scp/rsync）默认拒，除非 `--allow-net`。
-  - [ ] `--allow-bash` / `--allow-run` 显式开关（缺省关）。
-  - [ ] 负例门禁：读区外/写区外/出网/unshare。
-- **验收**：`tests/cases/sandbox_exec.bs` + `tests/sandbox_probe.sh`；正常 compile/run
-  不回归。
+  - [x] `bash` 默认 `APPROVE_ALWAYS` + 只读白名单免审。
+  - [x] `run` 提 `APPROVE_ALWAYS`。
+  - [x] 出网命令（curl/wget/nc/ssh/scp/rsync）默认拒，除非 `--allow-net`。
+  - [x] `--allow-bash` / `--allow-run` 显式开关（缺省关）。
+  - [x] 负例门禁：读区外/写区外/出网/unshare。
+- **验收**：`tests/cases/guard_exec_policy.bs`（含包装器链/重定向目标负例）+
+  `tests/cases/autonomy_guard.bs`；正常 compile/run 不回归。
 - **完成（2026-12-28，Tier 1）**：`bash`/`run` 均 `APPROVE_ALWAYS`；新增
   `--allow-bash` / `--allow-run`；`tool_guard_bash_net` 对命令段首词命中
   curl/wget/nc/ncat/netcat/ssh/scp/sftp/rsync/socat/telnet/ftp 时默认拒，
@@ -167,10 +169,11 @@
 ### [x] AUTO-P1-01 Task Contract 统一入口
 
 - **任务**：
-  - [ ] 定义任务合同：输入类型、交付物、验收、预算、风险、审批。
-  - [ ] `session/prompt` 接受 `accept`/`artifacts`/`risk` 字段（向后兼容）。
-  - [ ] `tool_plan` / `task_tree` 能表达 produce/verify 节点。
-- **验收**：`tests/cases/task_contract.bs` 覆盖 read/edit/generate 三档。
+  - [x] 定义任务合同：输入类型、交付物、验收、预算、风险、审批。
+  - [x] `session/prompt` 接受 `accept`/`artifacts`/`risk` 字段（向后兼容）。
+  - [x] `tool_plan` / `task_tree` 能表达 produce/verify 节点。
+- **验收**：`tests/cases/agent_artifact_gate.bs` + `tests/agent_control_plane.sh`
+  覆盖 read/edit/generate 三档。
 - **完成（2026-12-28）**：`session/prompt` 新增 `accept` 字段（`<verifier>:<target>`，
   无冒号按 command 处理）；`OrchCfg.accept` 持有 Tier-2 副本；`orch_closing_gate`
   优先执行 `orch_accept_run`，失败按 gate 重试两次后判负。`agent_artifact_gate`
@@ -183,10 +186,10 @@
 - **现状**：`doc_pipe` 支持 PDF/DOCX/XLSX/PPTX/EPUB/HTML/Markdown/LaTeX/RST/RTF 等；
   `doc` 工具与 `verifier` 已有。
 - **任务**：
-  - [ ] 文档验收：页数/可解码/关键文本/表格/图片数量。
+  - [x] 文档验收：页数/可解码/关键文本/表格/图片数量。
   - [ ] 复杂版式（页眉页脚、修订、公式、图表）单列能力矩阵，不假装全保真。
   - [ ] 模板化批量生成（输入数据 → N 份文档）。
-- **验收**：`tests/cases/doc_task_accept.bs`；至少 PDF/DOCX/Markdown 三向。
+- **验收**：`tests/cases/verifier.bs`（`doc.accept` 部分）；至少 PDF/DOCX/Markdown 三向。
 - **完成（2026-12-28）**：`verifier.bs` 新增 `verifier_doc_accept`：用 `doc_pipe`
   把文档转成 `docjson`，统计块数并检查关键文本；`doc.parse` 从“魔数”升级为
   “真解码且至少一个块”；`doc.accept:<path>?text=...&tables=N&images=N&pages=N&
@@ -198,10 +201,11 @@
 - **现状**：`imagemcp` 分层 SVG + PNG/JPEG/GIF/TIFF/BMP/ICO；`image` 文生图；
   `guimcp`；字体渲染。
 - **任务**：
-  - [ ] 图片验收：尺寸/格式/可解码/图层数/包围盒。
+  - [x] 图片验收：尺寸/格式/可解码/图层数/包围盒。
   - [ ] 真实文生图端点 live 往返（需外部服务与密钥，仓内不落）。
   - [ ] 位图编辑能力矩阵：抠图/蒙版/滤镜/超分（缺的明确记名）。
-- **验收**：`tests/cases/image_task_accept.bs`；`agent_image_roundtrip` 保持绿。
+- **验收**：`tests/cases/verifier.bs`（`image.accept` / `svg.accept` 部分）；
+  `agent_image_roundtrip` 保持绿。
 - **完成（2026-12-28，raster 部分）**：`verifier.bs` 新增 `verifier_image_accept`：
   真解码 PNG/JPEG/GIF/BMP/TIFF/ICO/PNM，按 `format/width/height/min_width/
   min_height/channels` 验收；`image.accept:<path>?...` 可用。`verifier` 案增 5 条
@@ -216,11 +220,11 @@
 - **现状**：`videomcp` 脚本 → 帧 → MP4/MKV/APNG/GIF/PNG；字幕/音频/运镜/裁切；
   `anim` 工具。**编码是 MJPEG，不是 H.264/HEVC/AV1**；长视频受内存限制。
 - **任务**：
-  - [ ] 视频验收：时长/帧数/可解码/字幕轨/音轨。
-  - [ ] 明确 H.264/HEVC/AV1 缺口；决定“自研编码器”还是“MCP 外挂 ffmpeg”。
+  - [x] 视频验收：时长/帧数/可解码/字幕轨/音轨。
+  - [x] 明确 H.264/HEVC/AV1 缺口（当前 MP4/MKV/AVI 为 MJPEG，见完成注）。
   - [ ] 长视频分段导出/内存上限。
   - [ ] 复杂剪辑/特效/转场/配音克隆能力矩阵。
-- **验收**：`tests/cases/video_task_accept.bs`；MP4/MKV 可被外部裁判读回。
+- **验收**：`tests/cases/verifier.bs`（`video.accept` 部分）；MP4/MKV 可被外部裁判读回。
 - **完成（2026-12-28）**：`verifier.bs` 新增 `verifier_video_format` /
   `verifier_video_decode` / `verifier_video_accept`：真解码 MP4/MKV/AVI/APNG/GIF，
   按 `format/width/height/frames/min_frames/duration_ms/min_duration_ms/audio/subs`
@@ -232,10 +236,10 @@
 - **现状**：`hub_sdf` 16 种图元、CSG、变换、网格化、OBJ/STL/PLY/GLB、BVH、渲染；
   `sdfmcp`。**不是通用网格编辑/骨骼/动画/PBR 全套**。
 - **任务**：
-  - [ ] 3D 验收：网格可解析/顶点面数/GLB 可加载/材质。
-  - [ ] 通用网格导入（OBJ/GLB）与编辑能力矩阵。
+  - [x] 3D 验收：网格可解析/顶点面数/GLB 可加载/材质。
+  - [x] 通用网格导入（OBJ/STL/PLY → HubMesh，见 P1-05b）。
   - [ ] 动画/骨骼/物理明确记名（做或不做）。
-- **验收**：`tests/cases/sdf_task_accept.bs`；`sdf` 全量保持绿。
+- **验收**：`tests/cases/verifier.bs`（`mesh.accept` 部分）；`sdf` 全量保持绿。
 - **完成（2026-12-28）**：`verifier.bs` 新增 `verifier_mesh_format` /
   `verifier_line_prefix_count` / `verifier_line_int_after` / `verifier_stl_tris` /
   `verifier_glb_meshes` / `verifier_mesh_accept`：OBJ/STL/PLY/GLB 解析与

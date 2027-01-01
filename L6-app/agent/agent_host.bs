@@ -586,6 +586,30 @@ fn host_stream_delta(uctx: Ptr, chunk: Ptr):
     hv.pump_fn(hv.pump_uctx, out.data)
     return
 
+# 工具事件通知：每次工具调用前后各推一条 ui/event（tool.start / tool.end）。
+# 与 host_stream_delta 同口径：无 id、不期待回答，客户端只更新界面。
+fn host_tool_event(uctx: Ptr, kind: Ptr, name: Ptr):
+    when uctx == 0 || kind == 0 || name == 0:
+        return
+    let dv: HostDeltaCtx = *(uctx as *HostDeltaCtx)
+    when host_is_host(dv.host) == 0:
+        return
+    let hv: AgentHost = *(dv.host as *AgentHost)
+    when hv.pump_fn == 0:
+        return
+    let s: HubSlice = slice_create(1, 256)
+    hub_slice_puts(s, "{\"jsonrpc\":\"2.0\",\"method\":\"ui/event\",\"params\":{\"session\":" as Ptr)
+    json_write_quoted(s, hub_text_or_empty(dv.sess))
+    hub_slice_puts(s, ",\"kind\":" as Ptr)
+    json_write_quoted(s, kind)
+    hub_slice_puts(s, ",\"tool\":" as Ptr)
+    json_write_quoted(s, name)
+    hub_slice_puts(s, "}}\n" as Ptr)
+    slice_wbyte(s, 0)
+    let out: HubSlice = s
+    hv.pump_fn(hv.pump_uctx, out.data)
+    return
+
 # ----------------------------------------------------------------
 # 七、五个方法
 # ----------------------------------------------------------------
@@ -736,8 +760,10 @@ fn m_idle_done(h: Ptr, req: Ptr, o: Ptr) -> I32:
     when q == 0 as Ptr:
         return HOST_ERR_NOMEM
     let marked: I32 = 0
-    when idle_mark(q, id, status, note) == 0:
-        when idle_save(q) == 0:
+    let mr: I32 = idle_mark(q, id, status, note)
+    when mr == 0:
+        let sr: I32 = idle_save(q)
+        when sr == 0:
             marked = 1
     idle_free(q)
     let root: U64 = host_map(o)
@@ -755,13 +781,17 @@ fn m_notify_digest(h: Ptr, req: Ptr, o: Ptr) -> I32:
     when q == 0 as Ptr:
         return HOST_ERR_NOMEM
     let since: I64 = 0 as I64
-    let sp: Ptr = host_param_text(req, "since_ms" as Ptr)
-    when sp != 0 as Ptr && hub_strlen(sp) > 0:
-        let cell: Ptr = ptr_calloc(1 as U64, 8 as U64)
-        when cell != 0 as Ptr:
-            hub_text_parse_i64(sp, cell)
+    # 双读：数字按 int 取，字符串按 i64 解析（旧版只读文本，数字参数被静默当 0）。
+    let cell: Ptr = ptr_calloc(1 as U64, 8 as U64)
+    when cell != 0 as Ptr:
+        when host_param_int(req, "since_ms" as Ptr, cell) != 0:
             since = *(cell as *I64)
-            ptr_free(cell)
+        else:
+            let sp: Ptr = host_param_text(req, "since_ms" as Ptr)
+            when sp != 0 as Ptr && hub_strlen(sp) > 0:
+                hub_text_parse_i64(sp, cell)
+                since = *(cell as *I64)
+        ptr_free(cell)
     let d: Ptr = nq_digest(q, since)
     let un: I32 = nq_count_ack(q, 0)
     nq_free(q)
@@ -915,6 +945,11 @@ fn m_repair_start(h: Ptr, req: Ptr, o: Ptr) -> I32:
     when cell != 0 as Ptr:
         when host_param_int(req, "max_rounds" as Ptr, cell) != 0:
             mr = *(cell as *I64) as I32
+        else:
+            let mrs: Ptr = host_param_text(req, "max_rounds" as Ptr)
+            when mrs != 0 as Ptr && hub_strlen(mrs) > 0:
+                hub_text_parse_i64(mrs, cell)
+                mr = *(cell as *I64) as I32
         ptr_free(cell)
     let f: Ptr = fix_new(hv.store, hv.account)
     let prior: Ptr = 0 as Ptr
@@ -1397,6 +1432,13 @@ fn m_session_prompt(h: Ptr, req: Ptr, o: Ptr) -> I32:
             when done != 0 as Ptr:
                 tool_heap_free(done)
         journal_append_turn_start(jr, session_turn(s) + 1)
+    # 工具事件推 UI：每次工具调用前后各推一条 ui/event（tool.start/tool.end）。
+    # uctx 复用 HostDeltaCtx 布局（h + sess），与 host_stream_delta 同口径。
+    let tectx: Ptr = ptr_calloc(1 as U64, HOST_DELTA_CTX_SIZE as U64)
+    when tectx != 0 as Ptr:
+        *(ptr_add(tectx, 0) as *Ptr) = h
+        *(ptr_add(tectx, 8) as *Ptr) = id
+        orch_cfg_set_tool_event(cfg, host_tool_event, tectx)
     # 温度灌进本轮 cfg。max_tokens 传 0 = 不覆盖（它就是 cfg 的初值，语义是「不发送该字段」）。
     # 为什么用 >0 而不是 !=0 作判据：0 在两侧都是「没给」，而 host_take_user_cfg 只有在
     # 客户端真的带了温度时才回正数 —— 拿 0 去设等于用「没给」盖掉 cfg 的初值。
@@ -1486,6 +1528,8 @@ fn m_session_prompt(h: Ptr, req: Ptr, o: Ptr) -> I32:
         ui_stream_free(pstream)
     when prog != 0 as Ptr:
         ptr_free(prog)
+    when tectx != 0 as Ptr:
+        ptr_free(tectx)
     session_note_turn(s, (*(budget as *LoopBudget)).tokens_used)
     # 计划持久化：没跑完就把申报原文留给下一轮；跑完（或没有计划）就清掉。
     host_plan_save(ctx, plan_path)
@@ -2143,6 +2187,8 @@ fn host_approve(uctx: Ptr, ctx: Ptr, what: Ptr) -> I32:
     tool_heap_free(line)
     host_bump_ask(h)
     let spins: I32 = 0
+    # why: 0=已有答复 1=取消 2=超时 3=pump 预算耗尽 4=通道断（ask_fn 回 0）
+    let why: I32 = 0
     loop:
         when (*(p as *HostPerm)).answered != 0:
             break
@@ -2150,18 +2196,37 @@ fn host_approve(uctx: Ptr, ctx: Ptr, what: Ptr) -> I32:
         # 第一次答复 —— 不这样做，一句晚到的 session/permission 就能把已作废的一轮救活
         when session_cancelled((*(p as *HostPerm)).sess) != 0:
             host_perm_answer(p, 0)
+            why = 1
             break
         when hub_time_millis() > (*(h as *AgentHost)).approve_deadline_ms:
+            why = 2
             break
         when spins >= (*(h as *AgentHost)).pump_budget:
+            why = 3
             break
         spins = spins + 1
         when (*(h as *AgentHost)).ask_fn((*(h as *AgentHost)).ask_uctx, p) == 0:
+            why = 4
             break
     let allow: I32 = GUARD_ERR_DENY
     let pv: HostPerm = *(p as *HostPerm)
     when pv.answered != 0 && pv.allow != 0:
         allow = 0
+    # P4-02 审计：客户端答复的 answer 由 m_session_permission 在答复时落；
+    # 这里补记「没有客户端答复」的结束原因（cancel/timeout/budget/channel），
+    # 否则审批日志只有 ask 没有 answer，事后回查会把超时拒当成悬案。
+    when why != 0:
+        let au2: Ptr = audit_new(hv.store, hv.account)
+        when au2 != 0 as Ptr:
+            let det: Ptr = "timeout" as Ptr
+            when why == 1:
+                det = "cancel" as Ptr
+            when why == 3:
+                det = "budget" as Ptr
+            when why == 4:
+                det = "channel" as Ptr
+            audit_append(au2, hv.account, "answer" as Ptr, pv.seq, det)
+            audit_free(au2)
     when allow != 0:
         host_bump_deny(h)
     host_perm_drop(h, p)

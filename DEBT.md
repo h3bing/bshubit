@@ -914,3 +914,26 @@
 - 严重度: P3
 - 现状: 已消（2026-12-29）。新增 C 统一 API `hub_trust_system_ca_path(out, cap)`：Linux/macOS 返回 0（`/etc/ssl/certs/ca-certificates.crt`），Windows 返回 1（ROOT 店导出的临时 PEM，用完删）。`hub_trust.bs` 不再出现 `hub_platform()`/`TEMP`/`/tmp`；`crypto_trust` PASS；`runtime_sync`/`runtime_deps`/`runtime_unused_gate`/`trust_boundaries` PASS；`bor_gate` PASS。
 - 消账: 已满足 —— `grep -n 'hub_platform' L4-domain/crypto/hub_trust.bs` 为 0；`bash tests/run.sh crypto_trust` PASS；`bash tests/bor_gate.sh` PASS。
+
+## D-69 已消：bscc 代码生成在多参函数「首参为浮点复合表达式」时破坏首参 XMM（Windows 实测，2026-12-31）
+
+- 登记: 2026-12-31
+- 严重度: P2
+- 现状: 已消（2026-12-31）。根因是 TCC 0.9.27 x64（Windows）自身的代码生成缺陷：多参调用的**首参是 double/float 的二元/一元/cast 复合表达式**时（如 `f(lon - 105.0 as F64, y)`），求值首参用的 XMM 寄存器会被后续实参求值破坏，结果首参收到的是后面实参的值。最小复现 `tests/cases/tcc_float_arg.bs`（6 断言：变量首参/内联复合首参/单参/cast 包裹等对照）。修法：在 `bootcompiler/compiler.c` 的 `emit_call_args` 与 `L4-domain/compiler/codegencore.bs` 的 `cg_emit_args` 两侧做**同一判据**的 hoist——`i==1 && 实参数>2 && 首参是 double/float 的二元/一元/cast 复合` 时先落临时变量 `({ double __atmp_<pt> = <expr>; __atmp_<pt>; })` 再写首参槽；两侧函数 `arg_needs_float_hoist`/`cg_arg_needs_float_hoist` 与命名必须保持一致（否则 emit-c 与 bs 侧打印不一致会破坏 codegen 差分）。`L4-domain/gis/hub_geo.bs` 的 let 绑定 workaround 已撤，恢复原内联写法。
+- 消账: 已满足 —— `bash tests/run.sh =tcc_float_arg` 6/6 PASS；`bash tests/run.sh geo` 与 `bash tests/run.sh gismcp` PASS（金标不变）；`bash tests/fixed_point.sh` 与 `bash tests/bshost_fixed_point.sh` 四步自举至语料复验全过。
+
+## D-70 已消：Windows 默认门禁实测 15 红的平台适配（2027-01-01）
+
+- 登记: 2027-01-01
+- 严重度: P2
+- 现状: 已消（2027-01-01，本机 Windows 10 + MinGW 13.1 + Git Bash 实测）。第一次在 Windows 跑 `bash tests/all_gates.sh` 得 15 / 69 红，逐项定位并修：① `tests/scan.sh` 单文件 `--check` 超时 Windows 默认 360 秒（`bs_agent.bs` 实测 ≈120 秒，旧 120 秒误杀），`L6-app/agent/manifest_util.bs` 补 `tool_ctx.bs` import；② 六份账户落盘模块（hpr/tpr/tpc/journal/audit/fix）的建目录/追加一行收敛到 `manifest_util.bs` 的 `mf_store_path` / `mf_append_line`，`hub_audit` 跨文件 6 行块 206→202；③ 子进程 Python 默认 GBK：`profile_mcp_guard.py`、`agent_control_plane.py`、`ref_subtitle.py`、`inject_gate_bite.py`、`bsclient_user_fill_gate.sh` 全部显式 UTF-8（此前 `UnicodeDecodeError` / 乱码假红）；④ `tests/bshost_only_rebuild.sh` 在 Windows 上按 `.exe` 后缀重建产物（libtcc 按扩展名选 PE 格式），重编 `bin/` 交付件后 `bor_gate` 10/10；⑤ X11 两道门在 Windows 显式 `SKIP`+`SKIP_REASON: platform`，`all_gates.sh` 在 Windows 将其记为 N/A（Linux 仍把 SKIP 计入不通过）；⑥ `cad_gate` 上限 120→900 秒（Windows 实测 8 案 267 秒）、`agent_image_roundtrip` 驱动超时 60→180 秒且上限 120→240 秒（实测 64.7 秒）；⑦ `tests/expected/gui_hot_reload.out` 的 theme_names 补 `saas`（新增主题 `resource/themes/saas.json`）；⑧ 上一轮 `gate_hardening_regression.sh` 的 Windows 桩件/路径适配。另注：`tests/l46_consumers.sh` 在并发进行中的 `bsclient.bs` 上因新增未接线函数 `bc_send_session_named` 判红，属进行中的编辑，待接线或登记基线。
+- 消账: 已满足 —— `bash tests/all_gates.sh --gate=gui_x11_key_gate.sh --gate=gui_x11_clip_gate.sh --gate=normalize_selftest.sh --gate=scan.sh` → RESULT: PASS（N/A 2 道）；`bash tests/gate_hardening_regression.sh` → PASS；`python3 tests/tools/inject_gate_bite.py` → 31/31 PASS；`bash tests/bor_gate.sh` / `bash tests/cad_gate.sh` / `bash tests/agent_image_roundtrip.sh` / `bash tests/subtitle_aref_gate.sh` / `bash tests/mcp_security.sh` 均 RESULT: PASS。
+
+## D-71 已消：videomcp 字体格子 8 字节装 HubTtf，`--no-arena` 交付件 render/export 必崩（2027-01-01）
+
+- 登记: 2027-01-01
+- 严重度: P1
+- 现状: 已消（2027-01-01）。`L6-app/agent/mcp/videomcp_render.bs` 的 `vmr_font_init` 用 `ptr_calloc(1, 8)` 建格子，紧接着 `*(cell as *HubTtf) = t` 按 `HubTtf` 结构体大小写下去（同仓其它调用点都用 `HUB_TTF_SIZE` / `sizeof(HubTtf)`），于是**每次 render/export 都越界写、踩坏堆头**：`bin/videomcp.exe` 的 `render`（单帧 PNG）与 `export`（mp4）随机崩溃，退出码 `0xC0000374`（STATUS_HEAP_CORRUPTION）。修法：格子改 `HUB_TTF_SIZE`。教训两条：① `tests/cases/*.bs` 是**宿主进程内**跑（`bshost --run`，arena 分配器，`_bsa_free` 是空操作），「格子偏小越界写」「重复释放」这一类在门禁里**完全看不见**，而 `bin/` 交付件是 `--no-arena`（真实 malloc/free），一崩就是堆损坏 —— 门禁要打交付件本身，已加 `tests/tools/mcp_smoke.py`（十个 MCP 服务：initialize / tools/list / help / 代表性功能调用 / 未知工具后仍存活，并校验 instructions 里的联系邮箱）；② 定位手段：`bshost --emit-c --no-arena` 出 C → `gcc -O1` 编译（复现同样的崩）→ 在**诊断用运行时头副本**里给每次分配加 32 字节哨兵、释放时校验并记录分配点返回地址 → `addr2line` 直接指到 `vmr_font_init`（诊断件只落 `.temp/`，未入库）。另注：`cadmcp` 的 `{type:"circle",r}` 便捷形状同日修过一处（Taylor 级数在 `2πi/n` 处发散，`r=18` 的圆柱 bbox 曾到 751×734），见 `tests/cases/cadmcp.bs` 的 `cadmcp.circle.bbox`。
+- 消账: 已满足 —— `python3 tests/tools/mcp_smoke.py` → **10/10 PASS**；`bash tests/run.sh =videomcp` → PASS=1 FAIL=0（金标不变）；修前复现（`bin/videomcp.exe` + 128×96 剧本 → `render` 退出码 `0xC0000374`）、修后同一用例 `render`/`export` 均 `ok:true`，含运镜+字幕的 4 帧 mp4（10 194 字节）可被 `assets probe` 反向读回；十服务 `initialize`/`tools/list`/`help`/功能调用全绿且 `instructions` 与 `help` 均含 `h3bing@163.com`。
+
+> AI生成

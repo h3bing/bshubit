@@ -4,7 +4,7 @@
 source "$(dirname "$0")/paths.sh"
 cd "$(dirname "$0")/.." || exit 1
 fail=0
-for c in mcp_broker_tools mcp_broker_session; do
+for c in mcp_broker_tools mcp_broker_session gismcp binmcp docmcp; do
     out=$(bash tests/run.sh "$c" 2>&1)
     if ! printf '%s' "$out" | grep -q '^PASS=1 FAIL=0'; then
         echo "FAIL: $c"

@@ -89,13 +89,13 @@
 #     建议+发送、会话行回填、WM_CLOSE 收口；内置对照臂（塞残值盒必须判红）。
 #     ★平台边界：Win32 臂；Linux/Xvfb（xdotool）臂未落，非 Windows 上诚实红。
 #   bsclient_user_fill_gate.sh bsclient --user 档案填充回归（2026-12-20 加）：--dump-full 取整帧 JSON 按控件 id 验 v 值 —— demo/default 两个真实用户各 5 个字段必须上屏，不足的行必须清空（不留页面示例文案），不带 --user 必须是页面原文案（对照臂），两用户帧必须不同且互不串味（灵敏度臂），未知用户必须照常渲染且不泄漏任何真实用户数据（负臂）；裁判 python3 不在场即红 〔上限 120 秒〕
-#   agent_image_roundtrip.sh 文生图联机往返（2026-12-20 加）：本地 mock（127.0.0.1）跑 images/generations —— 请求体形状（model/prompt/response_format=b64_json/缺省 size 与 n）、b64 分支落出真 PNG（魔数 + 69 字节）、url 分支如实回地址且不落盘、端点 error 原文带出、缺 prompt/out 当场 schema 错、密钥进得了线但进不了任何输出 〔上限 120 秒〕
+#   agent_image_roundtrip.sh 文生图联机往返（2026-12-20 加）：本地 mock（127.0.0.1）跑 images/generations —— 请求体形状（model/prompt/response_format=b64_json/缺省 size 与 n）、b64 分支落出真 PNG（魔数 + 69 字节）、url 分支如实回地址且不落盘、端点 error 原文带出、缺 prompt/out 当场 schema 错、密钥进得了线但进不了任何输出；Windows 实测 64.7 秒（驱动冷编译慢，60 秒超时曾误杀）⇒ 上限 240 秒 〔上限 240 秒〕
 #   ci_entry_sync.sh       CI 入口不漂移（2026-12-20 加）：ci.yml 必须真有一条 run 行执行 tests/ci.sh（判据是 run 行不是字符串——只删调用、留注释时旧判据实测仍绿）、ci.sh 的产物清单必须取自 Makefile bootstrap 行（写死过「五个产物」，漏了 bsagentgui 与 bsclient）、ci.sh 不得写死门禁道数 〔上限 60 秒〕
 #   crypto_crosssign.sh      证书链「交叉签名止锚」（2026-11-27 加）：现场合成「链末=被老根签的根 R'、信任库=自签同名根 R」的链，钉住判据 4 第④形（同名同公钥止锚）通过，与同名异键 / 空信任库 / 错主机名三反例拒绝；并与 openssl verify 对账 〔上限 60 秒〕
 #   bslsp_features.sh        bslsp 能力（2026-12-10 加）：definition 使用点→声明点行列逐格、空白处必须 null；completion 顶层声明带 kind（fn=3 / let|const=6）、空文档必须空 items 〔上限 60 秒〕
 #   tls13_con_gate.sh        TLS 1.3 端到端（2026-12-11 加）：对 openssl s_server -tls1_3 真握手 + 应用数据；空信任锚 / 错主机名两负路必须 -9 〔上限 120 秒〕
-#   sfx_gate.sh              SFX 自解压往返（2026-12-30 加）：bshost 编内层程序→sfxpack 目录打 ZIP 追加 32B trailer→运行产物；必须解包/chdir/exec 内层、stdout/argv/退出码对上、资源落盘，裸 stub 必须拒（magic 不符）；机制见 docs/sfx.md 〔上限 120 秒〕
-#   cad_gate.sh              CAD/STEP 门禁（2026-12-31 加）：step21 / step_mesh / step_view / stepmcp / cadmcp 等金标比对 〔上限 120 秒〕
+#   sfx_gate.sh              SFX 自解压往返（2026-12-30 加）：bshost 编内层程序→sfxpack 目录打 ZIP 追加 128B trailer→运行产物；必须解包/chdir/exec 内层、stdout/argv/退出码对上、资源落盘，裸 stub 必须拒（magic 不符）；机制见 docs/sfx.md 〔上限 120 秒〕
+#   cad_gate.sh              CAD/STEP 门禁（2026-12-31 加）：step21 / step_mesh / step_view / stepmcp / cadmcp 等金标比对；Windows 实测 8 案串行 267 秒（每案 run.sh 冷编译 26-60 秒），120 秒会被外层杀掉 ⇒ 上限 900 秒 〔上限 900 秒〕
 #
 # ★这两道**共用**夹具单 `tests/diag_utf8_cases.sh`（档数由夹具单现算，全在临时目录里造、不入库）：
 #   `diag_utf8` 判**形状**（诊断文本自己可严格解码），`diag_bytesync` 判**差分**
@@ -278,9 +278,10 @@ _fmt_signed() {
 #      （`:128`/`:206`/`:221` 各 `timeout 90`），其余 15 道各 **0**。★外面的上限若小于里面
 #      几个上限之和，就会**在内层还合规地等的时候把整道门杀掉** = 又是一道恒红。
 #      ⇒ agent_llm 样本只有 0.17 秒而上限 330 秒，**顶上去的是它自己那三处 90**，不是猜。
-#   ★`--full` 那三道**取 0 = 无上限**，且这个 0 要印出来、收尾要计数：三道内部已有逐案 /
-#   逐段的 FRONT_TIMEOUT=600 与 CASE_TIMEOUT=240，而整道从未完整跑完过一次（账本
-#   `T-TOOL-FULLRUN`）⇒ 外面那个数只能猜，猜小了就杀真读数。宁缺一个上限，不造一道恒红。
+#   ★`--full` 那三道带**明写的正数上限**（3060 / 6300 / 2700 秒），上限要印出来、
+#   收尾要计数。三道已于 2026-11-19 各完整跑过一轮，预算由该轮实测推导；三道
+#   内部另有逐案 / 逐段的 FRONT_TIMEOUT=600 与 CASE_TIMEOUT=240。显式 0 仍只表示
+#   无上限，不再用于这三道已经拥有实测依据的门禁。
 #   ★被上限杀掉的那道**印「超时被杀」而不是「实现红」**（§298 那个形状）：这两道门的
 #   默认 gate 自己的退出码只有 0/1（实测 scan / agent_llm 两道的 `exit` 行），所以聚合器
 #   看到的 124 **只可能**来自外面这一枪 ⇒ 归因不含糊。
@@ -357,13 +358,13 @@ GATES=(
   "gui_x11_clip_gate.sh:GUI 跨进程剪贴板:60"
   "bsclient_pages_gate.sh:bsclient 单页壳渲染:120"
   "bsclient_user_fill_gate.sh:bsclient --user 档案填充:120"
-  "agent_image_roundtrip.sh:文生图联机往返:120"
+  "agent_image_roundtrip.sh:文生图联机往返:240"
   "ci_entry_sync.sh:CI 入口不漂移:60"
   "crypto_crosssign.sh:交叉签名链止锚:60"
   "bslsp_features.sh:LSP 能力:60"
   "tls13_con_gate.sh:TLS 1.3 端到端:120"
   "sfx_gate.sh:SFX 自解压往返:120"
-  "cad_gate.sh:CAD STEP 门禁:120"
+  "cad_gate.sh:CAD STEP 门禁:900"
 )
 # ★默认集的条数（§302）：**在这里**取，不是在 `--full` 追加之后 —— 下面那道逐道比对
 #   靠它区分「该在头部表里有一行」与「全语料那三道、本来不进表」。
@@ -395,7 +396,8 @@ _ndef=${#GATES[@]}
 # ★**同一道重复喊 `--full` 不加第二遍**（§302 顺带查出）：这一版以前把 `GATES+=(...)`
 #   写在 `for a in "$@"` **里面** ⇒ `--full --full` 会把那三道各加**两次**：整集变 20 道、
 #   那三道各跑两遍，而**默认那 17 道一道不多** —— 读数上唯一可见的痕迹是标题写着 20 道。
-#   上限合计（下面那行「最坏墙钟」）还照旧是 3420 秒，因为这三道各填 0 ⇒
+#   上限合计（下面那行「最坏墙钟」）还包含追加三道的正数上限
+#   （3060 + 6300 + 2700 = 12060 秒），不能再让默认预算冒充全语料预算 ⇒
 #   ★**预算那份账和实际跑的那份清单会不是同一份**，而重复跑的代价是小时级。
 #   改法：旗标先收成 `full=1`，追加在参数循环**之外**做一次。
 full=0
@@ -490,12 +492,8 @@ for _e in "${GATES[@]}"; do
   esac
   if [ "$_c" -eq 0 ]; then _noceil=$((_noceil + 1)); else _ceil_sum=$((_ceil_sum + _c)); fi
   if [ "$_i" -ge "$_ndef" ]; then
-    # ★`--full` 那三道**不在**头部那张表里（那张表列的是默认集），所以这里**不查表**，
-    #   但也不能因此放过一个**有上限的** --full 条目：它们只许是明写的 0。
-    if [ "$_c" != "0" ]; then
-      _ceil_err="$_ceil_err
-  全语料差分那道（第 $((_i + 1)) 条）上限填的是 $_c —— 从未完整跑完过 ⇒ 没有可推导的数，只许明写 0 = 无上限"
-    fi
+    # ★`--full` 那三道**不在**头部那张表里（那张表列的是默认集），所以这里不查表；
+    #   三段格式与非负整数校验已经在上面对它们生效，不再要求上限必须为 0。
     _i=$((_i + 1)); continue
   fi
   _h="$(grep -c "^#   $_s .*〔上限 [0-9]* 秒〕$" "$0")"
@@ -557,6 +555,13 @@ fi
 bad=0
 _run_t0=$(_now_ns)
 _sum_ms=0; _unknown=0; _times=(); _killed=0; _noclk124=0
+# ★Windows 适配：平台不适用（如 X11 专属门在 Windows 上没有 X11 后端）的 SKIP 不算红；
+#   判据是门禁自己印 `SKIP_REASON: platform` 且结果为 SKIP。Linux 上 SKIP 仍计入不通过。
+case "$(uname -s 2>/dev/null || echo unknown)" in
+  MINGW*|MSYS*|CYGWIN*) _is_win=1 ;;
+  *) _is_win=0 ;;
+esac
+_plat_na=0
 
 if [ "$full" -eq 1 ]; then
   echo "=== 一键门禁（全量）：${#GATES[@]} 道 ==="
@@ -630,8 +635,13 @@ for entry in "${_run[@]}"; do
   elif [ "$rc" -eq 0 ] && [ "$refail" -eq 0 ] && [ "$rskip" -eq 0 ] && [ "$res" -ge 1 ]; then
     echo "PASS  ($script, $(_fmt_s "$_dn")s / 上限 $_ct)"
   elif [ "$rskip" -gt 0 ] && [ "$refail" -eq 0 ]; then
-    echo "SKIP  ($script, rc=$rc, $(_fmt_s "$_dn")s / 上限 $_ct —— **这道门今天没跑，不算绿**）"
-    bad=$((bad + 1))
+    if [ "$_is_win" -eq 1 ] && printf '%s\n' "$out" | grep -q '^SKIP_REASON: platform$'; then
+      echo "N/A   ($script, $(_fmt_s "$_dn")s / 上限 $_ct —— 平台不适用：不计通过也不算失败)"
+      _plat_na=$((_plat_na + 1))
+    else
+      echo "SKIP  ($script, rc=$rc, $(_fmt_s "$_dn")s / 上限 $_ct —— **这道门今天没跑，不算绿**）"
+      bad=$((bad + 1))
+    fi
   else
     echo "FAIL  ($script, rc=$rc, $(_fmt_s "$_dn")s / 上限 $_ct, RESULT行 pass=$res fail=$refail)"
     if [ "$rc" -eq 124 ]; then
@@ -698,9 +708,9 @@ if [ "$_budget" -gt 0 ]; then
     "$(_fmt_s "$((_sum_ms * 1000000))")" "$(( _pct10 / 10 ))" "$(( _pct10 % 10 ))"
 fi
 if [ "$_noc_print" -gt 0 ]; then
-  echo "  无上限 $_noc_print 道（★这是**明写的** 0、不是漏填：全语料那三道整道从未完整跑完过 ⇒ 外面那个数只能猜，宁缺一个上限、不造一道恒红）"
+  echo "  无上限 $_noc_print 道（★这是**明写的** 0、不是漏填；追加的三道全量门已改用正数上限）"
 else
-  echo "  无上限 0 道 ⇒ 本遍每一道都在自己的上限之内（跑 --full 时那三道会各填一个明写的 0）"
+  echo "  无上限 0 道 ⇒ 本遍每一道都在自己的上限之内（跑 --full 时追加的三道也带正数上限）"
 fi
 if [ "$_killed" -gt 0 ]; then
   echo "!! ★本轮 **$_killed 道被上限杀掉**（rc=124）⇒ 判决是「预算不够」或「真挂死」，**不是实现红**；"
@@ -711,7 +721,12 @@ if [ "$_noclk124" -gt 0 ]; then
 fi
 
 if [ "$bad" -eq 0 ]; then
-  echo "全部 ${_sel_n} 道门禁通过$_selq"
+  if [ "$_plat_na" -gt 0 ]; then
+    echo "平台不适用 $_plat_na 道（N/A，不计通过也不算失败）"
+    echo "全部 ${_sel_n} 道已判：通过 $((_sel_n - _plat_na)) 道，平台不适用 $_plat_na 道$_selq"
+  else
+    echo "全部 ${_sel_n} 道门禁通过$_selq"
+  fi
   echo "RESULT: PASS"
   exit 0
 fi

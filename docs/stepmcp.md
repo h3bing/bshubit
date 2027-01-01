@@ -9,7 +9,7 @@
 STEP 底层内核 MCP（解析/查看/测量/渲染/网格运算）：解析 ISO 10303-21 物理文件，报告实体计数、HEADER/颜色/产品名/
 单位提示、原始 `CARTESIAN_POINT` 包围盒；把平面/解析曲面/B-spline 曲面（含孔洞、圆/椭圆/样条边）
 及装配关系变换后的 `ADVANCED_FACE` 三角化为 `HubMesh`，支持质量属性、逐分量统计、预览渲染、
-STL/OBJ/GLB/STEP 导出，以及开放平面轮廓的挤出/旋转基础特征。Phase 3 已提供网格级 BSP CSG `boolean` 与 `offset`/`shell` 工具；圆角/倒角等仍属后续。
+STL/OBJ/GLB/STEP 导出，以及开放平面轮廓的挤出/旋转基础特征。Phase 3 已提供网格级 BSP CSG `boolean`、`offset`/`shell`、`repair` 与轴对齐盒 `chamfer` 工具；通用圆角等仍属后续。
 
 ## 怎么跑
 
@@ -62,7 +62,7 @@ MCP 配置：
 - 三角化子集：平面/圆柱/圆锥/球面/环面/旋转面/B-spline/线性拉伸曲面（含 B-spline/整圆/整椭圆/LINE pcurve、多孔曲面、
   解析曲面一级曲率细分、B-spline 无 pcurve 投影/自适应条带/球冠、VERTEX_LOOP 顶点、关系变换与 MAPPED_ITEM 实例化）
   + 面积/体积/质心/惯性/主惯性矩（曲面实体解析优先）+ 逐分量统计 + 网格水密/退化/翻向/粗略自交检查 + B-rep 空/退化面检查；
-  Phase 3 已有 mesh 级 BSP CSG 布尔（union/difference/intersection）；不做 EXPRESS 语义校验、圆角/倒角/抽壳。
+  Phase 3 已有 mesh 级 BSP CSG 布尔（union/difference/intersection）与 offset/shell/repair/chamfer；不做 EXPRESS 语义校验、通用圆角与精确曲面抽壳。
 - `inspect.bbox` 是所有 `CARTESIAN_POINT` 的原始坐标包围盒，**不含装配变换/单位换算**；
   `measure`/`tessellate` 的网格已应用装配关系变换，`measure` 按 `scale_mm` 输出到 mm。
 - 高密度 B-spline 修剪环按 UV 形状抽稀；STEP 写回保留产品名/颜色/毫米单位，但装配层级展平为单产品 FACETED_BREP 网格。
@@ -75,5 +75,5 @@ MCP 配置：
 bash tests/run.sh =stepmcp
 ```
 
-79 条判线覆盖：initialize、tools/list、help、box/cyl 的实体计数/曲面与曲线类型计数/HEADER 字段/颜色与 bbox、产品名称、单位提示与英寸换算、椭圆面/椭圆孔 measure、线性拉伸曲面计数、装配关系变换 measure 与结构计数、MAPPED_ITEM 实例化 measure 与结构计数、B-rep 拓扑统计、主惯性矩、transform 焊接导出、
+86 条判线覆盖：initialize、tools/list、help、box/cyl 的实体计数/曲面与曲线类型计数/HEADER 字段/颜色与 bbox、产品名称、单位提示与英寸换算、椭圆面/椭圆孔 measure、线性拉伸曲面计数、装配关系变换 measure 与结构计数、MAPPED_ITEM 实例化 measure 与结构计数、B-rep 拓扑统计、主惯性矩、transform 焊接导出、
 tessellate cube/空圆柱、measure 面积/体积/水密/连通分量/退化/翻向/质心/惯性/尺寸/逐分量统计、render PNG 与相机视角参数、export STL/GLB/STEP/焊接 OBJ 与英寸文件转 mm 写回、transform 平移缩放旋转、extrude 圆盘/带孔面、revolve 整周/部分角、tree 装配边、validate 引用完整性/mesh 水密/自交/空退化面检查、解析质量属性（cylinder/dome）、STEP 写回产品名/颜色 roundtrip、boolean union/difference/intersection、offset/shell、repair、chamfer、section（含 SVG）、缺 path / 坏 STEP / 未知工具 / 非法 JSON / 通知不回。

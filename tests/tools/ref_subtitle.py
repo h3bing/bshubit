@@ -25,7 +25,7 @@ import tempfile
 # 翻成 \r\n，金标（tests/expected/subtitle_aref.out）是 LF ⇒ 门逐行 diff 必假红
 # （§421）。裁判读数与金标同源同尾，才谈得上「逐行一致」。
 try:
-    sys.stdout.reconfigure(newline='\n')
+    sys.stdout.reconfigure(encoding='utf-8', newline='\n')
 except Exception:
     pass
 
@@ -56,7 +56,10 @@ def run_ref(cases):
         "print(json.dumps(out))",
     ]
     code = "import os, tempfile\ntmpdir = tempfile.mkdtemp()\n" + "\n".join(script)
-    r = subprocess.run([PY, '-c', code], capture_output=True, text=True)
+    # Windows 原生 python 的子进程默认按 locale（GBK）解码，裁判输出里的中文会
+    # UnicodeDecodeError / 乱码；显式 UTF-8。
+    r = subprocess.run([PY, '-c', code], capture_output=True, text=True,
+                       encoding='utf-8', errors='replace')
     if r.returncode != 0:
         raise RuntimeError('referee failed: %s' % r.stderr[-400:])
     return r.stdout.strip()

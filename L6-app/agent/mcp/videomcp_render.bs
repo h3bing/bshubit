@@ -309,7 +309,8 @@ fn vmr_load_doc(path: Ptr) -> Ptr:
         return 0 as Ptr
     let font: Ptr = hub_getenv("VIDEOMCP_FONT" as Ptr)
     when font == 0 as Ptr || hub_strlen(font) == 0:
-        font = "resource/LXGWWenKai-Regular.ttf" as Ptr
+        # 字体走统一解析器（VIDEOMCP_FONT 仍优先）
+        font = mcp_font_path()
     let cfg: HubSlice = slice_create(1 as U8, 256)
     hub_slice_puts(cfg, "{\"canvas\":{\"width\":1024,\"max_height\":20000},\"text\":{\"font\":" as Ptr)
     json_write_quoted(cfg, font)
@@ -372,6 +373,7 @@ fn vmr_asset_probe(path: Ptr) -> VmrAsset:
                 a.h = gv.height as I32
                 a.frames = gv.frame_count as I32
                 a.dur_us = hub_video_duration_us(gv) as I64
+                a.ms = (a.dur_us / 1000 as I64) as I32
                 return a
             hub_video_free(gv)
             ptr_free(gp)
@@ -405,6 +407,7 @@ fn vmr_asset_probe(path: Ptr) -> VmrAsset:
         a.h = hv.height as I32
         a.frames = hv.frame_count as I32
         a.dur_us = hub_video_duration_us(hv) as I64
+        a.ms = (a.dur_us / 1000 as I64) as I32
         return a
     # 兜底：当成图片再试一次（扩展名不规范的素材）
     let ip2: Ptr = vmr_load_image(path)
@@ -664,13 +667,18 @@ fn vmr_font_init() -> Void:
         return
     let path: Ptr = hub_getenv("VIDEOMCP_FONT" as Ptr)
     when path == 0 as Ptr || hub_strlen(path) == 0:
-        path = "resource/LXGWWenKai-Regular.ttf" as Ptr
+        # 字体走统一解析器：BSHUBIT_FONT → <res>/fonts/*.ttf → 系统字体 → 历史相对路径
+        path = mcp_font_path()
     when hub_file_exists(path) == false:
         return
     let t: HubTtf = hub_ttf_load(path)
     when hub_ttf_ok(t) != 1:
         return
-    let cell: Ptr = ptr_calloc(1, 8)
+    # 格子必须装得下整个 HubTtf：原来写的是 8 字节，`*(cell as *HubTtf) = t` 直接越界写
+    # （2027-01-01 实测：--no-arena 的 MCP 交付件里 render/export 必崩，退出码 0xC0000374
+    #  堆损坏；arena 模式下 free 是空操作，所以测试一直绿）。同仓其它调用点都用
+    #  HUB_TTF_SIZE / sizeof(HubTtf)，只有这里少了这一格。
+    let cell: Ptr = ptr_calloc(1, HUB_TTF_SIZE as U64)
     when cell == 0 as Ptr:
         hub_ttf_free(t)
         return
@@ -794,30 +802,62 @@ fn vmr_draw_captions(img: HubImage, p: Ptr, t_ms: I32) -> Void:
                 let tx: Ptr = c.text
                 let n: I32 = hub_strlen(tx)
                 when bk != 0 as Ptr && n > 0:
-                    let _b: I32 = hub_font_bake_text(bk, tx, n)
                     let maxw: I32 = (c.max_w * (cw as F64)) as I32
-                    let tw: I32 = vmr_text_w(fp, tx, 0, n)
                     let x0: I32 = (c.x * (cw as F64)) as I32
                     let y0: I32 = (c.y * (ch as F64)) as I32
                     let lh: I32 = c.size + c.size / 3
-                    let cx0: I32 = x0 - maxw / 2
                     let cy0: I32 = y0 - lh
-                    let cx1: I32 = cx0 + maxw
-                    let cy1: I32 = y0 + lh
-                    let ax: I32 = x0 - tw / 2
-                    when c.align == VM_AL_LEFT:
-                        ax = cx0
-                    else when c.align == VM_AL_RIGHT:
-                        ax = cx1 - tw
+                    let nlines: I32 = 1
+                    let ci: I32 = 0
+                    loop:
+                        when ci >= n:
+                            break
+                        when hub_ptr_read_u8(hub_ptr_add(tx, ci)) as I32 == 10:
+                            nlines = nlines + 1
+                        ci = ci + 1
+                    let cy1: I32 = y0 + lh * nlines
                     # 描边：四向偏移画黑，再画本色
                     let sc: HubColor = hub_color_rgba(((c.stroke >> 16) & 255) as U8, ((c.stroke >> 8) & 255) as U8, (c.stroke & 255) as U8, 255 as U8)
                     let fc: HubColor = hub_color_rgba(((c.color >> 16) & 255) as U8, ((c.color >> 8) & 255) as U8, (c.color & 255) as U8, 255 as U8)
                     let d: I32 = 1
-                    let _r1: I32 = hub_font_draw_text(fp, img, tx, 0, n, ax - d, y0, sc, cx0, cy0, cx1, cy1)
-                    let _r2: I32 = hub_font_draw_text(fp, img, tx, 0, n, ax + d, y0, sc, cx0, cy0, cx1, cy1)
-                    let _r3: I32 = hub_font_draw_text(fp, img, tx, 0, n, ax, y0 - d, sc, cx0, cy0, cx1, cy1)
-                    let _r4: I32 = hub_font_draw_text(fp, img, tx, 0, n, ax, y0 + d, sc, cx0, cy0, cx1, cy1)
-                    let _r5: I32 = hub_font_draw_text(fp, img, tx, 0, n, ax, y0, fc, cx0, cy0, cx1, cy1)
+                    # 逐行排版：每行使用同一锚点与 maxw 裁剪，基线向下递增一个行高。
+                    let st: I32 = 0
+                    let ly: I32 = y0
+                    loop:
+                        when st > n:
+                            break
+                        let en: I32 = st
+                        loop:
+                            when en >= n:
+                                break
+                            when hub_ptr_read_u8(hub_ptr_add(tx, en)) as I32 == 10:
+                                break
+                            en = en + 1
+                        when en > st:
+                            let _b: I32 = hub_font_bake_text(bk, hub_ptr_add(tx, st), en - st)
+                            let tw: I32 = vmr_text_w(fp, tx, st, en)
+                            let cx0: I32 = x0 - maxw / 2
+                            let cx1: I32 = cx0 + maxw
+                            let ax: I32 = x0 - tw / 2
+                            # pos.x 是字幕行的锚点：left=起点、center=中点、right=终点。
+                            # 裁剪框必须和同一锚点对齐，否则 left 在 x<maxw/2 时会被整体推到画外。
+                            when c.align == VM_AL_LEFT:
+                                ax = x0
+                                cx0 = x0
+                                cx1 = x0 + maxw
+                            else when c.align == VM_AL_RIGHT:
+                                ax = x0 - tw
+                                cx0 = x0 - maxw
+                                cx1 = x0
+                            let _r1: I32 = hub_font_draw_text(fp, img, tx, st, en, ax - d, ly, sc, cx0, cy0, cx1, cy1)
+                            let _r2: I32 = hub_font_draw_text(fp, img, tx, st, en, ax + d, ly, sc, cx0, cy0, cx1, cy1)
+                            let _r3: I32 = hub_font_draw_text(fp, img, tx, st, en, ax, ly - d, sc, cx0, cy0, cx1, cy1)
+                            let _r4: I32 = hub_font_draw_text(fp, img, tx, st, en, ax, ly + d, sc, cx0, cy0, cx1, cy1)
+                            let _r5: I32 = hub_font_draw_text(fp, img, tx, st, en, ax, ly, fc, cx0, cy0, cx1, cy1)
+                        when en >= n:
+                            break
+                        st = en + 1
+                        ly = ly + lh
         i = i + 1
     return
 

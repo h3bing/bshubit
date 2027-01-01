@@ -116,7 +116,10 @@ def module_paths():
         for root, _, files in os.walk(os.path.join(ROOT, base)):
             for fn in files:
                 if fn.endswith(".bs"):
-                    out.append(os.path.relpath(os.path.join(root, fn), ROOT))
+                    rel = os.path.relpath(os.path.join(root, fn), ROOT)
+                    # 统一成 `/`：Windows 的 relpath 回 `\`，而 import 路径是 `/`（仓库根相对），
+                    # 不归一就会把 389 个被 import 的模块全判成 orphan。
+                    out.append(rel.replace(os.sep, "/"))
     return sorted(out)
 
 
@@ -248,7 +251,7 @@ def test_importers(mods):
                 if raw in mods:
                     out[raw] += 1
                     continue
-                cand = os.path.normpath(os.path.join(os.path.dirname(p), raw))
+                cand = os.path.normpath(os.path.join(os.path.dirname(p), raw)).replace(os.sep, "/")
                 if cand in mods:
                     out[cand] += 1
     return out
@@ -297,7 +300,7 @@ def build():
             if raw in modset:
                 m["imports"].append(raw)
                 continue
-            cand = os.path.normpath(os.path.join(os.path.dirname(p), raw))
+            cand = os.path.normpath(os.path.join(os.path.dirname(p), raw)).replace(os.sep, "/")
             m["imports"].append(cand if cand in modset else raw)
     ident = collections.Counter()
     for m in mods.values():

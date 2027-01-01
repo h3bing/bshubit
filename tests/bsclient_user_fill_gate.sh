@@ -23,6 +23,10 @@
 set -u
 cd "$(dirname "$0")/.." || exit 1
 
+# ★Windows 适配：原生 python 的 stdout 默认按 locale（GBK）编码，下面 v() 打印的
+#   中文会被 GBK 编码后与脚本里的 UTF-8 字面量比较，全成乱码假红；钉成 UTF-8。
+export PYTHONIOENCODING="utf-8"
+
 EXE="${GUI_CLIENT:-bin/bsclient}"
 [ -x "$EXE" ] || { echo "FAIL: 交付件缺席（$EXE）—— 先 make bin/bsclient"; echo "RESULT: FAIL"; exit 1; }
 command -v python3 >/dev/null 2>&1 || { echo "FAIL: 裁判 python3 不在场（解析 dump JSON 要它）"; echo "RESULT: FAIL"; exit 1; }

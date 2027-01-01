@@ -17,11 +17,24 @@ import "L2-structure/hub_slice.bs"
 import "L2-structure/hub_ir.bs"
 import "L4-domain/codec/document/json.bs"
 
+# hub_format 在 --no-arena（MCP 交付件）下走真实 malloc：中间串用完必须 hub_free。
 fn mcp_push_i32(s: HubSlice, v: I32) -> Void:
-    hub_slice_puts(s, hub_format("%d" as Ptr, v) as Ptr)
+    let t: Ptr = hub_format("%d" as Ptr, v) as Ptr
+    hub_slice_puts(s, t)
+    hub_free(t)
 
 fn mcp_push_i64(s: HubSlice, v: I64) -> Void:
-    hub_slice_puts(s, hub_format("%lld" as Ptr, v) as Ptr)
+    let t: Ptr = hub_format("%lld" as Ptr, v) as Ptr
+    hub_slice_puts(s, t)
+    hub_free(t)
+
+# 有限浮点判定：NaN（v!=v）与 ±Inf（v-v 得 NaN）都回 0。
+fn mcp_f64_finite(v: F64) -> I32:
+    when v != v:
+        return 0
+    when v - v != 0.0:
+        return 0
+    return 1
 
 # 环境变量开关：非空即 1（各 MCP 的 LOG 开关共用）。
 fn mcp_env_flag(name: Ptr) -> I32:
@@ -48,7 +61,13 @@ fn mcp_tool_args(a: Ptr, root: U64) -> U64:
     return ir_map_find(a, ph, "arguments" as Ptr)
 
 fn mcp_push_f64(s: HubSlice, v: F64) -> Void:
-    hub_slice_puts(s, hub_format("%.6g" as Ptr, v) as Ptr)
+    # inf/nan 不是合法 JSON 数字，写成 null 保持整份回执可解析
+    when mcp_f64_finite(v) == 0:
+        hub_slice_puts(s, "null" as Ptr)
+        return
+    let t: Ptr = hub_format("%.6g" as Ptr, v) as Ptr
+    hub_slice_puts(s, t)
+    hub_free(t)
 
 fn mcp_push_id(s: HubSlice, a: Ptr, idh: U64) -> Void:
     when idh == 0 as U64:
@@ -56,7 +75,9 @@ fn mcp_push_id(s: HubSlice, a: Ptr, idh: U64) -> Void:
         return
     let k: U8 = ir_kind(a, idh)
     when k == IR_KIND_INT:
-        hub_slice_puts(s, hub_format("%lld" as Ptr, ir_int_of(a, idh)) as Ptr)
+        let t: Ptr = hub_format("%lld" as Ptr, ir_int_of(a, idh)) as Ptr
+        hub_slice_puts(s, t)
+        hub_free(t)
         return
     when k == IR_KIND_TEXT:
         json_write_quoted(s, ir_text_of(a, idh))
@@ -84,7 +105,9 @@ fn mcp_result(s: HubSlice, a: Ptr, idh: U64, result_json: Ptr) -> Ptr:
 fn mcp_err(s: HubSlice, a: Ptr, idh: U64, codev: I32, msg: Ptr) -> Ptr:
     hub_slice_puts(s, "{\"jsonrpc\":\"2.0\",\"id\":" as Ptr)
     mcp_push_id(s, a, idh)
-    hub_slice_puts(s, hub_format(",\"error\":{\"code\":%d,\"message\":" as Ptr, codev) as Ptr)
+    let hdr: Ptr = hub_format(",\"error\":{\"code\":%d,\"message\":" as Ptr, codev) as Ptr
+    hub_slice_puts(s, hdr)
+    hub_free(hdr)
     json_write_quoted(s, msg)
     hub_slice_puts(s, "}}" as Ptr)
     return hub_slice_finish(s)
@@ -153,6 +176,255 @@ fn mcp_help_line(out: HubSlice, t: Ptr) -> Void:
     hub_slice_puts(out, t)
     slice_wbyte(out, 10)
     return
+
+# ----------------------------------------------------------------
+# 资源与提示词（十个服务共用，正文由各服务给）
+#   bshubit://<server>/manual    与 help 工具同一份手册（从 help 回执里取正文）
+#   bshubit://<server>/tools     tools/list 的 result 原文（名称/说明/入参）
+#   bshubit://<server>/examples  服务给的可复制示例
+#   提示词：一个 <name>，正文由服务给；params.arguments.task 会作为任务描述追加
+# 为什么不让每个服务各写一份：MCP 客户端（DSH 的 list_mcp_resources/read_mcp_resource
+# 与 prompts/*）对这四格的形状要求是死的，各写一份只会各自腐烂。
+# ----------------------------------------------------------------
+# ----------------------------------------------------------------
+# 资源定位（字体 / 主题 / 图标共用）：一处解析，各服务不再各写一份字面路径
+#   优先级：BSHUBIT_RES（显式目录）→ <exe>/../resource → ./resource → <exe>/resource
+#   探测用 icons.json（仓库 resource/ 里恒有），避免依赖目录 API。
+#   都没命中时回退到历史相对路径 "resource"，即 cwd 就是仓库根的老行为。
+# 字体：BSHUBIT_FONT（显式文件）→ <res>/fonts/*.ttf → <res>/*.ttf → 系统字体 → 历史相对路径
+# ----------------------------------------------------------------
+let MCP_RES_DIR: Ptr = 0 as Ptr
+let MCP_FONT_PATH: Ptr = 0 as Ptr
+
+fn mcp_res_ok(cand: Ptr) -> I32:
+    when cand == 0 as Ptr || hub_strlen(cand) == 0:
+        return 0
+    let probe: Ptr = hub_format("%s/icons.json" as Ptr, cand) as Ptr
+    let ok: I32 = 0
+    when hub_file_exists(probe) != false:
+        ok = 1
+    hub_free(probe)
+    return ok
+
+fn mcp_res_dir() -> Ptr:
+    when MCP_RES_DIR != 0 as Ptr:
+        return MCP_RES_DIR
+    let e: Ptr = hub_getenv("BSHUBIT_RES" as Ptr)
+    when e != 0 as Ptr && hub_strlen(e) > 0:
+        MCP_RES_DIR = hub_strdup(e)
+        return MCP_RES_DIR
+    let ex: Ptr = hub_exe_dir()
+    let c1: Ptr = hub_format("%s/../resource" as Ptr, ex) as Ptr
+    let c2: Ptr = hub_format("resource" as Ptr)
+    let c3: Ptr = hub_format("%s/resource" as Ptr, ex) as Ptr
+    when mcp_res_ok(c1) != 0:
+        MCP_RES_DIR = hub_strdup(c1)
+    else when mcp_res_ok(c2) != 0:
+        MCP_RES_DIR = hub_strdup(c2)
+    else when mcp_res_ok(c3) != 0:
+        MCP_RES_DIR = hub_strdup(c3)
+    else:
+        MCP_RES_DIR = hub_strdup(c1)
+    hub_free(c1)
+    hub_free(c2)
+    hub_free(c3)
+    return MCP_RES_DIR
+
+fn mcp_res_path(rel: Ptr) -> Ptr:
+    when rel == 0 as Ptr || hub_strlen(rel) == 0:
+        return 0 as Ptr
+    return hub_format("%s/%s" as Ptr, mcp_res_dir(), rel) as Ptr
+
+fn mcp_font_try(dir: Ptr, name: Ptr) -> Ptr:
+    when dir == 0 as Ptr || hub_strlen(dir) == 0:
+        return 0 as Ptr
+    let c: Ptr = hub_format("%s/%s" as Ptr, dir, name) as Ptr
+    when hub_file_exists(c) != false:
+        return c
+    hub_free(c)
+    return 0 as Ptr
+
+fn mcp_font_path() -> Ptr:
+    when MCP_FONT_PATH != 0 as Ptr:
+        return MCP_FONT_PATH
+    let e: Ptr = hub_getenv("BSHUBIT_FONT" as Ptr)
+    when e != 0 as Ptr && hub_strlen(e) > 0 && hub_file_exists(e) != false:
+        MCP_FONT_PATH = hub_strdup(e)
+        return MCP_FONT_PATH
+    let d: Ptr = mcp_res_dir()
+    let fd: Ptr = hub_format("%s/fonts" as Ptr, d) as Ptr
+    let r: Ptr = mcp_font_try(fd, "LXGWWenKai-Regular.ttf" as Ptr)
+    when r == 0 as Ptr:
+        r = mcp_font_try(fd, "NotoSansSC-Regular.ttf" as Ptr)
+    when r == 0 as Ptr:
+        r = mcp_font_try(fd, "SourceHanSansSC-Regular.ttf" as Ptr)
+    when r == 0 as Ptr:
+        r = mcp_font_try(fd, "DejaVuSans.ttf" as Ptr)
+    when r == 0 as Ptr:
+        r = mcp_font_try(d, "LXGWWenKai-Regular.ttf" as Ptr)
+    when r == 0 as Ptr:
+        r = mcp_font_try("C:/Windows/Fonts" as Ptr, "segoeui.ttf" as Ptr)
+    when r == 0 as Ptr:
+        r = mcp_font_try("/usr/share/fonts/truetype/dejavu" as Ptr, "DejaVuSans.ttf" as Ptr)
+    hub_free(fd)
+    when r != 0 as Ptr:
+        MCP_FONT_PATH = r
+        return MCP_FONT_PATH
+    # 兜底：历史行为（cwd 就是仓库根时等价于 <仓库>/resource/...）
+    MCP_FONT_PATH = hub_strdup("resource/LXGWWenKai-Regular.ttf" as Ptr)
+    return MCP_FONT_PATH
+
+fn mcp_res_uri(server: Ptr, tail: Ptr) -> Ptr:
+    return hub_format("bshubit://%s/%s" as Ptr, server, tail) as Ptr
+
+fn mcp_res_entry(body: HubSlice, server: Ptr, tail: Ptr, dsc: Ptr, last: I32) -> Void:
+    let u: Ptr = mcp_res_uri(server, tail)
+    let nm: Ptr = hub_format("%s %s" as Ptr, server, tail) as Ptr
+    hub_slice_puts(body, "{\"uri\":" as Ptr)
+    json_write_quoted(body, u)
+    hub_slice_puts(body, ",\"name\":" as Ptr)
+    json_write_quoted(body, nm)
+    hub_slice_puts(body, ",\"description\":" as Ptr)
+    json_write_quoted(body, dsc)
+    hub_slice_puts(body, ",\"mimeType\":\"text/plain\"}" as Ptr)
+    when last == 0:
+        hub_slice_puts(body, "," as Ptr)
+    hub_free(u)
+    hub_free(nm)
+    return
+
+fn mcp_res_list(s: HubSlice, a: Ptr, idh: U64, server: Ptr) -> Ptr:
+    let body: HubSlice = slice_create(1, 1024)
+    hub_slice_puts(body, "{\"resources\":[" as Ptr)
+    # 兼容旧 URI：<server>://help 一直指向同一份手册（旧客户端与仓库用例都还在用它）
+    let legacy: Ptr = hub_format("%s://help" as Ptr, server) as Ptr
+    let lname: Ptr = hub_format("%s manual" as Ptr, server) as Ptr
+    hub_slice_puts(body, "{\"uri\":" as Ptr)
+    json_write_quoted(body, legacy)
+    hub_slice_puts(body, ",\"name\":" as Ptr)
+    json_write_quoted(body, lname)
+    hub_slice_puts(body, ",\"description\":\"Legacy alias of bshubit://<server>/manual (same text as the help tool).\",\"mimeType\":\"text/plain\"}," as Ptr)
+    hub_free(legacy)
+    hub_free(lname)
+    mcp_res_entry(body, server, "manual" as Ptr, "Full manual: the same text the help tool returns (workflow, tool list, limits, contact)." as Ptr, 0)
+    mcp_res_entry(body, server, "tools" as Ptr, "Tool catalog: name, description and inputSchema of every tool (same as tools/list)." as Ptr, 0)
+    mcp_res_entry(body, server, "examples" as Ptr, "Copy-paste examples for the common workflows." as Ptr, 1)
+    hub_slice_puts(body, "]}" as Ptr)
+    slice_wbyte(body, 0)
+    let bv: HubSlice = body
+    let r: Ptr = mcp_result(s, a, idh, bv.data)
+    slice_free(body)
+    return r
+
+# 从一次 tools/call 的**回执 JSON** 里取 result.content[0].text（拷贝，模型随后释放）。
+# 用途：manual 资源与 help 工具共用同一份正文，不再抄第二份。
+fn mcp_text_from_call(js: Ptr) -> Ptr:
+    when js == 0 as Ptr:
+        return 0 as Ptr
+    let n: I32 = hub_strlen(js)
+    when n <= 0:
+        return 0 as Ptr
+    let m: Ptr = json_decode(js, n)
+    # 不是 tools/call 回执（例如某个服务直接把手册正文当资源内容）时按纯文本用
+    when m == 0 as Ptr:
+        return hub_strdup(js)
+    let ar: Ptr = ir_model_arena(m)
+    let rt: U64 = ir_model_root(m)
+    let rs: U64 = ir_map_find(ar, rt, "result" as Ptr)
+    let ct: U64 = ir_map_find(ar, rs, "content" as Ptr)
+    let f0: U64 = ir_child_at(ar, ct, 0)
+    let th: U64 = ir_map_find(ar, f0, "text" as Ptr)
+    let cp: Ptr = 0 as Ptr
+    when th != 0 as U64:
+        cp = hub_strdup(ir_text_of(ar, th))
+    ir_model_free(m)
+    ptr_free(m)
+    when cp == 0 as Ptr:
+        cp = hub_strdup(js)
+    return cp
+
+fn mcp_res_read(s: HubSlice, a: Ptr, idh: U64, root: U64, server: Ptr, help_json: Ptr, tools_json: Ptr, examples: Ptr) -> Ptr:
+    let ph: U64 = ir_map_find(a, root, "params" as Ptr)
+    let uh: U64 = ir_map_find(a, ph, "uri" as Ptr)
+    when uh == 0 as U64 || ir_kind(a, uh) != IR_KIND_TEXT:
+        return mcp_err(s, a, idh, 0 - 32602, "missing uri" as Ptr)
+    let uri: Ptr = ir_text_of(a, uh)
+    let u1: Ptr = mcp_res_uri(server, "manual" as Ptr)
+    let u2: Ptr = mcp_res_uri(server, "tools" as Ptr)
+    let u3: Ptr = mcp_res_uri(server, "examples" as Ptr)
+    let text: Ptr = 0 as Ptr
+    when hub_str_eq(uri, u1) == true:
+        text = mcp_text_from_call(help_json)
+    else when hub_str_eq(uri, u2) == true:
+        text = hub_strdup(tools_json)
+    else when hub_str_eq(uri, u3) == true:
+        text = hub_strdup(examples)
+    else:
+        # 兼容旧 URI：<server>://<任意旧视图> 都回同一份手册，不让旧客户端拿 -32602
+        let pre: Ptr = hub_format("%s://" as Ptr, server) as Ptr
+        when hub_strlen(pre) > 0:
+            when hub_text_find(uri, pre) == 0:
+                text = mcp_text_from_call(help_json)
+        hub_free(pre)
+    hub_free(u1)
+    hub_free(u2)
+    hub_free(u3)
+    when text == 0 as Ptr:
+        return mcp_err(s, a, idh, 0 - 32602, "unknown resource uri" as Ptr)
+    let r: Ptr = mcp_resource_text(s, a, idh, uri, text)
+    hub_free(text)
+    return r
+
+fn mcp_prompts_list(s: HubSlice, a: Ptr, idh: U64, name: Ptr, dsc: Ptr) -> Ptr:
+    let body: HubSlice = slice_create(1, 768)
+    hub_slice_puts(body, "{\"prompts\":[{\"name\":" as Ptr)
+    json_write_quoted(body, name)
+    hub_slice_puts(body, ",\"description\":" as Ptr)
+    json_write_quoted(body, dsc)
+    hub_slice_puts(body, ",\"arguments\":[{\"name\":\"task\",\"description\":\"Optional one-line description of the task at hand\",\"required\":false}]}]}" as Ptr)
+    slice_wbyte(body, 0)
+    let bv: HubSlice = body
+    let r: Ptr = mcp_result(s, a, idh, bv.data)
+    slice_free(body)
+    return r
+
+fn mcp_prompt_get(s: HubSlice, a: Ptr, idh: U64, root: U64, name: Ptr, dsc: Ptr, howto: Ptr) -> Ptr:
+    let ph: U64 = ir_map_find(a, root, "params" as Ptr)
+    let nh: U64 = ir_map_find(a, ph, "name" as Ptr)
+    when nh == 0 as U64 || ir_kind(a, nh) != IR_KIND_TEXT:
+        return mcp_err(s, a, idh, 0 - 32602, "missing prompt name" as Ptr)
+    when hub_str_eq(ir_text_of(a, nh), name) != true:
+        return mcp_err(s, a, idh, 0 - 32602, "unknown prompt" as Ptr)
+    let q: Ptr = 0 as Ptr
+    let ah: U64 = ir_map_find(a, ph, "arguments" as Ptr)
+    when ah != 0 as U64:
+        # 参数名兼容：新名字是 task，旧用例用 question / idea
+        let th2: U64 = ir_map_find(a, ah, "task" as Ptr)
+        when th2 == 0 as U64:
+            th2 = ir_map_find(a, ah, "question" as Ptr)
+        when th2 == 0 as U64:
+            th2 = ir_map_find(a, ah, "idea" as Ptr)
+        when th2 != 0 as U64 && ir_kind(a, th2) == IR_KIND_TEXT:
+            q = ir_text_of(a, th2)
+    let body: HubSlice = slice_create(1, 1024)
+    hub_slice_puts(body, "{\"description\":" as Ptr)
+    json_write_quoted(body, dsc)
+    hub_slice_puts(body, ",\"messages\":[{\"role\":\"user\",\"content\":{\"type\":\"text\",\"text\":" as Ptr)
+    # 任务描述必须并进**同一个** JSON 字符串，否则会出现两个相邻字符串（非法 JSON）
+    let txt: Ptr = howto
+    let own: Ptr = 0 as Ptr
+    when q != 0 as Ptr && hub_strlen(q) > 0:
+        own = hub_format("%s\n\nTask: %s" as Ptr, howto, q) as Ptr
+        txt = own
+    json_write_quoted(body, txt)
+    when own != 0 as Ptr:
+        hub_free(own)
+    hub_slice_puts(body, "}}]}" as Ptr)
+    slice_wbyte(body, 0)
+    let bv: HubSlice = body
+    let r: Ptr = mcp_result(s, a, idh, bv.data)
+    slice_free(body)
+    return r
 
 fn mcp_progress(on: I32, a: Ptr, h: U64, cur: I32, total: I32, msg: Ptr) -> Void:
     when on == 0:

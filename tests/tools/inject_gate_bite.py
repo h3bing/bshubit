@@ -69,6 +69,14 @@ import signal
 import subprocess
 import sys
 
+# ★Windows 适配：原生 python 的 stdout 默认按 locale（GBK）编码，本工具打印的
+#   `⇒`（U+21D2）等字符 GBK 编不出来 ⇒ 一遇到失败说明就 UnicodeEncodeError 当场崩，
+#   真正的失败项反而看不见。统一把 stdout 钉成 UTF-8（与本仓金标/聚合器一致）。
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
+
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 # ★2026-11-22（bug.md §400）：本文件跑在 Git Bash 的 python 上，`ROOT` 是
 #   `E:\bshubit` 这种**宿主**形式；而 `subprocess.run(["bash", AGG, …])` 交给的是

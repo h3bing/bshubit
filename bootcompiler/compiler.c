@@ -4824,6 +4824,24 @@ static int fn_is_variadic(const char *name) {
         if (strcmp(g_variadic_fns[i], name) == 0) return 1;
     return 0;
 }
+/* D-69：TCC 0.9.27 x64 在「多参调用 + 首参为浮点二元/一元复合表达式」时会破坏
+ * 首参 XMM 寄存器（实测 f2(a - 2.0, b) 把 b 传成 x）。生成的 C 本身合法，故在
+ * 代码生成层规避：把这类首参先用 statement expression 落到临时变量再传入。
+ * 自举侧 codegencore.bs 的 cg_arg_needs_float_hoist/cg_emit_args 必须保持同规则、
+ * 同 __atmp_<pt> 命名，否则 fixed_point/codegen_cross 的逐字节比对会红。 */
+static int arg_needs_float_hoist(ASTNode *a) {
+    if (!a) return 0;
+    const char *at = a->type_annotation ? a->type_annotation : expr_type(a);
+    const char *ct = bs_type_to_c(at);
+    if (!ct || (strcmp(ct, "double") != 0 && strcmp(ct, "float") != 0)) return 0;
+    ASTNode *cur = a;
+    while (cur) {
+        if (cur->type == AST_TYPE_CAST && cur->child_count >= 1) { cur = cur->children[0]; continue; }
+        if (cur->type == AST_UNARY_EXPR && cur->child_count >= 1) { cur = cur->children[0]; continue; }
+        break;
+    }
+    return cur && cur->type == AST_BINARY_EXPR && cur->child_count >= 2;
+}
 static int emit_call_args(ASTNode *n, int va_named, int *hoisted, int *has_ptr) {
     int extra = 0, pt = tmp_counter++;
     if (va_named >= 0 && n->child_count - 1 > va_named)
@@ -4851,6 +4869,13 @@ static int emit_call_args(ASTNode *n, int va_named, int *hoisted, int *has_ptr) 
         }
         if (n->children[i]->type != AST_BORROW_EXPR && n->children[i]->type_annotation && is_view_type(n->children[i]->type_annotation) && !(n->children[i]->type == AST_TYPE_CAST && n->children[i]->child_count >= 2 && n->children[i]->children[1] && (n->children[i]->children[1]->type == AST_TYPE_PTR || n->children[i]->children[1]->type == AST_BORROW_TYPE))) {
             out_append("&("); gen_expr(n->children[i]); out_append(")");
+            continue;
+        }
+        if (i == 1 && n->child_count > 2 && arg_needs_float_hoist(n->children[i])) {
+            const char *act = bs_type_to_c(n->children[i]->type_annotation ? n->children[i]->type_annotation : expr_type(n->children[i]));
+            out_format("({ %s __atmp_%d = ", act, pt);
+            gen_expr(n->children[i]);
+            out_format("; __atmp_%d; })", pt);
             continue;
         }
         gen_expr(n->children[i]);

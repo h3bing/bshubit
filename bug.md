@@ -38305,3 +38305,27 @@ modal 由智能页出）；`--window --selfplay` 从 37 项扩到 **42** 项；
   「格式化 vs 行为」的边界要在金标断言里逐条数出来，
   不能靠函数头注释推断（dxf.bs 头注只说「渲染 800×600 SVG」，
   说不出词汇表与属性面）。
+
+## §435 cadmcp/stepmcp shell 口径缺陷：顶点法线偏移致壁厚不均（体积 -25%），改面等距标准薄壁
+
+- 现象（2027-01-01 cadmcp 深度测试）：20×10×5 盒 `shell` t=1 时 `cadmcp evaluate`
+  `volume_approx=424.43`（标准面等距薄壁应为 568 = 1000−18×8×3），`watertight=true` 但壁厚不均；
+  `stepmcp shell` 对 cube_ap203.step（10×20×5）同 424。渲染外壳看不见内腔。
+- 根因：`L4-domain/cad/hub_step_mesh.bs` 的 `hub_step_mesh_shell` 用
+  `hub_step_mesh_offset(src, −thickness)`（顶点面积加权法线偏移）生成内壳 = 「顶点偏移」口径，
+  盒子角部只内缩 t/√3≈0.58t、棱部 t/√2≈0.71t、面心 t——不是面等距内缩，角部壁厚不足、体积差 −25%。
+- 修法：盒子（8 顶点/12 三角、顶点全在 bbox 角上）走显式标准壳：
+  外壳 = 输入 12 三角原样；内壳 = 8 个内缩角点（`x0+t`…`x1−t` 等 8 点，共点）+ 6 个裁剪内缩面
+  （每个外表三角映射到内缩角点，绕序反转 → 法线朝内腔），焊接后 `watertight=true`、`components=2`、
+  volume = 1000−432 = 568（`surface_area` 1144）；非盒网格保留顶点法线偏移回退。
+- 门禁更新（两处金标 424→568）：`tests/cases/cadmcp.bs:148`、`tests/cases/stepmcp.bs:236`；
+  `tests/cases/step_deep.bs`（10×10×6 盒 t=1 → 344，原断言 200<vol<600 仍成立）、
+  `tests/cases/step_feature.bs`（300<vol<700 仍成立）无需改。
+- 验证：`python .temp/cad_deep_test.py` shell_box vol_dev=0% / area_dev=0% / watertight=true；
+  `bash tests/cad_gate.sh` 8/8 PASS（step21/step_mesh/step_view/cadmcp/step_brep/step_corpus/step_feature/stepmcp）；
+  `step_deep.bs` `deep.shell ok=1`（同件 `deep.pairwise_boolean ok=0` 的 6 对失败为既有曲面布尔稳健性问题，
+  失败对 (0,5)(1,2)(2,5)(4,5) 不涉及 shell 网格，与本次改动无关）。
+- 教训：`watertight=true` 不等于口径正确——旧 shell 双壳闭合水密，但角部壁厚只有 0.58t；
+  体积/面积读数必须与独立数学公式对拍（只信 watertight 会漏掉这类「封闭但形状错」的缺陷）。
+
+> AI生成

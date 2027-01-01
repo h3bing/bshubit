@@ -33,6 +33,7 @@ echo "---- ② 试点名单（全量覆盖子集） ----"
 fail=0
 n=0
 while IFS= read -r m; do
+  m="${m%$'\r'}"
   case "$m" in ''|\#*) continue;; esac
   n=$((n + 1))
   if [ ! -f "$m" ]; then
