@@ -155,7 +155,7 @@ op 目录、回执读法与边界见 [`docs/gismcp.md`](docs/gismcp.md)。
 
 `bin/docmcp` 是文档处理 MCP：把 `doc_pipe` 的 58 种文档格式（markdown/html/json/docx/xlsx/pptx/pdf/epub/rtf/odt/…）
 统一 IR 暴露成 `formats` / `convert` / `extract` / `render`：
-任意格式互转（文本 JSON / 二进制 base64 / `out` 落盘）、任意格式抽纯文本或 Markdown、文档渲染成 PNG image content：
+任意格式互转（文本 JSON / 二进制 base64 / `out` 落盘）、任意格式抽纯文本或 Markdown、文档渲染成 PNG/JPEG/GIF/BMP/TIFF/PNM image content（字体/画布/边距/字号/行距/间距/配色可配，并支持导出 PDF）：
 
 ```json
 { "mcpServers": { "docmcp": { "command": "<repo>/bin/docmcp" } } }

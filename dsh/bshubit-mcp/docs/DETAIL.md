@@ -1,6 +1,6 @@
-# bshubit MCP servers
+# bshubit MCP servers（8 个本地服务）
 
-把 bshubit 仓库里 `make mcp` 产出的八个 MCP 服务端（stdio，每行一条 JSON-RPC）挂载到 DSH：
+把 bshubit 仓库里 `make mcp` 产出的八个 MCP 服务端（stdio，每行一条 JSON-RPC）挂载到 DSH。插件在启动时从当前 Session 工作区解析 `bin/`，用 `ctx.mcpManager.register` 注册服务，不保存任何机器相关绝对路径。
 
 | serverName | 可执行文件 | 工具命名空间示例 |
 |---|---|---|
@@ -21,10 +21,18 @@
 
 ## 查看/管理列表
 
-- 本 bundle 使用 `@deepseek-ai/dsh-mcp-manager/server` 行（字面配置），在
-  **插件 → Connectors**（需启用官方 `Connectors` 实验插件）里会列出这 8 个服务：
-  显示服务名、命令、开关，可编辑、测试连接、删除（bundle 层加的不可删除，可改或关）。
-- 仓库里的八个命令默认指向 `E:/bshubit/bin/<name>.exe`、`cwd: E:/bshubit`。换机器时可在
-  Connectors 页面逐项修改（会写进 profile 的 patch），或改本目录的 `cordis.patch.yml` 后重装。
+- 服务由插件注册，加载在插件生命周期内；停用/卸载插件即撤销。
+- 二进制查找顺序：`projectRoot` 配置 → 环境变量 `BSHUBIT_ROOT` → 当前 Session 工作区 → 从这些目录向上的祖先目录；要求 `<root>/bin/imagemcp.exe` 存在。
+- 换机器时不需要改 bundle：把 Session 工作区指到 bshubit 根目录，或设置 `BSHUBIT_ROOT` / `projectRoot`。
 - 若二进制尚未构建：在 bshubit 根目录执行 `make mcp`（Windows 用 `mingw32-make mcp`），或单独
   `make gbcadmcp` 等。重建后 mcp-client 会自动重启子进程。
+
+## 配置
+
+| 字段 | 默认 | 说明 |
+|---|---|---|
+| `projectRoot` | 当前 Session 工作区 | 可选的 bshubit 根目录覆盖 |
+| `startupTimeoutMs` | `30000` | MCP 握手与首次工具发现预算 |
+| `toolCallTimeoutMs` | `180000` | 单次工具调用超时 |
+
+所有服务使用 `toolLoading: on-demand`：模型先 `mcp__<serverName>__load_tools` 装载需要的工具，再调用，避免 8 个服务的完整 schema 长期占用上下文。

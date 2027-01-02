@@ -5,7 +5,7 @@
 > 内核：`L5-pipe/doc_pipe.bs`（58 格式统一 IR）+ `L5-pipe/renderdocpipe.bs`
 > 门禁：`tests/cases/docmcp.bs` → `tests/expected/docmcp.out`（`bash tests/run.sh =docmcp`，25 条判线）
 
-一句话：**用同一套统一 IR 读任意文档、转格式、抽纯文本、渲染成 PNG。**
+一句话：**用同一套统一 IR 读任意文档、转格式、抽纯文本、渲染成 PNG/JPEG/GIF/BMP/TIFF/PNM（以及导出 PDF）。**
 `doc_pipe` 已注册 58 种格式（json/markdown/html/docx/xlsx/pptx/pdf/epub/rtf/odt/ics/srt/…），
 docmcp 把它们按 MCP 工具暴露给 Claude Code / Cursor / Codex 等任意工作台。
 
@@ -45,7 +45,7 @@ bin/bshost L6-app/agent/mcp/docmcp.bs --run
 | `formats` | 列出 doc_pipe 注册的 58 个格式名 + 语义核心计数（prose/tree/list/table/graphic） | 无 |
 | `convert` | 任意注册格式 → 任意注册格式 | `from`、`to`、`content` 或 `content_b64`、`out?`、`max_chars?` |
 | `extract` | 任意格式 → 纯文本/Markdown（返回纯文本，给模型直接读） | `from`、`to?`（默认 `markdown`）、`content`/`content_b64`、`max_chars?` |
-| `render` | 文档 → PNG image content | `from`、`content`/`content_b64`、`w?`、`h?`、`font?` |
+| `render` | 文档 → image content（`format` 支持 png/jpeg/gif/bmp/tiff/pnm，布局可配） | `from`、`content`/`content_b64`、`w?`、`h?`、`font?`、`format?`、`margin?`、`body_size?`、`line_height?`、`h1?`/`h2?`/`h3?`、`code_size?`、`code_line_height?`、`heading_space_before?`、`heading_space_after?`、`paragraph_space?`、`list_indent?`、`quote_indent?`、`text_color?`、`page_bg?`、`code_bg?`、`quote_bar?` |
 
 `content` 是 UTF-8 文本；二进制输入（docx/xlsx/pptx/pdf/epub…）用 `content_b64`。
 解码后入参上限 **32 MiB**；请求行上限 64 MiB。
@@ -79,13 +79,17 @@ MCP 标准 image content：
 
 ```
 result.content[0] = {"type":"text","text":"rendered PNG"}
-result.content[1] = {"type":"image","data":"<base64 png>","mimeType":"image/png"}
+result.content[1] = {"type":"image","data":"<base64>","mimeType":"image/png|image/jpeg|image/gif|image/bmp|image/tiff|image/x-portable-anymap"}
 ```
 
 - `from=svg`：走 `svg_render_ir`（矢量渲染），`w`/`h` 上限 4096。
 - 其它格式：走 `renderdocpipe` 的语义排版，`w` 上限 4096、`h`（高度上限）缺省 20000，
   字体缺省 `<exe_dir>/../resource/LXGWWenKai-Regular.ttf`，可用 `font` 覆盖。
 - 文本类文档先按 `DOC` 排版；DXF/表格/图形/Mermaid 走对应语义排版；SVG 例外走矢量。
+- `format` 缺省 `png`；可选 `png`、`jpeg`（`jpg`）、`gif`、`bmp`、`tiff`（`tif`）、`pnm`（`ppm`/`pgm`/`pbm`）。输出字节由对应 bshubit 图像 codec 编码，MCP image content 的 `mimeType` 同步变化；尚未支持 WebP。
+- `w`/`h`/`font` 以 JSON 配置传给 `renderdocpipe`（修复了结构体被误当成配置 JSON、导致宽度/字体被忽略的问题）。
+- 排版参数同样映射到 `renderdocpipe` 的 JSON 配置：`margin` 0..400、`body_size` 8..96、`line_height` 80..300（%）、`h1`/`h2`/`h3` 8..128、`code_size` 8..96、`code_line_height` 80..300（%）、`heading_space_before`/`heading_space_after`/`paragraph_space`/`list_indent`/`quote_indent` 0..200，颜色用 `0xRRGGBB` 整数或 `#RRGGBB` 字符串。
+- 文档 ↔ PDF：`convert` 的 `to=pdf`（或 `from=pdf`）走 `doc_pipe` 的 PDF 编解码器，支持多页、Type0/Identity-H 与图片 XObject。
 
 ```json
 // render markdown -> png（实测）

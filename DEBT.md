@@ -936,4 +936,11 @@
 - 现状: 已消（2027-01-01）。`L6-app/agent/mcp/videomcp_render.bs` 的 `vmr_font_init` 用 `ptr_calloc(1, 8)` 建格子，紧接着 `*(cell as *HubTtf) = t` 按 `HubTtf` 结构体大小写下去（同仓其它调用点都用 `HUB_TTF_SIZE` / `sizeof(HubTtf)`），于是**每次 render/export 都越界写、踩坏堆头**：`bin/videomcp.exe` 的 `render`（单帧 PNG）与 `export`（mp4）随机崩溃，退出码 `0xC0000374`（STATUS_HEAP_CORRUPTION）。修法：格子改 `HUB_TTF_SIZE`。教训两条：① `tests/cases/*.bs` 是**宿主进程内**跑（`bshost --run`，arena 分配器，`_bsa_free` 是空操作），「格子偏小越界写」「重复释放」这一类在门禁里**完全看不见**，而 `bin/` 交付件是 `--no-arena`（真实 malloc/free），一崩就是堆损坏 —— 门禁要打交付件本身，已加 `tests/tools/mcp_smoke.py`（十个 MCP 服务：initialize / tools/list / help / 代表性功能调用 / 未知工具后仍存活，并校验 instructions 里的联系邮箱）；② 定位手段：`bshost --emit-c --no-arena` 出 C → `gcc -O1` 编译（复现同样的崩）→ 在**诊断用运行时头副本**里给每次分配加 32 字节哨兵、释放时校验并记录分配点返回地址 → `addr2line` 直接指到 `vmr_font_init`（诊断件只落 `.temp/`，未入库）。另注：`gbcadmcp` 的 `{type:"circle",r}` 便捷形状同日修过一处（Taylor 级数在 `2πi/n` 处发散，`r=18` 的圆柱 bbox 曾到 751×734），见 `tests/cases/gbcadmcp.bs` 的 `gbcadmcp.circle.bbox`。
 - 消账: 已满足 —— `python3 tests/tools/mcp_smoke.py` → **10/10 PASS**；`bash tests/run.sh =videomcp` → PASS=1 FAIL=0（金标不变）；修前复现（`bin/videomcp.exe` + 128×96 剧本 → `render` 退出码 `0xC0000374`）、修后同一用例 `render`/`export` 均 `ok:true`，含运镜+字幕的 4 帧 mp4（10 194 字节）可被 `assets probe` 反向读回；十服务 `initialize`/`tools/list`/`help`/功能调用全绿且 `instructions` 与 `help` 均含 `h3bing@163.com`。
 
+## D-72 未消：CAD 特征内核剩余几何限制（非盒薄壁/曲面相切布尔/盒专属倒角圆角）（2027-01-01）
+
+- 登记: 2027-01-01
+- 严重度: P2
+- 现状: 审核确认并保留的边界：① 倒角/圆角仅轴对齐盒快速路径，非盒输入返回空；② 非盒 `shell` 为顶点法线偏移近似，合法但尖角/薄壁可能被新校验拒绝，圆柱等简单体仍存在斜切壁厚偏差（例如 r=5/h=10/t=1 体积约 323.9 而非理想 380.9）；③ BSP CSG 在曲面相切/共切处（如 Z 圆柱∪X 圆柱、倒角盒∪圆角盒）可产出 `watertight:false`（边界边/非流形边/翻向面）或细碎体积，包含关系下大曲面布尔可能超时；④ 非平面/自交轮廓与原语跨轴旋转现已明确拒绝，不支持建模。平面/盒体共面、相交、包含、链式布尔与凹操作数已覆盖且水密。
+- 消账: 在 `tests/cases/step_feature.bs` 补充曲面相切布尔水密/体积回归与非盒壳解析等距基准，改用精确曲面求交/偏移算法后跑 `bash tests/run.sh =step_feature` 与 `bash tests/cad_gate.sh`，并保留复现 JSON 于 `out/cad_audit/`。
+
 > AI生成

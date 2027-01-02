@@ -1,6 +1,6 @@
 # STEP CAD 内核（Phase 1：只读查看 + 平面三角化起步）
 
-> 计划：[`plans/step_cad_kernel.md`](../plans/step_cad_kernel.md) · 状态：**Phase 1 / Phase 2 完成；Phase 3 进行中（`hub_step_boolean` BSP CSG union/difference/intersection + 尺度相关 T 形接缝修复；`hub_step_mesh_offset`/`hub_step_mesh_shell` 通用面等距 miter 偏移与薄壁壳（盒 + 非盒）；折线 sweep 逐段棱柱布尔并；倒角/圆角仍限轴对齐盒）**
+> 计划：[`plans/step_cad_kernel.md`](../plans/step_cad_kernel.md) · 状态：**Phase 1 / Phase 2 完成；Phase 3 进行中（`hub_step_boolean` BSP CSG union/difference/intersection + 尺度相关 T 形接缝修复；特征轮廓耳切/合法性校验、旋转/扫掠保守校验；`hub_step_mesh_offset`/`hub_step_mesh_shell` 通用面等距 miter 偏移与薄壁壳（盒 + 非盒）；折线 sweep 逐段棱柱布尔并；倒角/圆角仍限轴对齐盒）**
 
 本文件记录当前已落地的 STEP 能力与边界。完整路线图见计划文档。
 
@@ -57,7 +57,9 @@
   - `hub_step_mesh_weld`：按容差量化合并重复顶点、丢弃焊接后退化的三角形
   - `hub_step_mesh_sew`：缝合/修复（按容差合并重复顶点、丢弃退化三角形，返回合并顶点数）；`step_repair` 提供带统计/导出的缝合入口
   - `hub_step_mesh_self_intersections`：最长轴 AABB sweep + 共享坐标过滤 + 边-三角形/共面检测的非相邻三角形自交粗略计数
-  - `hub_step_mesh_extrude` / `hub_step_mesh_revolve`：开放平面轮廓挤出（含盖/侧壁/法线方向校正）与绕 X/Y/Z 轴旋转（整周/部分角带端盖，退化轴点焊接）
+  - `hub_step_mesh_extrude` / `hub_step_mesh_revolve`：开放平面轮廓挤出（含盖/侧壁/法线方向校正；凹多边形经 `sm_triangulate` 耳切经盖，`hub_step_mesh_profile_mesh` 校验平面性与自交）与绕 X/Y/Z 轴旋转（整周/部分角带端盖，退化轴点焊接；拒绝跨轴轮廓、法线平行轴的水平面、不过转轴的平行偏移平面）
+  - `hub_step_mesh_sweep`：沿 3D 折线扫掠；逐段正交标架与最小旋转传播，转角按角度平分面投影斜接；拒绝零长度段、掉头与锐角反向
+  - `hub_step_mesh_offset` / `hub_step_mesh_shell`：盒体走精确等距内腔；非盒回退顶点法线偏移，并校验内腔体积同号且小于外壳、包围盒不越界、无自交，不合法时拒绝而非输出翻穿实体
 - `L4-domain/cad/hub_step_boolean.bs`：Phase 3 实体建模入口 —— 两个封闭三角网格的 BSP CSG 布尔（`union` / `difference` / `intersection`），
   支持共面分类、多边形分裂/裁剪/反转、结果焊接与 T 形接缝自动分裂修复；
   T 接插入容差按包围盒对角线缩放且**不超过焊接容差 1e-5**（旧值 5e-4 会把仅靠近边的顶点误插成长薄片，引入非流形边/重复退化面）；
@@ -66,8 +68,9 @@
 - `L4-domain/cad/hub_step_mesh.bs` 追加 Phase 3 偏移/薄壁：`hub_step_mesh_offset`（**通用面等距 miter**：每个顶点聚集相邻三角面单位法向 n_i，
   解最小二乘 n_i·δ=dist，盒角得到 (t,t,t)、圆柱侧面得到 t/cos(θ/2)、圆柱顶缘得到径向+轴向斜接，壁厚均匀且不自交）、
   `hub_step_mesh_shell`（标准面等距薄壁：盒子走外表面 + 6 个内缩面（共边闭合、壁厚均匀 t，体积=外盒−(w−2t)(h−2t)(d−2t)），
-  非盒网格也走上述 miter 面等距（圆柱壳体积=外圆柱−内圆柱），双封闭壳），经 `step_offset` / `step_shell` 暴露；
+  非盒网格也走上述 miter 面等距（圆柱壳体积=外圆柱−内圆柱），双封闭壳；并校验内腔体积同号且小于外壳、包围盒不越界、无自交，`thickness*2 >= min bbox dim` 拒绝），经 `step_offset` / `step_shell` 暴露；
   折线扫掠（>2 路径点）由 feature 层逐段建棱柱后布尔并集（实体扫掠的正确并集口径，弯头不再内角斜切/外角过伸）
+；`hub_step_mesh_chamfer_box` / `hub_step_mesh_fillet_box` 的超大尺寸夹取到 `min_half_dim*0.999`
 - `L4-domain/cad/hub_step_view.bs`：网格预览与导出
   - `hub_step_render_png` / `hub_step_render_png_view`：归一化居中 → `HubScene3d` + `hub_scene_render` → PNG 字节；后者支持 `yaw`/`pitch` 轨道角与 `zoom` 距离系数
   - `hub_step_export_stl`（二进制/ASCII）、`hub_step_export_obj`、`hub_step_export_glb`（glTF 2.0 GLB）、
@@ -100,7 +103,7 @@
   `tests/cases/step_view.bs`（23 条判线，`bash tests/run.sh =step_view`）、
   `tests/cases/step_brep.bs`（19 条判线，`bash tests/run.sh =step_brep`）、
   `tests/cases/step_corpus.bs`（56 条判线，`bash tests/run.sh =step_corpus`）、
-  `tests/cases/step_feature.bs`（12 条判线，`bash tests/run.sh =step_feature`）、
+  `tests/cases/step_feature.bs`（20 条判线，`bash tests/run.sh =step_feature`）、
   `tests/cases/gbcadmcp.bs`（62 条判线，`bash tests/run.sh =gbcadmcp`）
 - 统一门禁：`bash tests/cad_gate.sh`（串 step21 / step_mesh / step_view / stepmcp 库 / gbcadmcp / step_brep / step_corpus / step_feature / unified_scene / caduni + `cad.suite`），已接入 `tests/all_gates.sh`；
   扩展基准见 [`cad_suite.md`](cad_suite.md)（`tests/cad_suite_gate.sh`，配置驱动，基线比对）
@@ -110,9 +113,9 @@
 - 不做 EXPRESS schema 语义校验 / 实体属性合法性检查
 - 三角化子集：高密度 B-spline 修剪环（如 >512 点）按 UV 形状抽稀后三角化；H2 3 个闭曲面退化/双缝线面通过
   双缝线 pcurve 连续选择与零 UV 面积 3D 投影回退已覆盖
-- 挤出/旋转以开放平面轮廓网格（如单面/带孔平面）为输入；不支持对封闭实体做布尔/特征历史重建
+- 挤出/旋转以开放平面轮廓网格（如单面/带孔平面）为输入；轮廓必须共面且简单（非平面/自交轮廓明确拒绝并返回空结果）；旋转轮廓不得跨轴或位于平行/偏移于转轴的平面；不支持对封闭实体做布尔/特征历史重建
 - 解析质量属性覆盖单实体圆柱/中空圆柱/圆锥/球/半球，其余实体回退网格近似；自交检测为粗略非相邻三角对检测
-- 布尔/偏移/薄壁/轴对齐盒倒角与圆角均为 mesh 级子集（要求封闭三角网格；尚未做曲面-曲面精确求交/任意边圆角）
+- 布尔/偏移/薄壁/轴对齐盒倒角与圆角均为 mesh 级子集（要求封闭三角网格；尚未做曲面-曲面精确求交/任意边圆角）：倒角/圆角仅支持轴对齐盒；非盒薄壁回退顶点法线偏移为近似（尖角/薄壁可能被合规校验拒绝，圆柱等外壁有轻微斜切）；BSP CSG 对平面/盒体共面运算稳定，但曲面相切或同一区域的圆角/倒角互减可能产生非流形/翻向边或极细碎三角形，甚至大三角数用例耗时激增；空交集/结果为空按求值失败返回
 - 特征树复杂零件采用「简单特征（拉伸/旋转/扫掠/壳/倒角/圆角）+ 嵌套布尔（union/difference/intersection）组合」模型；真机 LongCat 已验证 3 简单体嵌套布尔出带槽带凸台安装板（体积 13800、面积 6200、水密）
 - STEP 写回保留产品名/颜色/毫米单位，但装配层级在导出时展平为单产品网格
 - 不覆盖裁剪/非整椭圆 pcurve 情形
