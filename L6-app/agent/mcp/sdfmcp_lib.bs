@@ -36,6 +36,7 @@ import "L4-domain/media/hub_video.bs"
 import "L4-domain/codec/data/base64.bs"
 import "L4-domain/codec/image/png.bs"
 import "L4-domain/codec/video/apng.bs"
+import "L4-domain/codec/video/mp4.bs"
 
 # resources / prompts 的正文常量（用的时候再 `as Ptr`；BS 的 const 不写成 `"..." as Ptr`）
 const SDFM_PROMPT_NAME = "model_part"
@@ -100,6 +101,12 @@ let SDFM_LOG_TOOL: Ptr = 0 as Ptr
 let SDFM_PROG_A: Ptr = 0 as Ptr
 let SDFM_PROG_H: U64 = 0 as U64
 let SDFM_PROG_ON: I32 = 0
+let SDFM_CUR_ID: Ptr = 0 as Ptr
+let SDFM_CUR_TOKEN: Ptr = 0 as Ptr
+let SDFM_CANCELLED: I32 = 0
+let SDFM_PROG_START: I64 = 0
+let SDFM_PROG_STEPS: I32 = 96
+let SDFM_PROG_SAMPLES: I32 = 1
 let SDFM_VN: Ptr = 0 as Ptr         # 128 × Ptr：let 变量名（指向当前请求 IR 文本）
 let SDFM_VV: Ptr = 0 as Ptr         # 128 × F64：let 变量值
 let SDFM_NV: I32 = 0
@@ -2272,6 +2279,17 @@ fn sdfm_op_array(a: Ptr, mh: U64, made: HubSlice) -> I32:
                     return 0 - 1
                 ptr_write_i32(ptr_add(nodes, idx * 4), inst)
                 idx = idx + 1
+                when idx % 64 == 0 || idx == total:
+                    mcp_progress(SDFM_PROG_ON, SDFM_PROG_A, SDFM_PROG_H, idx, total, "array expand" as Ptr)
+                    when sdfm_cancel_peek() != 0:
+                        sdfm_fail(SDFM_E_ARGS, "array", "cancelled by client" as Ptr)
+                        ptr_free(cnts)
+                        ptr_free(nodes)
+                        ptr_free(v)
+                        ptr_free(step)
+                        ptr_free(start)
+                        ptr_free(center)
+                        return 0 - 1
                 iz = iz + 1
             iy = iy + 1
         ix = ix + 1
@@ -2505,6 +2523,10 @@ fn sdfm_batch_apply(a: Ptr, opsh: U64, made: HubSlice) -> I32:
         i = i + 1
         when i % 16 == 0:
             mcp_progress(SDFM_PROG_ON, SDFM_PROG_A, SDFM_PROG_H, i, n, "applying ops" as Ptr)
+            when sdfm_cancel_peek() != 0:
+                sdfm_vars_free()
+                sdfm_fail(SDFM_E_ARGS, "ops", "cancelled by client" as Ptr)
+                return 0 - 1
     sdfm_vars_free()
     mcp_progress(SDFM_PROG_ON, SDFM_PROG_A, SDFM_PROG_H, n, n, "ops applied" as Ptr)
     return 0
@@ -3231,7 +3253,60 @@ fn sdfm_session_reset() -> Void:
     sdfm_mat_boot()
     return
 
+# ---- 进度与取消：把 hub_sdf 的逐行钩子接到 MCP notifications/progress ----
+fn sdfm_canon_id(a: Ptr, h: U64) -> Ptr:
+    let s: HubSlice = slice_create(1, 64)
+    mcp_push_id(s, a, h)
+    slice_wbyte(s, 0)
+    let v: HubSlice = s
+    return v.data
+
+# 长任务执行期间从 stdin 抢先读走 notifications/cancelled（主循环此时阻塞在 tools/call 上）
+fn sdfm_cancel_peek() -> I32:
+    when SDFM_CANCELLED != 0:
+        return 1
+    when hub_stdin_poll(0) != 1:
+        return 0
+    let line: Ptr = hub_file_read_line(hub_stdin(), 65536, 1)
+    when line == 0 as Ptr:
+        return 0
+    let m: Ptr = json_decode(line, hub_strlen(line))
+    when m != 0 as Ptr:
+        let ra: Ptr = ir_model_arena(m)
+        let rr: U64 = ir_model_root(m)
+        let mh: U64 = ir_map_find(ra, rr, "method" as Ptr)
+        when mh != 0 as U64 && ir_kind(ra, mh) == IR_KIND_TEXT:
+            when hub_str_eq(ir_text_of(ra, mh), "notifications/cancelled" as Ptr) == true:
+                let ph: U64 = ir_map_find(ra, rr, "params" as Ptr)
+                when ph != 0 as U64:
+                    let rid: Ptr = sdfm_canon_id(ra, ir_map_find(ra, ph, "requestId" as Ptr))
+                    let tok: Ptr = sdfm_canon_id(ra, ir_map_find(ra, ph, "progressToken" as Ptr))
+                    let hit: I32 = 0
+                    when SDFM_CUR_ID != 0 as Ptr && hub_str_eq(rid, SDFM_CUR_ID) == true:
+                        hit = 1
+                    when SDFM_CUR_TOKEN != 0 as Ptr && hub_str_eq(tok, SDFM_CUR_TOKEN) == true:
+                        hit = 1
+                    when hit != 0:
+                        SDFM_CANCELLED = 1
+                    ptr_free(rid)
+                    ptr_free(tok)
+        ir_model_free(m)
+        ptr_free(m)
+    ptr_free(line)
+    return SDFM_CANCELLED
+
+fn __sdfm_prog_hook(cur: I32, total: I32, msg: Ptr) -> I32:
+    sdfm_cancel_peek()
+    when msg != 0 as Ptr && SDFM_PROG_ON != 0:
+        let elapsed: I64 = hub_time_now() - SDFM_PROG_START
+        let label: Ptr = hub_format("%s steps=%d samples=%d elapsed=%llds" as Ptr,
+            msg, SDFM_PROG_STEPS, SDFM_PROG_SAMPLES, elapsed) as Ptr
+        mcp_progress(SDFM_PROG_ON, SDFM_PROG_A, SDFM_PROG_H, cur, total, label)
+        hub_free(label)
+    return SDFM_CANCELLED
+
 fn sdfm_init() -> I32:
+    hub_progress_set(__sdfm_prog_hook as Ptr)
     SDFM_W = 0 as Ptr
     SDFM_SYM = 0 as Ptr
     SDFM_MSYM = 0 as Ptr
@@ -3248,6 +3323,7 @@ fn sdfm_init() -> I32:
     return 0
 
 fn sdfm_free() -> Void:
+    hub_progress_set(0 as Ptr)
     when SDFM_W != 0 as Ptr:
         sdf_world_free(SDFM_W)
     when SDFM_SYM != 0 as Ptr:
@@ -3787,6 +3863,17 @@ fn sdfm_tool_export(s: HubSlice, a: Ptr, idh: U64, ah: U64) -> Ptr:
                 when do_check != 0:
                     q = ptr_calloc(5, 4)
                     sdf_mesh_check(m, q)
+        mcp_progress(SDFM_PROG_ON, SDFM_PROG_A, SDFM_PROG_H, 1, 3, "meshing" as Ptr)
+        when sdfm_cancel_peek() != 0:
+            slice_free(out)
+            slice_free(tried)
+            when q != 0 as Ptr:
+                ptr_free(q)
+            when m != 0 as Ptr:
+                hub_mesh_free(m)
+            when owned_path == 1:
+                hub_free(path)
+            return mcp_tool_text(s, a, idh, "export: cancelled by client" as Ptr, 1)
         when m == 0 as Ptr:
             break
         when res_auto != 0 && do_check != 0 && pass == 0 && res < 96:
@@ -4212,8 +4299,11 @@ fn sdfm_orbit_run(s: HubSlice, a: Ptr, idh: U64, ah: U64, iw: I32, ih: I32, step
     when path == 0 as Ptr:
         path = "sdfmcp_orbit.png" as Ptr
     let ext: Ptr = sdfm_ext(path)
-    when ext == 0 as Ptr || (hub_str_eq(ext, "png" as Ptr) != true && hub_str_eq(ext, "apng" as Ptr) != true):
-        return mcp_tool_text(s, a, idh, "orbit: output is an animated PNG; use a .png or .apng path" as Ptr, 1)
+    when ext == 0 as Ptr || !(hub_str_eq(ext, "png" as Ptr) == true || hub_str_eq(ext, "apng" as Ptr) == true || hub_str_eq(ext, "mp4" as Ptr) == true):
+        return mcp_tool_text(s, a, idh, "orbit: output is an animated PNG or MP4; use a .png, .apng or .mp4 path" as Ptr, 1)
+    let want_mp4: I32 = 0
+    when hub_str_eq(ext, "mp4" as Ptr) == true:
+        want_mp4 = 1
     let bb: Ptr = ptr_calloc(6, 8)
     let br: I32 = sdf_world_bounds(SDFM_W, bb)
     let cx: F64 = 0.0
@@ -4263,36 +4353,54 @@ fn sdfm_orbit_run(s: HubSlice, a: Ptr, idh: U64, ah: U64, iw: I32, ih: I32, step
         sdf_camera_init(cam, ex, ey, ez, cx, cy, cz, 40.0, asp)
         let fimg: HubImage = hub_video_frame(v, i as U32)
         mcp_progress(SDFM_PROG_ON, SDFM_PROG_A, SDFM_PROG_H, i, frames, "orbit frame" as Ptr)
+        when SDFM_CANCELLED != 0:
+            hub_video_free(v)
+            ptr_free(cam)
+            return mcp_tool_text(s, a, idh, "orbit: cancelled by client" as Ptr, 1)
         when bvh != 0:
             sdf_render_bvh(SDFM_W, cam, fimg, steps, samples)
         else:
             sdf_render(SDFM_W, cam, fimg, steps, samples)
+        when SDFM_CANCELLED != 0:
+            hub_video_free(v)
+            ptr_free(cam)
+            return mcp_tool_text(s, a, idh, "orbit: cancelled by client" as Ptr, 1)
         hub_video_set_delay(v, i as U32, us as U32)
         i = i + 1
     ptr_free(cam)
+    mcp_progress(SDFM_PROG_ON, SDFM_PROG_A, SDFM_PROG_H, frames, frames, "encoding video" as Ptr)
     let f0: HubImage = hub_video_frame(v, 0)
     let poster: HubSlice = png_encode(f0)
     let b64: Ptr = 0 as Ptr
     when poster.data != 0 as Ptr && poster.len as I32 > 0:
         b64 = base64_encode(poster.data, poster.len as I32)
     slice_free(poster)
-    let apng: HubSlice = apng_encode(v)
+    let apng: HubSlice
+    when want_mp4 == 0:
+        apng = apng_encode(v)
+    else:
+        apng = mp4_encode(v as Ptr)
     hub_video_free(v)
+    let fmtname: Ptr = "apng" as Ptr
+    when want_mp4 != 0:
+        fmtname = "mp4" as Ptr
     when apng.data == 0 as Ptr || apng.len as I32 <= 0:
         when b64 != 0 as Ptr:
             ptr_free(b64)
-        return mcp_tool_text(s, a, idh, "orbit: APNG encode failed" as Ptr, 1)
+        return mcp_tool_text(s, a, idh, "orbit: video encode failed" as Ptr, 1)
     let abytes: I32 = apng.len as I32
     let wr: I32 = sdfm_save_bytes(path, apng.data, abytes)
     slice_free(apng)
     when wr != 0:
         when b64 != 0 as Ptr:
             ptr_free(b64)
-        return mcp_tool_text(s, a, idh, "orbit: could not write the APNG file" as Ptr, 1)
+        return mcp_tool_text(s, a, idh, "orbit: could not write the video file" as Ptr, 1)
     when b64 == 0 as Ptr:
         return mcp_tool_text(s, a, idh, "orbit: poster encode failed" as Ptr, 1)
     let meta: HubSlice = slice_create(1, 256)
-    hub_slice_puts(meta, "{\"ok\":true,\"mode\":\"orbit\",\"format\":\"apng\",\"path\":" as Ptr)
+    hub_slice_puts(meta, "{\"ok\":true,\"mode\":\"orbit\",\"format\":" as Ptr)
+    json_write_quoted(meta, fmtname)
+    hub_slice_puts(meta, ",\"path\":" as Ptr)
     json_write_quoted(meta, path)
     hub_slice_puts(meta, hub_format(",\"frames\":%d,\"fps\":%d,\"start_deg\":%.6g,\"sweep_deg\":%.6g,\"pingpong\":%d,\"elevation\":%.6g,\"elevation_end\":%.6g,\"zoom\":%.6g,\"zoom_end\":%.6g,\"w\":%d,\"h\":%d,\"bytes\":%d,\"loop\":\"infinite\"}" as Ptr,
         frames, fps, start_deg, sweep, ping, elev_deg, elev_end_deg, zoom0, zoom1, iw, ih, abytes) as Ptr)
@@ -4345,6 +4453,8 @@ fn sdfm_tool_render(s: HubSlice, a: Ptr, idh: U64, ah: U64) -> Ptr:
         samples = 1
     when samples > 4:
         samples = 4
+    SDFM_PROG_STEPS = steps
+    SDFM_PROG_SAMPLES = samples
     let mode: Ptr = sdfm_opt_text(a, ah, "mode" as Ptr)
     when mode == 0 as Ptr:
         mode = "shaded" as Ptr
@@ -4462,6 +4572,10 @@ fn sdfm_tool_render(s: HubSlice, a: Ptr, idh: U64, ah: U64) -> Ptr:
         ptr_free(envb)
         ptr_free(cam)
 
+    when SDFM_CANCELLED != 0:
+        hub_image_free(img)
+        return mcp_tool_text(s, a, idh, "render: cancelled by client" as Ptr, 1)
+    mcp_progress(SDFM_PROG_ON, SDFM_PROG_A, SDFM_PROG_H, 2, 2, "render complete" as Ptr)
     let png: HubSlice = png_encode(img)
     hub_image_free(img)
     when png.data == 0 as Ptr || png.len as I32 <= 0:
@@ -5261,12 +5375,20 @@ fn sdfm_tool_dxf(s: HubSlice, a: Ptr, idh: U64, ah: U64) -> Ptr:
         loop:
             when k >= cnt || sdfm_bad():
                 break
+            mcp_progress(SDFM_PROG_ON, SDFM_PROG_A, SDFM_PROG_H, k, cnt, "dxf view" as Ptr)
+            when sdfm_cancel_peek() != 0:
+                ptr_free(d)
+                ptr_free(up)
+                ptr_free(names)
+                slice_free(ent)
+                return mcp_tool_text(s, a, idh, "dxf: cancelled by client" as Ptr, 1)
             sdfm_view_set(*(ptr_add(names, k * 8) as *Ptr), d, up)
             let offx: F64 = (k % cols) as F64 * cell
             let offy: F64 = (0.0 - ((k / cols) as F64)) * cell
             sdfm_dxf_trace_view(ent, sdfm_dxf_layer_name(k), d, up, r2, ex, offx, offy, steps)
             nviews = nviews + 1
             k = k + 1
+        mcp_progress(SDFM_PROG_ON, SDFM_PROG_A, SDFM_PROG_H, cnt, cnt, "dxf views done" as Ptr)
         ptr_free(d)
         ptr_free(up)
         ptr_free(names)
@@ -5529,30 +5651,51 @@ fn sdfm_call_tool(s: HubSlice, a: Ptr, idh: U64, root: U64) -> Ptr:
     let ah: U64 = ir_map_find(a, ph, "arguments" as Ptr)
     when nh == 0 as U64 || ir_kind(a, nh) != IR_KIND_TEXT:
         return mcp_err(s, a, idh, 0 - 32602, "missing tool name" as Ptr)
+    when SDFM_CUR_ID != 0 as Ptr:
+        ptr_free(SDFM_CUR_ID)
+        SDFM_CUR_ID = 0 as Ptr
+    when SDFM_CUR_TOKEN != 0 as Ptr:
+        ptr_free(SDFM_CUR_TOKEN)
+        SDFM_CUR_TOKEN = 0 as Ptr
+    SDFM_CUR_ID = sdfm_canon_id(a, idh)
+    SDFM_CANCELLED = 0
+    SDFM_PROG_A = a
+    SDFM_PROG_H = 0 as U64
+    SDFM_PROG_ON = 0
+    SDFM_PROG_START = hub_time_now()
     let metah: U64 = ir_map_find(a, ph, "_meta" as Ptr)
     when metah != 0 as U64:
         let pt: U64 = ir_map_find(a, metah, "progressToken" as Ptr)
         when pt != 0 as U64 && (ir_kind(a, pt) == IR_KIND_INT || ir_kind(a, pt) == IR_KIND_TEXT):
-            SDFM_PROG_A = a
             SDFM_PROG_H = pt
             SDFM_PROG_ON = 1
+            SDFM_CUR_TOKEN = sdfm_canon_id(a, pt)
     let nm: Ptr = ir_text_of(a, nh)
     SDFM_LOG_TOOL = nm
+    let out: Ptr = 0 as Ptr
     when hub_str_eq(nm, "help" as Ptr) == true:
-        return sdfm_tool_help(s, a, idh, ah)
-    when hub_str_eq(nm, "build" as Ptr) == true:
-        return sdfm_tool_build(s, a, idh, ah)
-    when hub_str_eq(nm, "inspect" as Ptr) == true:
-        return sdfm_tool_inspect(s, a, idh, ah)
-    when hub_str_eq(nm, "tx" as Ptr) == true:
-        return sdfm_tool_tx(s, a, idh, ah)
-    when hub_str_eq(nm, "export" as Ptr) == true:
-        return sdfm_tool_export(s, a, idh, ah)
-    when hub_str_eq(nm, "render" as Ptr) == true:
-        return sdfm_tool_render(s, a, idh, ah)
-    when hub_str_eq(nm, "dxf" as Ptr) == true:
-        return sdfm_tool_dxf(s, a, idh, ah)
-    return mcp_err(s, a, idh, 0 - 32602, "unknown tool" as Ptr)
+        out = sdfm_tool_help(s, a, idh, ah)
+    else when hub_str_eq(nm, "build" as Ptr) == true:
+        out = sdfm_tool_build(s, a, idh, ah)
+    else when hub_str_eq(nm, "inspect" as Ptr) == true:
+        out = sdfm_tool_inspect(s, a, idh, ah)
+    else when hub_str_eq(nm, "tx" as Ptr) == true:
+        out = sdfm_tool_tx(s, a, idh, ah)
+    else when hub_str_eq(nm, "export" as Ptr) == true:
+        out = sdfm_tool_export(s, a, idh, ah)
+    else when hub_str_eq(nm, "render" as Ptr) == true:
+        out = sdfm_tool_render(s, a, idh, ah)
+    else when hub_str_eq(nm, "dxf" as Ptr) == true:
+        out = sdfm_tool_dxf(s, a, idh, ah)
+    else:
+        out = mcp_err(s, a, idh, 0 - 32602, "unknown tool" as Ptr)
+    # MCP 规范：被 notifications/cancelled 取消的请求回 -32800 Request cancelled。
+    # out 就是本函数 slice s 的 data，不能先 free；须先清空 len，否则错误 JSON
+    # 会拼在上一条响应尾部（hub_println 遇 NUL 截断，错误包发不出去）。
+    when SDFM_CANCELLED != 0 && idh != 0 as U64:
+        slice_clear(s)
+        out = mcp_err(s, a, idh, 0 - 32800, "request cancelled" as Ptr)
+    return out
 
 # 一行请求 → 一行响应；通知回 0
 fn sdfmcp_handle(line: Ptr) -> Ptr:
@@ -5585,6 +5728,24 @@ fn sdfmcp_handle(line: Ptr) -> Ptr:
             out = mcp_result(s, a, idh, SDFM_TOOLS_JSON as Ptr)
         else when hub_str_eq(meth, "tools/call" as Ptr) == true:
             out = sdfm_call_tool(s, a, idh, root)
+            when SDFM_CANCELLED != 0 && idh != 0 as U64:
+                slice_clear(s)
+                out = mcp_err(s, a, idh, 0 - 32800, "request cancelled" as Ptr)
+        else when hub_str_eq(meth, "notifications/cancelled" as Ptr) == true:
+            # 正常主循环收到取消通知：按 requestId / progressToken 比对当前请求
+            let ph: U64 = ir_map_find(a, root, "params" as Ptr)
+            when ph != 0 as U64:
+                let rid: Ptr = sdfm_canon_id(a, ir_map_find(a, ph, "requestId" as Ptr))
+                let tok: Ptr = sdfm_canon_id(a, ir_map_find(a, ph, "progressToken" as Ptr))
+                let hit: I32 = 0
+                when SDFM_CUR_ID != 0 as Ptr && hub_str_eq(rid, SDFM_CUR_ID) == true:
+                    hit = 1
+                when SDFM_CUR_TOKEN != 0 as Ptr && hub_str_eq(tok, SDFM_CUR_TOKEN) == true:
+                    hit = 1
+                when hit != 0:
+                    SDFM_CANCELLED = 1
+                ptr_free(rid)
+                ptr_free(tok)
         else when hub_str_eq(meth, "ping" as Ptr) == true:
             out = mcp_result(s, a, idh, "{}" as Ptr)
         else when hub_str_eq(meth, "resources/list" as Ptr) == true:

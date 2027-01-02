@@ -3568,6 +3568,19 @@ static inline I32 hub_fprintf(FileHandle f, char *fmt, ...) {
     return r;
 }
 
+/* ---- 长任务进度/取消回调 ----
+ * 本仓库内置 TCC 对「struct 成员是函数指针」的 f.call(...) 调用会生成
+ * 错误代码并触发 0xC0000005（实测 .temp/tcc_fnptr.c 最小复现）；
+ * 而纯 typedef 函数指针调用正常。因此回调经纯函数指针槽注册，不用 view 承载。 */
+typedef int (*bs_progress_fn)(int cur, int total, char *msg);
+static bs_progress_fn bs_progress_hook = NULL;
+static inline void hub_progress_set(Ptr cb) {
+    bs_progress_hook = (bs_progress_fn)cb;
+}
+static inline int hub_progress_call(int cur, int total, char *msg) {
+    return bs_progress_hook ? bs_progress_hook(cur, total, msg) : 0;
+}
+
 /* ================================================================
  * 宏别名已移除.
  * codegen 直接输出 hub_* 名称, 不再需要宏重定向.

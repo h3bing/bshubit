@@ -15,7 +15,7 @@
 
 ## 当前读数
 
-`bootcompiler/runtime.bs` 共 **223** 个 `extern fn`，基线清单在
+`bootcompiler/runtime.bs` 共 **226** 个 `extern fn`，基线清单在
 `tests/data/runtime_externs.txt`，由 `tests/runtime_deps.sh` 对表：
 
 - **新增 extern 判红**（要求先给「为什么不能 BS 实现」，且名字必须出现在本文件里）；
@@ -28,6 +28,13 @@
 > 221 → 222 的新增是 `hub_recv_timeout`（OS 边界：socket 收包超时；`hub_dns` 用它把 2 秒超时收进 C，避免 UDP 黑洞把调用方拖死）。
 >
 > 222 → 223 的新增是 `hub_is_windows`（OS 边界：平台判定；把 `proc_is_windows` / `tool_is_windows` 的 BS 侧字符串比较收进 C，D-68 同一口径）。
+>
+> 223 → 226 的新增是 `hub_stdin_poll`、`hub_progress_set`、`hub_progress_call`（OS 边界 + 编译器缺陷绕行）：
+> `hub_stdin_poll` 在长任务执行期间非阻塞轮询 stdin，抢先读走 MCP `notifications/cancelled`，
+> BS 侧无句柄级 poll 原语；`hub_progress_set` / `hub_progress_call` 为 SDF 渲染循环提供
+> 进度/取消回调槽 —— 本仓内置 TCC 对「struct 成员是函数指针」的 `f.call(...)` 调用会生成
+> 触发 `0xC0000005` 的代码（最小复现 `.temp/tcc_fnptr.c`），而纯 `typedef` 函数指针调用正常，
+> 所以回调经 `bscc_runtime.h` 的纯函数指针槽注册，不用 BS `view` 承载函数指针。
 
 按前缀的粗分类：
 
@@ -83,7 +90,7 @@
 **结论**：22/22 已逐条处置，**当前 0 个可安全迁移**。这不是「遗漏」，是三条硬约束的交集：
 ① codegen 会生成其中一部分调用（`string*`/`str_eq`）；② 需要全局可变态（`rand`）；
 ③ Windows 编码语义（`file_*`，见上一节）。因此 **C5 的「递减」目标本轮不成立**，
-运行时维持 223；后续若要再减，先解决这三条（改 codegen → 重新 bootstrap，或给 BS 加受控状态原语）。
+运行时维持 226；后续若要再减，先解决这三条（改 codegen → 重新 bootstrap，或给 BS 加受控状态原语）。
 
 ## 怎么用
 
