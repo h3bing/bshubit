@@ -4,7 +4,7 @@
 > 落点：`L6-app/agent/mcp/guimcp.bs`（stdio 入口）+ `guimcp_lib.bs`（协议、渲染管线与全部工具）
 > 内核：`L4-domain/gui/gui_frame.bs`（A2UI 解帧）→ `gui_layout.bs`（盒求解）→ `gui_surface.bs`（前序合成）→ `png.bs`（PNG）
 > 门禁：`tests/cases/guimcp.bs` → `tests/expected/guimcp.out`（`bash tests/run.sh =guimcp`，19 条判线）+ `tests/cases/guimcp_fuzz.bs`（畸形帧 / 协议行）
-> 参考：`sdfmcp` 的「操作表 + 回执」闭环；本仓 `L6-app/agent/mcp/README.md` §四
+> 参考：SDF 内核（`gbcadmcp` 的 `sdf_*` 工具）的「操作表 + 回执」闭环；本仓 `L6-app/agent/mcp/README.md` §四
 
 一句话：**大模型负责界面决策，guimcp 只做渲染**。模型写一帧 A2UI JSON，服务端把它
 解成控件树、算布局、画成 PNG 回给模型；模型看图和回执，发现不对就改帧再渲染。

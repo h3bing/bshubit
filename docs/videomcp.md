@@ -2,7 +2,7 @@
 
 大模型负责**写剧本**与**准备素材**，videomcp 只做**执行与读数**：校验剧本、探测素材、分帧渲染、多轨混音、烧录字幕、编码出片，并把每一帧/每一轨的真实读数回执给大模型。
 
-与 sdfmcp 同形：`help / script / assets / render / export / inspect / tx`，一行一条 JSON-RPC，协议版本 `2024-11-05`。
+与 SDF 内核（`gbcadmcp` 的 `sdf_*` 工具）同形：`help / script / assets / render / export / inspect / tx`，一行一条 JSON-RPC，协议版本 `2024-11-05`。
 
 ```
 make videomcp      # 或 make mcp

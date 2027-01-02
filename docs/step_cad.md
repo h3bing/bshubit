@@ -1,6 +1,6 @@
 # STEP CAD 内核（Phase 1：只读查看 + 平面三角化起步）
 
-> 计划：[`plans/step_cad_kernel.md`](../plans/step_cad_kernel.md) · 状态：**Phase 1 / Phase 2 完成；Phase 3 进行中（`hub_step_boolean` BSP CSG union/difference/intersection + T 形接缝修复，`hub_step_mesh_offset`/`hub_step_mesh_shell` 顶点法线偏移与薄壁壳；圆角/倒角仍后续）**
+> 计划：[`plans/step_cad_kernel.md`](../plans/step_cad_kernel.md) · 状态：**Phase 1 / Phase 2 完成；Phase 3 进行中（`hub_step_boolean` BSP CSG union/difference/intersection + 尺度相关 T 形接缝修复；`hub_step_mesh_offset`/`hub_step_mesh_shell` 通用面等距 miter 偏移与薄壁壳（盒 + 非盒）；折线 sweep 逐段棱柱布尔并；倒角/圆角仍限轴对齐盒）**
 
 本文件记录当前已落地的 STEP 能力与边界。完整路线图见计划文档。
 
@@ -55,22 +55,27 @@
   - `hub_step_mesh_inertia` / `hub_step_mesh_principal_inertia`：关于质心的 3x3 惯性张量与 Jacobi 对角化主惯性矩（单位体积密度）
   - `hub_step_mesh_component_stats`：按连通分量输出三角数/焊点顶点/面积/体积/包围盒/边界/非流形/翻向边/水密
   - `hub_step_mesh_weld`：按容差量化合并重复顶点、丢弃焊接后退化的三角形
-  - `hub_step_mesh_sew`：缝合/修复（按容差合并重复顶点、丢弃退化三角形，返回合并顶点数）；`stepmcp repair` 提供带统计/导出的缝合入口
+  - `hub_step_mesh_sew`：缝合/修复（按容差合并重复顶点、丢弃退化三角形，返回合并顶点数）；`step_repair` 提供带统计/导出的缝合入口
   - `hub_step_mesh_self_intersections`：最长轴 AABB sweep + 共享坐标过滤 + 边-三角形/共面检测的非相邻三角形自交粗略计数
   - `hub_step_mesh_extrude` / `hub_step_mesh_revolve`：开放平面轮廓挤出（含盖/侧壁/法线方向校正）与绕 X/Y/Z 轴旋转（整周/部分角带端盖，退化轴点焊接）
 - `L4-domain/cad/hub_step_boolean.bs`：Phase 3 实体建模入口 —— 两个封闭三角网格的 BSP CSG 布尔（`union` / `difference` / `intersection`），
-  支持共面分类、多边形分裂/裁剪/反转、结果焊接与 T 形接缝自动分裂修复；经 `stepmcp boolean` 暴露；
+  支持共面分类、多边形分裂/裁剪/反转、结果焊接与 T 形接缝自动分裂修复；
+  T 接插入容差按包围盒对角线缩放且**不超过焊接容差 1e-5**（旧值 5e-4 会把仅靠近边的顶点误插成长薄片，引入非流形边/重复退化面）；
+  `watertight` 同时要求 `boundary=0 && nonmanifold=0 && flipped=0`；经 `step_boolean` 暴露；
   另含轴对齐盒倒角 `hub_step_mesh_chamfer_box` 与盒圆角 `hub_step_mesh_fillet_box`（6 面矩形 + 12 条 1/4 圆柱边 + 8 个球面八分角，接缝点一致、焊接水密）
-- `L4-domain/cad/hub_step_mesh.bs` 追加 Phase 3 偏移/薄壁：`hub_step_mesh_offset`（顶点面积加权法线偏移）、
-  `hub_step_mesh_shell`（标准面等距薄壁：盒子走外表面 + 6 个内缩面（共边闭合、壁厚均匀 t，体积=外盒−(w−2t)(h−2t)(d−2t)），非盒回退顶点法线偏移；双封闭壳），经 `stepmcp offset` / `stepmcp shell` 暴露
+- `L4-domain/cad/hub_step_mesh.bs` 追加 Phase 3 偏移/薄壁：`hub_step_mesh_offset`（**通用面等距 miter**：每个顶点聚集相邻三角面单位法向 n_i，
+  解最小二乘 n_i·δ=dist，盒角得到 (t,t,t)、圆柱侧面得到 t/cos(θ/2)、圆柱顶缘得到径向+轴向斜接，壁厚均匀且不自交）、
+  `hub_step_mesh_shell`（标准面等距薄壁：盒子走外表面 + 6 个内缩面（共边闭合、壁厚均匀 t，体积=外盒−(w−2t)(h−2t)(d−2t)），
+  非盒网格也走上述 miter 面等距（圆柱壳体积=外圆柱−内圆柱），双封闭壳），经 `step_offset` / `step_shell` 暴露；
+  折线扫掠（>2 路径点）由 feature 层逐段建棱柱后布尔并集（实体扫掠的正确并集口径，弯头不再内角斜切/外角过伸）
 - `L4-domain/cad/hub_step_view.bs`：网格预览与导出
   - `hub_step_render_png` / `hub_step_render_png_view`：归一化居中 → `HubScene3d` + `hub_scene_render` → PNG 字节；后者支持 `yaw`/`pitch` 轨道角与 `zoom` 距离系数
   - `hub_step_export_stl`（二进制/ASCII）、`hub_step_export_obj`、`hub_step_export_glb`（glTF 2.0 GLB）、
     `hub_step_write_step` / `hub_step_write_step_ex`（AP203/214 子集：FACE + POLY_LOOP + 共享 CARTESIAN_POINT；
     写回产品名、SI_UNIT 毫米单位、可选 COLOUR_RGB + STYLED_ITEM 样式链）
 - `L4-domain/cad/hub_step_query.bs`：新增 id 索引、引用完整性校验 `hub_step_validate`、装配产品名解析、索引式 B-rep 拓扑模型 `hub_step_brep_model_build/free` 与顶点/边/环/面/壳/体访问器（含朝向/容差/环边/面环/壳面/体壳索引表）、面质量 `hub_step_brep_face_quality`（空/退化面）、解析质量属性 `hub_step_analytic_measure`（圆柱/中空圆柱/圆锥/球/半球/完整圆环，面积/体积/质心/惯性/主惯性矩）
-- `L6-app/agent/mcp/stepmcp.bs` + `stepmcp_lib.bs`：STEP 底层内核 MCP（`help` / `inspect` / `tessellate` / `measure` / `render` / `export` / `transform` / `extrude` / `revolve` / `boolean` / `offset` / `shell` / `repair` / `chamfer` / `section` / `tree` / `validate`，共 17 工具）
-- `L6-app/agent/mcp/cadmcp.bs` + `cadmcp_lib.bs`：与 sdfmcp 一致的「大模型生成 JSON 特征树 → cadmcp 建模/渲染/导出 → 回执反馈修改」闭环 CAD 建模 MCP（`help` / `build` / `tree_create` / `tree_import` / `tree` / `tree_json` / `assembly_add` / `part_add` / `body_add` / `add_feature` / `update_feature` / `set_part_transform` / `evaluate` / `render` / `export`，共 15 工具）；`build` 原子应用 JSON 特征树（支持装配/嵌套装配/零件变换/实体/特征；布尔特征支持嵌套 `a`/`b` 或 `operands` 链式组合任意多简单特征），返回节点与网格统计；`render` 返回 MCP PNG image content + 统计，可同时落盘；`export` 支持 `format=step|stl|stl_ascii|obj|glb`，其中 `step` 只能经特征树求值写出并内嵌 `BSH_FT_*` 元数据，支持 `tree_import`/`tree_json` 后再编辑
+- `L6-app/agent/mcp/stepmcp_lib.bs`：STEP 底层内核共享库（`step_*` 工具：`help` / `inspect` / `tessellate` / `measure` / `render` / `export` / `transform` / `extrude` / `revolve` / `boolean` / `offset` / `shell` / `repair` / `chamfer` / `section` / `tree` / `validate`，共 17 工具）；由 `gbcadmcp` 统一路由调用，原独立 `stepmcp` 服务端已退役
+- `L6-app/agent/mcp/gbcadmcp.bs` + `gbcadmcp_lib.bs` + `caduni_lib.bs`：与 SDF 内核一致的「大模型生成 JSON 特征树 → gbcadmcp 建模/渲染/导出 → 回执反馈修改」闭环 CAD 建模 MCP（`help` / `build` / `tree_create` / `tree_import` / `tree` / `tree_json` / `assembly_add` / `part_add` / `body_add` / `add_feature` / `update_feature` / `set_part_transform` / `set_material` / `evaluate` / `render` / `export`，共 16 主工具），同时合并 `step_*` 与 `sdf_*` 共 40 工具；`build` 原子应用 JSON 特征树（支持装配/嵌套装配/零件变换/实体/特征；布尔特征支持嵌套 `a`/`b` 或 `operands` 链式组合任意多简单特征），返回节点与网格统计；`render` 返回 MCP PNG image content + 统计，可同时落盘；`export` 支持 `format=step|stl|stl_ascii|obj|glb|dxf`，其中 `step` 只能经特征树求值写出并内嵌 `BSH_FT_*` 元数据，支持 `tree_import`/`tree_json` 后再编辑
 - 样本：`tests/data/step/box_ap203.step`、`cyl_ap214.step`、`multi_data.step`、
   `trailing_marker.step`、`cube_ap203.step`、`disk_ap203.step`、`bspline_face_ap203.step`、`hole_face_ap203.step`、
   `rational_arc_ap203.step`、`cylinder_side_ap203.step`、`cone_side_ap203.step`、
@@ -83,21 +88,22 @@
   `samples/`（来自 solidcraft step-conformance CC0 的 17 个样本：圆柱单位/放置/重复/接缝/NURBS、圆锥顶点扇形/`VERTEX_LOOP` 顶点、球冠/半球/NURBS、有槽轴、大圆盘、100 孔板、垫圈、薄销、NURBS 环、远距离圆柱）
   - 仓内 STEP 语料合计 55 个 `*.step`（38 个手写/真实导出夹具 + 17 个 CC0 外部样本，含坏输入/非流形/超大坐标/颜色产品夹具与 2 个大型 OCCT 导出件）；17 个外部样本进 `step_mesh` 回归，全部 56 个进 `step_corpus` 回归
 - 大文件实测（本地 2 个真实 OCCT 导出件，9.7 MB / 11.8 MB）：
-  - `B2HH6-14-A-84-CW.step`：149,605 实体、51,637 点、14 实体壳、17 产品、单位 MM；`stepmcp inspect` 约 4.6 s
+  - `B2HH6-14-A-84-CW.step`：149,605 实体、51,637 点、14 实体壳、17 产品、单位 MM；`step_inspect` 约 4.6 s
   - `H2HH6-14-B-8478A.step`：177,376 实体、67,594 点、13 实体壳、18 产品、单位 MM；约 5.4 s
   - 表面感知三角化子集：B2HH6 1,707 / 1,707 面 / 102,587 三角形；H2HH6 1,954 / 1,954 面（无跳过；高密度修剪环抽稀 + 双缝线 pcurve 选择 + 零 UV 面积投影回退，约 11 s）
   - 依赖 `hub_ir` 尾指针追加 + `ir_child_first/next` 顺序遍历，避免 10 万+ 实体下 O(N²)
 - 容错：`END-ISO-10303-21;` 之后的尾字节（厂商水印/附加元数据）不再判语法错；
   字符串/二进制按实测长度两遍分配，避免按剩余文件长度开缓冲。
 - 门禁：`tests/cases/step21.bs`（38 条判线，`bash tests/run.sh =step21`）、
-  `tests/cases/stepmcp.bs`（86 条判线，`bash tests/run.sh =stepmcp`）、
-  `tests/cases/step_mesh.bs`（168 条判线，`bash tests/run.sh =step_mesh`）、
+  `tests/cases/stepmcp.bs`（STEP 内核库 86 条判线，`bash tests/run.sh =stepmcp`）、
+  `tests/cases/step_mesh.bs`（170 条判线，`bash tests/run.sh =step_mesh`）、
   `tests/cases/step_view.bs`（23 条判线，`bash tests/run.sh =step_view`）、
   `tests/cases/step_brep.bs`（19 条判线，`bash tests/run.sh =step_brep`）、
   `tests/cases/step_corpus.bs`（56 条判线，`bash tests/run.sh =step_corpus`）、
   `tests/cases/step_feature.bs`（12 条判线，`bash tests/run.sh =step_feature`）、
-  `tests/cases/cadmcp.bs`（49 条判线，`bash tests/run.sh =cadmcp`）
-- 统一门禁：`bash tests/cad_gate.sh`（串 step21 / step_mesh / step_view / stepmcp / cadmcp / step_brep / step_corpus / step_feature），已接入 `tests/all_gates.sh`
+  `tests/cases/gbcadmcp.bs`（62 条判线，`bash tests/run.sh =gbcadmcp`）
+- 统一门禁：`bash tests/cad_gate.sh`（串 step21 / step_mesh / step_view / stepmcp 库 / gbcadmcp / step_brep / step_corpus / step_feature / unified_scene / caduni + `cad.suite`），已接入 `tests/all_gates.sh`；
+  扩展基准见 [`cad_suite.md`](cad_suite.md)（`tests/cad_suite_gate.sh`，配置驱动，基线比对）
 
 ## 当前边界
 

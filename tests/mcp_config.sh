@@ -3,7 +3,7 @@
 # 判据：stderr 出现两个服务器名 + “2 个服务器”；进程正常退出。
 source "$(dirname "$0")/paths.sh"
 cd "$(dirname "$0")/.." || exit 1
-BSAGENT="${BSAGENT:-bin/bsagent}"
+BSAGENT="bin/bsagent"
 if [ ! -x "$BSAGENT" ]; then
     echo "SKIP: $BSAGENT 不存在（先构建交付件）"
     echo "RESULT: SKIP"
@@ -75,7 +75,7 @@ fi
 echo "mcp_config: a/b registered, count=2, tools=8"
 # 动态 MCP 工具必须在 --agent-profile 白名单裁剪之后注册：read-only 下 mcp.* 应被停用，
 # 对照臂（无 profile）审批放行后能真实执行。W 在 Windows 下已落在工作区内。
-W="$W" BSAGENT="$BSAGENT" python3 tests/tools/profile_mcp_guard.py || {
+python3 tests/tools/profile_mcp_guard.py --agent "$BSAGENT" --work "$W" || {
     echo "FAIL: profile/MCP 动态注册白名单门禁失败"
     echo "RESULT: FAIL"
     exit 1

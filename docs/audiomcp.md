@@ -4,7 +4,7 @@
 > 落点：`L6-app/agent/mcp/audiomcp.bs`（stdio 入口）+ `audiomcp_lib.bs`（协议、DSP 与全部工具）
 > 基础：`L4-domain/media/hub_audio.bs`（f32 PCM 内部表示）+ `L4-domain/codec/audio/wav.bs`（WAV 编解码）+ `L4-domain/codec/image/png.bs`（频谱图）
 > 门禁：`tests/cases/audiomcp.bs` → `tests/expected/audiomcp.out`（`bash tests/run.sh =audiomcp`，81 条判线）；`tests/cases/audiomcp_fuzz.bs`（180 个畸形操作表 + 13 条畸形协议行）
-> 兄弟件：`docs/sdfmcp.md`（几何）、`docs/imagemcp.md`（图像）—— 同一套 eval / inspect / tx / export 交互
+> 兄弟件：`docs/sdfmcp.md`（几何，已并入 `gbcadmcp` 的 `sdf_*` 工具）、`docs/imagemcp.md`（图像）—— 同一套 eval / inspect / tx / export 交互
 
 一句话：**大模型负责声音设计，audiomcp 只做音频内核**。模型写一张扁平的 JSON
 操作表，内核把它变成采样缓冲区、做时间轴拼接与混音、加音效、变声，再把**读数、
@@ -283,7 +283,7 @@ bash tests/scan.sh               # 全库静态扫描（新文件也在其中）
 ## 十、作为独立产品交付
 
 ```bash
-make mcp                     # → bin/sdfmcp bin/imagemcp bin/audiomcp
+make mcp                     # → bin/imagemcp bin/audiomcp 等八个 MCP 交付件
 make install                 # → /usr/local/bin/audiomcp；可 PREFIX=/opt DESTDIR=/tmp/pkg
 bin/audiomcp --version        # audiomcp 0.1.0 (https://gitee.com/h3bing/bshubit)
 bin/audiomcp --help

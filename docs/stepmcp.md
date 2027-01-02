@@ -1,32 +1,42 @@
-# stepmcp — STEP (ISO 10303-21) 底层内核 MCP
+# stepmcp — STEP (ISO 10303-21) 底层内核（gbcadmcp 的 step_* 工具）
 
-> 仓库：<https://gitee.com/h3bing/bshubit> · 落点：`L6-app/agent/mcp/stepmcp.bs` + `stepmcp_lib.bs`
+> 仓库：<https://gitee.com/h3bing/bshubit> · 落点：`L6-app/agent/mcp/stepmcp_lib.bs`（共享库，由 `gbcadmcp` 经 `caduni_lib.bs` 统一路由）
 > 内核：`L4-domain/cad/hub_step21.bs` + `hub_step_query.bs`
 > 门禁：`tests/cases/stepmcp.bs` → `tests/expected/stepmcp.out`（`bash tests/run.sh =stepmcp`）
 
 ## 定位
 
-STEP 底层内核 MCP（解析/查看/测量/渲染/网格运算）：解析 ISO 10303-21 物理文件，报告实体计数、HEADER/颜色/产品名/
+STEP 底层内核（解析/查看/测量/渲染/网格运算）：解析 ISO 10303-21 物理文件，报告实体计数、HEADER/颜色/产品名/
 单位提示、原始 `CARTESIAN_POINT` 包围盒；把平面/解析曲面/B-spline 曲面（含孔洞、圆/椭圆/样条边）
 及装配关系变换后的 `ADVANCED_FACE` 三角化为 `HubMesh`，支持质量属性、逐分量统计、预览渲染、
 STL/OBJ/GLB/STEP 导出，以及开放平面轮廓的挤出/旋转基础特征。Phase 3 已提供网格级 BSP CSG `boolean`、`offset`/`shell`、`repair` 与轴对齐盒 `chamfer` 工具；通用圆角等仍属后续。
 
+> 合并入口：独立 `stepmcp` 服务端已退役，不再产出 `bin/stepmcp`。本库的 17 个工具全部以 `step_` 前缀
+> 并入 `bin/gbcadmcp`（例如 `step_inspect`、`step_measure`、`step_boolean`），与 gbcadmcp
+> 主工具、`sdf_*` 工具共用同一个 stdio 进程；共享库 `stepmcp_lib.bs` 继续由 `gbcadmcp`
+> 复用，库级测试直接调用 `stepmcp_handle`。
+
 ## 怎么跑
 
 ```bash
-make stepmcp            # → bin/stepmcp
-bin/bshost L6-app/agent/mcp/stepmcp.bs --run < requests.jsonl
+make gbcadmcp           # → bin/gbcadmcp（含 step_* 工具）
+bin/bshost L6-app/agent/mcp/gbcadmcp.bs --run < requests.jsonl
 ```
 
 MCP 配置：
 
 ```json
-{ "mcpServers": { "stepmcp": { "command": "<repo>/bin/stepmcp" } } }
+{ "mcpServers": { "gbcadmcp": { "command": "bin/gbcadmcp" } } }
 ```
 
-`STEPMCP_LOG=1` 把请求方法/工具/耗时打到 stderr。
+`bin/gbcadmcp --config config/mcp.json` 读取项目内配置（默认 `./config/mcp.json` →
+`<exe>/../config/mcp.json` → `<exe>/config/mcp.json`）；**不使用环境变量、
+不使用硬编码绝对路径**，路径一律项目相对，输出默认落 `.temp/mcp`。
+`log_gbcadmcp` 控制请求日志；`stepmcp_lib` 的库级日志读取同一配置键。
 
 ## 工具
+
+在 `bin/gbcadmcp` 中以下工具统一加 `step_` 前缀（如 `step_inspect`）；库级直调时使用原名。
 
 | 工具 | 参数 | 作用 |
 |---|---|---|
@@ -72,8 +82,16 @@ MCP 配置：
 ## 门禁
 
 ```bash
-bash tests/run.sh =stepmcp
+bash tests/run.sh =stepmcp   # 86 条库级判线
+bash tests/run.sh =caduni    # 统一路由门禁（step_* 前缀）
 ```
 
 86 条判线覆盖：initialize、tools/list、help、box/cyl 的实体计数/曲面与曲线类型计数/HEADER 字段/颜色与 bbox、产品名称、单位提示与英寸换算、椭圆面/椭圆孔 measure、线性拉伸曲面计数、装配关系变换 measure 与结构计数、MAPPED_ITEM 实例化 measure 与结构计数、B-rep 拓扑统计、主惯性矩、transform 焊接导出、
 tessellate cube/空圆柱、measure 面积/体积/水密/连通分量/退化/翻向/质心/惯性/尺寸/逐分量统计、render PNG 与相机视角参数、export STL/GLB/STEP/焊接 OBJ 与英寸文件转 mm 写回、transform 平移缩放旋转、extrude 圆盘/带孔面、revolve 整周/部分角、tree 装配边、validate 引用完整性/mesh 水密/自交/空退化面检查、解析质量属性（cylinder/dome）、STEP 写回产品名/颜色 roundtrip、boolean union/difference/intersection、offset/shell、repair、chamfer、section（含 SVG）、缺 path / 坏 STEP / 未知工具 / 非法 JSON / 通知不回。
+
+## 扩展基准
+
+`tests/tools/cad_suite.py --fast` 会把 `tests/data/step/*.step`（50+ 语料）逐个
+经 `gbcadmcp` 的 `step_measure` 跑，与 `tests/data/cad_suite_baseline.json` 比对三角数/面积/体积/分量/
+水密/翻向/包围盒；坏文件（`bad_*`/`dangling_*`）按「必须优雅拒绝」记 reject。
+门禁入口 `tests/cad_suite_gate.sh`，已接入 `tests/cad_gate.sh` 的 `cad.suite`。

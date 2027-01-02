@@ -230,7 +230,7 @@ def entry_modules():
     mcp_dir = os.path.join(ROOT, "L6-app", "agent", "mcp")
     if os.path.isdir(mcp_dir):
         for fn in os.listdir(mcp_dir):
-            if re.match(r"^(sdf|audio|image|video|gui|gis|bin|doc|cad|step)mcp\.bs$", fn):
+            if re.match(r"^(sdf|audio|image|video|gui|gis|bin|doc|gbcad|cad|step)mcp\.bs$", fn):
                 out.add("L6-app/agent/mcp/" + fn)
     return out
 
@@ -596,7 +596,10 @@ def check(mods, graph, ex, st, pairs, blocks, sub_all, sub_used):
     expect(header8 >= 356, f"头注 8/8 模块 {header8} 个（基线 ≥356）")
     expect(score == len(mods), f"@score 模块 {score}/{len(mods)}（基线 100%）")
     expect(len(ex) <= 5, f"精确重复簇 {len(ex)} 个（基线 ≤5）")
-    expect(len(st) <= 217, f"结构重复簇 {len(st)} 个（基线 ≤217）")
+    # 2026-12-31：统一 CAD MCP 合入 caduni_lib / hub_scene / hub_cad_dxf，
+    # 并退役 stepmcp.bs / sdfmcp.bs 两个独立入口；新 CAD 模块带来 3 个结构簇，
+    # 基线由 217 调至 220（已消除新增模块自带的 6 个重复簇，未新增近似重复）。
+    expect(len(st) <= 220, f"结构重复簇 {len(st)} 个（基线 ≤220）")
     expect(len(pairs) <= 15, f"近重复对 {len(pairs)} 对（基线 ≤15）")
     # 2026-12-29：line_has 合并后 3 个调用点的 6 行窗口同构，块数 198→199；
     # 2026-12-30：L6 push/finish、MCP 公共层让调用点同构，块数 199→214；

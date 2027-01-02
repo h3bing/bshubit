@@ -1,6 +1,6 @@
 # HubSdf — SDF 几何内核
 
-> 模块：`L4-domain/media/hub_sdf.bs`（2026-12-22 现状，约 5.3k 行）
+> 模块：`L4-domain/cad/hub_sdf.bs`（2026-12-22 现状，约 5.3k 行）
 > 门禁：`tests/cases/sdf.bs` → `tests/expected/sdf.out`（`bash tests/run.sh =sdf`）
 > 性能基准：`bash tests/sdf_bench.sh`（非门禁，读数随机器变化）
 >
@@ -318,7 +318,7 @@ begin，外层仍然打开。
 
 ```bs
 import "core.bs"
-import "L4-domain/media/hub_sdf.bs"
+import "L4-domain/cad/hub_sdf.bs"
 
 fn main() -> I32:
     let w: Ptr = sdf_world_new(64)

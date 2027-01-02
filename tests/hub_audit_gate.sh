@@ -6,7 +6,9 @@
 #   · 全量/used-only 子域 SCC 必须为空（L4 三环已断）；
 #   · 上层→下层反向边 0；
 #   · orphan 0；test-only ≤59；头注 8/8 = 394；@score 394；
-#   · 精确重复簇 ≤5、结构重复簇 ≤217、近重复 ≤15、跨文件 6 行块 ≤204
+#   · 精确重复簇 ≤5、结构重复簇 ≤220、近重复 ≤15、跨文件 6 行块 ≤204
+#   （2026-12-31：统一 CAD MCP 合入 caduni_lib/hub_scene/hub_cad_dxf 并退役
+#    stepmcp.bs/sdfmcp.bs 两个独立入口；结构簇基线 217→220，精确簇仍 ≤5）
 #     （line_has / L6 push/finish / MCP 公共层后调用点同构 +14）。
 #   2026-12-30 新增 L4-domain/gis、codec/document/geojson 与 gismcp 入口/实现后：模块 387、
 #   test-only 仍 59（两只是 used）、结构簇仍 217、块仍 204；再加 L6-app/agent/mcp/binmcp

@@ -17,6 +17,21 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
+
+def project_root():
+    """从本文件向上找 config/paths.conf（不用环境变量/绝对路径）。"""
+    d = os.path.dirname(os.path.abspath(__file__))
+    while True:
+        if os.path.isfile(os.path.join(d, "config", "paths.conf")):
+            return d
+        parent = os.path.dirname(d)
+        if parent == d:
+            raise SystemExit("!! 找不到 config/paths.conf")
+        d = parent
+
+
+ROOT = project_root()
+
 FINAL = {
     "choices": [{"message": {"role": "assistant", "content": "done"},
                  "finish_reason": "stop"}],
@@ -143,7 +158,9 @@ def run_arm(agent, w, tag, extra, script):
            "--host", "127.0.0.1", "--port", str(port),
            "--path", "/v1/chat/completions"] + list(extra)
     env = dict(os.environ)
-    env["MSYS_NO_PATHCONV"] = "1"
+    # 仅 MSYS/Windows 需要关闭路径自动转换；其它平台不加环境变量。
+    if os.name == "nt":
+        env["MSYS_NO_PATHCONV"] = "1"
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE, text=True, bufsize=1, env=env,
                             # Windows 默认 locale 是 GBK，而 bsagent 输出 UTF-8：
@@ -181,10 +198,15 @@ def run_arm(agent, w, tag, extra, script):
 
 
 def main():
-    agent = os.environ.get("BSAGENT", "bin/bsagent")
-    w = os.environ.get("W") or os.path.abspath(".temp/profile_mcp_guard")
+    import argparse
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--agent", default=os.path.join(ROOT, "bin", "bsagent"))
+    ap.add_argument("--work", default=os.path.join(ROOT, ".temp", "profile_mcp_guard"))
+    a = ap.parse_args()
+    agent = a.agent
+    w = a.work
     os.makedirs(w, exist_ok=True)
-    script = os.path.abspath(os.path.join("tests", "tools", "mock_mcp_server.py"))
+    script = os.path.join(ROOT, "tests", "tools", "mock_mcp_server.py")
 
     a1 = run_arm(agent, w, "prof", ["--agent-profile", "read-only"], script)
     if isinstance(a1, str):

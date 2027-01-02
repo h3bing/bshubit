@@ -1,0 +1,827 @@
+# ================================================================
+# @title: HubCadDxf — STEP/SDF 统一 DXF 投影导出（内置 GB 制图模板）
+# @layer: L4-domain
+# @category: cad
+# @description: 把任意统一网格投影为二维线框并按 GB/T 制图标准写成 DXF：
+#   · axis=0：YZ 侧视、axis=1：XZ 正视、axis=2：XY 俯视；
+#   · 只保留轮廓线：相邻面在投影方向上一正一反的**剪影边**，以及网格边界边；
+#   · 模板 resource/gb_dxf_template.json（内置同内容回退，独立二进制也能用）：
+#     HEADER($ACADVER/$INSUNITS=4/$MEASUREMENT=1/$LTSCALE/$TEXTSTYLE)、
+#     LTYPE（GB_DASHED/GB_CENTER/GB_PHANTOM 等，按 GB/T 17450 线素）、
+#     LAYER（GB/T 18229 的 01..16 层：颜色、线型、线宽 0.7/0.35）、
+#     STYLE（GB/T 14691：gbenor.shx/gbeitc.shx + gbcbig.shx，宽高比 0.7）、
+#     A3 图框（GB/T 14689：装订边 a=25/c=5，按模型包围盒自动升幅）+
+#     标题栏（GB/T 10609.1：180×56，粗/细实线分区）。
+#   · 模型剪影默认落在 01 粗实线层；图框与标题栏走粗、细实线层。
+# @related: L4-domain/cad/hub_step_view.bs, L4-domain/cad/hub_sdf.bs,
+#   L4-domain/cad/hub_scene.bs, resource/gb_dxf_template.json, docs/dual_kernel.md
+# @ai_keywords: dxf, cad, projection, silhouette, export, gb, template, L4
+# @usage: segs = hub_cad_dxf_project(mesh, 2)；hub_cad_dxf_write(path, segs)
+# @complexity: medium
+# @score: doc=4 fn=4 perf=3 test=2 avg=3.25 grade=A trust=yes
+# ================================================================
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_text.bs"
+import "L2-structure/hub_slice.bs"
+import "L2-structure/hub_ir.bs"
+import "L4-domain/codec/document/json.bs"
+import "L4-domain/media/hub_mesh.bs"
+import "L4-domain/system/hub_file.bs"
+
+# 顶点量化（与网格检查同口径：1e-3 mm），用于把重复顶点焊成一个。
+fn hub_cad_dxf_q(v: F64) -> I64:
+    when v >= 0.0 as F64:
+        return (v * 1000.0 + 0.5 as F64) as I64
+    return (v * 1000.0 - 0.5 as F64) as I64
+
+fn hub_cad_dxf_hash(a: I64, b: I64, c: I64) -> U32:
+    let h: U64 = (a as U64) * 73856093 as U64
+    h = (h ^ ((b as U64) * 19349663 as U64)) * 83492791 as U64
+    h = h ^ ((c as U64) * 2654435761 as U64)
+    return (h ^ (h >> 17 as U64)) as U32
+
+fn hub_cad_dxf_add_seg(out: HubSlice, x1: F64, y1: F64, x2: F64, y2: F64) -> Void:
+    let r: Ptr = ptr_calloc(1 as U64, 32 as U64)
+    when r == 0 as Ptr:
+        return
+    *(r as *F64) = x1
+    *(ptr_add(r, 8) as *F64) = y1
+    *(ptr_add(r, 16) as *F64) = x2
+    *(ptr_add(r, 24) as *F64) = y2
+    slice_push(out, r)
+    ptr_free(r)
+
+# 任意统一网格 → 二维剪影/边界线段。每条 32 字节：x1,y1,x2,y2。
+# axis: 0=YZ、1=XZ、2=XY。失败返回空切片（仍可用，slice_len=0）。
+fn hub_cad_dxf_project(m: Ptr, axis: I32) -> HubSlice:
+    let out: HubSlice = slice_create(32 as U8, 64)
+    when m == 0 as Ptr || axis < 0 || axis > 2:
+        return out
+    let vc: I32 = hub_mesh_vert_count(m)
+    let tc: I32 = hub_mesh_tri_count(m)
+    when vc <= 0 || tc <= 0:
+        return out
+    # 1) 顶点去重
+    let vcap: I32 = 16
+    loop:
+        when vcap >= vc * 2:
+            break
+        vcap = vcap * 2
+    let vslots: Ptr = ptr_calloc(vcap as U64, 4 as U64)
+    let uq: Ptr = ptr_calloc(vc as U64, 24 as U64)
+    let vmap: Ptr = ptr_calloc(vc as U64, 4 as U64)
+    let vb: Ptr = ptr_calloc(1 as U64, 12 as U64)
+    when vslots == 0 as Ptr || uq == 0 as Ptr || vmap == 0 as Ptr || vb == 0 as Ptr:
+        when vslots != 0 as Ptr:
+            ptr_free(vslots)
+        when uq != 0 as Ptr:
+            ptr_free(uq)
+        when vmap != 0 as Ptr:
+            ptr_free(vmap)
+        when vb != 0 as Ptr:
+            ptr_free(vb)
+        return out
+    let wc: I32 = 0
+    let vi: I32 = 0
+    loop:
+        when vi >= vc:
+            break
+        hub_mesh_vertex(m, vi, vb)
+        let qx: I64 = hub_cad_dxf_q(hub_ptr_read_f32(vb) as F64)
+        let qy: I64 = hub_cad_dxf_q(hub_ptr_read_f32(ptr_add(vb, 4)) as F64)
+        let qz: I64 = hub_cad_dxf_q(hub_ptr_read_f32(ptr_add(vb, 8)) as F64)
+        let h: U32 = hub_cad_dxf_hash(qx, qy, qz)
+        let slot: I32 = (h as I32) & (vcap - 1)
+        loop:
+            let sv: I32 = ptr_read_i32(ptr_add(vslots, slot * 4))
+            when sv == 0:
+                ptr_write_i32(ptr_add(vslots, slot * 4), wc + 1)
+                *(ptr_add(uq, wc * 24) as *I64) = qx
+                *(ptr_add(uq, wc * 24 + 8) as *I64) = qy
+                *(ptr_add(uq, wc * 24 + 16) as *I64) = qz
+                wc = wc + 1
+                break
+            let eid: I32 = sv - 1
+            when *(ptr_add(uq, eid * 24) as *I64) == qx && *(ptr_add(uq, eid * 24 + 8) as *I64) == qy && *(ptr_add(uq, eid * 24 + 16) as *I64) == qz:
+                break
+            slot = (slot + 1) & (vcap - 1)
+        # 重新取一次 wid（上面 break 时未保存）
+        loop:
+            let sv2: I32 = ptr_read_i32(ptr_add(vslots, slot * 4))
+            when sv2 != 0:
+                let eid2: I32 = sv2 - 1
+                when *(ptr_add(uq, eid2 * 24) as *I64) == qx && *(ptr_add(uq, eid2 * 24 + 8) as *I64) == qy && *(ptr_add(uq, eid2 * 24 + 16) as *I64) == qz:
+                    ptr_write_i32(ptr_add(vmap, vi * 4), eid2)
+                    break
+            slot = (slot + 1) & (vcap - 1)
+        vi = vi + 1
+    ptr_free(vslots)
+    ptr_free(vb)
+    # 2) 边表：key=u64，flags: bit0=正面、bit1=背面、bit2=已见第二面
+    let ecap: I32 = 16
+    loop:
+        when ecap >= tc * 6:
+            break
+        ecap = ecap * 2
+    let ekeys: Ptr = ptr_calloc(ecap as U64, 8 as U64)
+    let eflags: Ptr = ptr_calloc(ecap as U64, 4 as U64)
+    let tb: Ptr = ptr_calloc(1 as U64, 12 as U64)
+    when ekeys == 0 as Ptr || eflags == 0 as Ptr || tb == 0 as Ptr:
+        when ekeys != 0 as Ptr:
+            ptr_free(ekeys)
+        when eflags != 0 as Ptr:
+            ptr_free(eflags)
+        when tb != 0 as Ptr:
+            ptr_free(tb)
+        ptr_free(uq)
+        ptr_free(vmap)
+        return out
+    let ti: I32 = 0
+    loop:
+        when ti >= tc:
+            break
+        hub_mesh_tri(m, ti, tb)
+        let a: I32 = ptr_read_i32(ptr_add(vmap, (ptr_read_u32(tb) as I32) * 4))
+        let b: I32 = ptr_read_i32(ptr_add(vmap, (ptr_read_u32(ptr_add(tb, 4)) as I32) * 4))
+        let c: I32 = ptr_read_i32(ptr_add(vmap, (ptr_read_u32(ptr_add(tb, 8)) as I32) * 4))
+        when a != b && b != c && c != a:
+            let ax: F64 = (ptr_read_i64(ptr_add(uq, a * 24)) as F64) / 1000.0 as F64
+            let ay: F64 = (ptr_read_i64(ptr_add(uq, a * 24 + 8)) as F64) / 1000.0 as F64
+            let az: F64 = (ptr_read_i64(ptr_add(uq, a * 24 + 16)) as F64) / 1000.0 as F64
+            let bx: F64 = (ptr_read_i64(ptr_add(uq, b * 24)) as F64) / 1000.0 as F64
+            let by: F64 = (ptr_read_i64(ptr_add(uq, b * 24 + 8)) as F64) / 1000.0 as F64
+            let bz: F64 = (ptr_read_i64(ptr_add(uq, b * 24 + 16)) as F64) / 1000.0 as F64
+            let cx: F64 = (ptr_read_i64(ptr_add(uq, c * 24)) as F64) / 1000.0 as F64
+            let cy: F64 = (ptr_read_i64(ptr_add(uq, c * 24 + 8)) as F64) / 1000.0 as F64
+            let cz: F64 = (ptr_read_i64(ptr_add(uq, c * 24 + 16)) as F64) / 1000.0 as F64
+            let ux: F64 = bx - ax
+            let uy: F64 = by - ay
+            let uz: F64 = bz - az
+            let vx: F64 = cx - ax
+            let vy: F64 = cy - ay
+            let vz: F64 = cz - az
+            let nx: F64 = uy * vz - uz * vy
+            let ny: F64 = uz * vx - ux * vz
+            let nz: F64 = ux * vy - uy * vx
+            let nd: F64 = nx
+            when axis == 1:
+                nd = ny
+            else when axis == 2:
+                nd = nz
+            let bit: I32 = 1
+            when nd < 0.0 as F64:
+                bit = 2
+            when nd == 0.0 as F64:
+                bit = 8
+            let k: I32 = 0
+            loop:
+                when k >= 3:
+                    break
+                let ea: I32 = a
+                let eb: I32 = b
+                when k == 1:
+                    ea = b
+                    eb = c
+                else when k == 2:
+                    ea = c
+                    eb = a
+                let lo: I64 = ea as I64
+                let hi: I64 = eb as I64
+                when lo > hi:
+                    let t: I64 = lo
+                    lo = hi
+                    hi = t
+                let key: I64 = (lo << 32) | (hi & 4294967295 as I64)
+                let hh: U32 = (key as U64 as U32) as U32
+                let hx: U32 = (hh ^ (hh >> 16)) * 2246822519 as U32
+                let hx2: U32 = hx ^ (hx >> 13)
+                let es: I32 = (hx2 as I32) & (ecap - 1)
+                loop:
+                    let ek: I64 = ptr_read_i64(ptr_add(ekeys, es * 8))
+                    when ek == 0 as I64:
+                        ptr_write_i64(ptr_add(ekeys, es * 8), key)
+                        ptr_write_i32(ptr_add(eflags, es * 4), bit)
+                        break
+                    when ek == key:
+                        let fl: I32 = ptr_read_i32(ptr_add(eflags, es * 4))
+                        when (fl & 4) != 0:
+                            fl = fl | bit
+                        else:
+                            fl = fl | bit | 4
+                        ptr_write_i32(ptr_add(eflags, es * 4), fl)
+                        break
+                    es = (es + 1) & (ecap - 1)
+                k = k + 1
+        ti = ti + 1
+    # 3) 输出：剪影（正+反）或边界（只见过一面）
+    let s: I32 = 0
+    loop:
+        when s >= ecap:
+            break
+        let ek2: I64 = ptr_read_i64(ptr_add(ekeys, s * 8))
+        when ek2 != 0 as I64:
+            let fl2: I32 = ptr_read_i32(ptr_add(eflags, s * 4))
+            let second: I32 = (fl2 >> 2) & 1
+            let front: I32 = fl2 & 1
+            let back: I32 = (fl2 >> 1) & 1
+            let side: I32 = (fl2 >> 3) & 1
+            let keep: I32 = 0
+            when second == 0:
+                keep = 1
+            else when front != 0 && back != 0:
+                keep = 1
+            else when side != 0 && (front != 0 || back != 0):
+                keep = 1
+            when keep != 0:
+                let lo2: I64 = ek2 & 4294967295 as I64
+                let hi2: I64 = (ek2 >> 32) & 4294967295 as I64
+                let ax2: F64 = (ptr_read_i64(ptr_add(uq, (lo2 as I32) * 24)) as F64) / 1000.0 as F64
+                let ay2: F64 = (ptr_read_i64(ptr_add(uq, (lo2 as I32) * 24 + 8)) as F64) / 1000.0 as F64
+                let az2: F64 = (ptr_read_i64(ptr_add(uq, (lo2 as I32) * 24 + 16)) as F64) / 1000.0 as F64
+                let bx2: F64 = (ptr_read_i64(ptr_add(uq, (hi2 as I32) * 24)) as F64) / 1000.0 as F64
+                let by2: F64 = (ptr_read_i64(ptr_add(uq, (hi2 as I32) * 24 + 8)) as F64) / 1000.0 as F64
+                let bz2: F64 = (ptr_read_i64(ptr_add(uq, (hi2 as I32) * 24 + 16)) as F64) / 1000.0 as F64
+                when axis == 2:
+                    hub_cad_dxf_add_seg(out, ax2, ay2, bx2, by2)
+                else when axis == 1:
+                    hub_cad_dxf_add_seg(out, ax2, az2, bx2, bz2)
+                else:
+                    hub_cad_dxf_add_seg(out, ay2, az2, by2, bz2)
+        s = s + 1
+    ptr_free(ekeys)
+    ptr_free(eflags)
+    ptr_free(tb)
+    ptr_free(uq)
+    ptr_free(vmap)
+    return out
+
+fn hub_cad_dxf_put_f(out: HubSlice, v: F64) -> Void:
+    let t: Ptr = hub_format("%.6f" as Ptr, v) as Ptr
+    when t != 0 as Ptr:
+        hub_slice_puts(out, t)
+        hub_free(t)
+
+# ---- GB 模板加载（外部 resource/gb_dxf_template.json 优先，内置同内容回退） ----
+const HUB_CAD_DXF_TEMPLATE_REL: Ptr = "resource/gb_dxf_template.json"
+const HUB_CAD_DXF_TEMPLATE_JSON: Ptr = "{\"name\":\"GB/T CAD 工程制图模板\",\"version\":\"1.0\",\"standards\":[\"GB/T 14689-2008 技术制图 图纸幅面和格式\",\"GB/T 14690-1993 技术制图 比例\",\"GB/T 14691-1993 技术制图 字体\",\"GB/T 14665-2012 机械工程 CAD 制图规则\",\"GB/T 18229-2000 CAD 工程制图规则\",\"GB/T 10609.1-2008 技术制图 标题栏\",\"GB/T 17450-1998 技术制图 图线\",\"GB/T 4457.4-2002 机械制图 图样画法 图线\"],\"acadver\":\"AC1009\",\"insunits\":4,\"measurement\":1,\"ltscale\":1.0,\"textstyle\":\"GB\",\"dimtxt\":3.5,\"dimasz\":3.5,\"default_layer\":\"01\",\"linetypes\":[{\"name\":\"CONTINUOUS\",\"description\":\"Solid line\",\"pattern\":[]},{\"name\":\"GB_DASHED\",\"description\":\"GB/T 17450 细虚线 12d/3d (d=0.35)\",\"pattern\":[4.2,-1.05]},{\"name\":\"GB_DASHED_THICK\",\"description\":\"GB/T 17450 粗虚线 12d/3d (d=0.70)\",\"pattern\":[8.4,-2.1]},{\"name\":\"GB_CENTER\",\"description\":\"GB/T 17450 细点画线 24d/3d (d=0.35)\",\"pattern\":[8.4,-1.05,0.35,-1.05]},{\"name\":\"GB_CENTER_THICK\",\"description\":\"GB/T 17450 粗点画线 24d/3d (d=0.70)\",\"pattern\":[16.8,-2.1,0.7,-2.1]},{\"name\":\"GB_PHANTOM\",\"description\":\"GB/T 17450 细双点画线\",\"pattern\":[8.4,-1.05,0.35,-1.05,0.35,-1.05]}],\"layers\":[{\"name\":\"0\",\"description\":\"系统默认层\",\"color\":7,\"linetype\":\"CONTINUOUS\",\"lineweight\":25},{\"name\":\"01\",\"description\":\"粗实线 剖切面的粗剖切线\",\"color\":7,\"linetype\":\"CONTINUOUS\",\"lineweight\":70},{\"name\":\"02\",\"description\":\"细实线 细波浪线 细折断线\",\"color\":3,\"linetype\":\"CONTINUOUS\",\"lineweight\":35},{\"name\":\"03\",\"description\":\"粗虚线\",\"color\":2,\"linetype\":\"GB_DASHED_THICK\",\"lineweight\":70},{\"name\":\"04\",\"description\":\"细虚线\",\"color\":2,\"linetype\":\"GB_DASHED\",\"lineweight\":35},{\"name\":\"05\",\"description\":\"细点画线 剖切面的剖切线\",\"color\":1,\"linetype\":\"GB_CENTER\",\"lineweight\":35},{\"name\":\"06\",\"description\":\"粗点画线\",\"color\":32,\"linetype\":\"GB_CENTER_THICK\",\"lineweight\":70},{\"name\":\"07\",\"description\":\"细双点画线\",\"color\":6,\"linetype\":\"GB_PHANTOM\",\"lineweight\":35},{\"name\":\"08\",\"description\":\"尺寸线 投影连线 尺寸终端与符号细实线\",\"color\":7,\"linetype\":\"CONTINUOUS\",\"lineweight\":35},{\"name\":\"09\",\"description\":\"参考圆 包括引出线和终端（如箭头）\",\"color\":7,\"linetype\":\"CONTINUOUS\",\"lineweight\":35},{\"name\":\"10\",\"description\":\"剖面符号\",\"color\":3,\"linetype\":\"CONTINUOUS\",\"lineweight\":35},{\"name\":\"11\",\"description\":\"文本（细实线）\",\"color\":3,\"linetype\":\"CONTINUOUS\",\"lineweight\":35},{\"name\":\"12\",\"description\":\"尺寸值和公差\",\"color\":2,\"linetype\":\"CONTINUOUS\",\"lineweight\":35},{\"name\":\"13\",\"description\":\"文本（粗实线）\",\"color\":7,\"linetype\":\"CONTINUOUS\",\"lineweight\":70},{\"name\":\"14\",\"description\":\"用户选用\",\"color\":7,\"linetype\":\"CONTINUOUS\",\"lineweight\":35},{\"name\":\"15\",\"description\":\"用户选用\",\"color\":7,\"linetype\":\"CONTINUOUS\",\"lineweight\":35},{\"name\":\"16\",\"description\":\"用户选用\",\"color\":7,\"linetype\":\"CONTINUOUS\",\"lineweight\":35}],\"styles\":[{\"name\":\"GB\",\"description\":\"GB/T 14691 长仿宋 正向\",\"font\":\"gbenor.shx\",\"bigfont\":\"gbcbig.shx\",\"width\":0.7,\"oblique\":0.0,\"height\":0.0},{\"name\":\"GB_ITALIC\",\"description\":\"GB/T 14691 长仿宋 斜体 75°\",\"font\":\"gbeitc.shx\",\"bigfont\":\"gbcbig.shx\",\"width\":0.7,\"oblique\":0.0,\"height\":0.0}],\"frame\":{\"enabled\":true,\"outer_layer\":\"02\",\"border_layer\":\"01\",\"pad\":5.0,\"sheets\":{\"order\":[\"A3\",\"A2\",\"A1\",\"A0\"],\"sizes\":[{\"code\":\"A4\",\"w\":297.0,\"h\":210.0,\"a\":25.0,\"c\":5.0},{\"code\":\"A3\",\"w\":420.0,\"h\":297.0,\"a\":25.0,\"c\":5.0},{\"code\":\"A2\",\"w\":594.0,\"h\":420.0,\"a\":25.0,\"c\":5.0},{\"code\":\"A1\",\"w\":841.0,\"h\":594.0,\"a\":25.0,\"c\":10.0},{\"code\":\"A0\",\"w\":1189.0,\"h\":841.0,\"a\":25.0,\"c\":10.0}]},\"title_block\":{\"width\":180.0,\"height\":56.0,\"text_style\":\"GB\",\"text_layer\":\"11\",\"lines\":[[0,0,180,0,\"01\"],[180,0,180,56,\"01\"],[180,56,0,56,\"01\"],[0,56,0,0,\"01\"],[10,0,10,56,\"02\"],[20,0,20,56,\"02\"],[36,0,36,56,\"02\"],[52,0,52,56,\"02\"],[64,0,64,56,\"02\"],[80,0,80,56,\"02\"],[0,8,80,8,\"02\"],[0,16,80,16,\"02\"],[0,24,80,24,\"02\"],[0,32,80,32,\"02\"],[0,40,80,40,\"02\"],[0,48,80,48,\"02\"],[106,0,106,56,\"02\"],[118,0,118,56,\"02\"],[80,19,180,19,\"02\"],[80,28,180,28,\"02\"],[80,38,180,38,\"02\"],[130,0,130,56,\"02\"]],\"texts\":[{\"text\":\"标记\",\"x\":1,\"y\":26.8,\"h\":3.5,\"layer\":\"11\"},{\"text\":\"处数\",\"x\":11,\"y\":26.8,\"h\":3.5,\"layer\":\"11\"},{\"text\":\"分区\",\"x\":21,\"y\":26.8,\"h\":3.5,\"layer\":\"11\"},{\"text\":\"更改文件号\",\"x\":37,\"y\":26.8,\"h\":3.5,\"layer\":\"11\"},{\"text\":\"签名\",\"x\":53,\"y\":26.8,\"h\":3.5,\"layer\":\"11\"},{\"text\":\"年月日\",\"x\":65,\"y\":26.8,\"h\":3.5,\"layer\":\"11\"},{\"text\":\"设计\",\"x\":1,\"y\":18.8,\"h\":3.5,\"layer\":\"11\"},{\"text\":\"(签名)\",\"x\":11,\"y\":18.8,\"h\":3.5,\"layer\":\"11\"},{\"text\":\"(年月日)\",\"x\":21,\"y\":18.8,\"h\":3.5,\"layer\":\"11\"},{\"text\":\"标准化\",\"x\":37,\"y\":18.8,\"h\":3.5,\"layer\":\"11\"},{\"text\":\"(签名)\",\"x\":53,\"y\":18.8,\"h\":3.5,\"layer\":\"11\"},{\"text\":\"(年月日)\",\"x\":65,\"y\":18.8,\"h\":3.5,\"layer\":\"11\"},{\"text\":\"审核\",\"x\":1,\"y\":10.8,\"h\":3.5,\"layer\":\"11\"},{\"text\":\"(签名)\",\"x\":11,\"y\":10.8,\"h\":3.5,\"layer\":\"11\"},{\"text\":\"(年月日)\",\"x\":21,\"y\":10.8,\"h\":3.5,\"layer\":\"11\"},{\"text\":\"工艺\",\"x\":37,\"y\":10.8,\"h\":3.5,\"layer\":\"11\"},{\"text\":\"(签名)\",\"x\":53,\"y\":10.8,\"h\":3.5,\"layer\":\"11\"},{\"text\":\"(年月日)\",\"x\":65,\"y\":10.8,\"h\":3.5,\"layer\":\"11\"},{\"text\":\"批准\",\"x\":1,\"y\":2.8,\"h\":3.5,\"layer\":\"11\"},{\"text\":\"(签名)\",\"x\":11,\"y\":2.8,\"h\":3.5,\"layer\":\"11\"},{\"text\":\"(年月日)\",\"x\":21,\"y\":2.8,\"h\":3.5,\"layer\":\"11\"},{\"text\":\"(材料标记)\",\"x\":81,\"y\":45.5,\"h\":3.5,\"layer\":\"11\"},{\"text\":\"阶段标记\",\"x\":81,\"y\":30.8,\"h\":3.5,\"layer\":\"11\"},{\"text\":\"重量\",\"x\":107,\"y\":30.8,\"h\":3.5,\"layer\":\"11\"},{\"text\":\"比例\",\"x\":119,\"y\":30.8,\"h\":3.5,\"layer\":\"11\"},{\"text\":\"共  张      第  张\",\"x\":82,\"y\":21.8,\"h\":3.5,\"layer\":\"11\"},{\"text\":\"(投影符号)\",\"x\":82,\"y\":7.0,\"h\":3.5,\"layer\":\"11\"},{\"text\":\"(单位名称)\",\"x\":132,\"y\":45.5,\"h\":3.5,\"layer\":\"11\"},{\"text\":\"(图样名称)\",\"x\":132,\"y\":26.5,\"h\":5.0,\"layer\":\"11\"},{\"text\":\"(图样代号)\",\"x\":132,\"y\":7.5,\"h\":3.5,\"layer\":\"11\"}]}}}"
+let HUB_CAD_DXF_TMPL_PATH: Ptr = 0 as Ptr
+
+fn hub_cad_dxf_set_template(path: Ptr) -> Void:
+    HUB_CAD_DXF_TMPL_PATH = path
+    return
+
+fn hub_cad_dxf_read_json(path: Ptr) -> Ptr:
+    when path == 0 as Ptr || hub_file_exists(path) == false:
+        return 0 as Ptr
+    let np: Ptr = ptr_calloc(1 as U64, 4 as U64)
+    when np == 0 as Ptr:
+        return 0 as Ptr
+    let data: Ptr = hub_file_read_all(path, 262144 as I32, np)
+    let n: I32 = ptr_read_i32(np)
+    ptr_free(np)
+    when data == 0 as Ptr || n <= 0:
+        return 0 as Ptr
+    let m: Ptr = json_decode(data, n)
+    ptr_free(data)
+    return m
+
+fn hub_cad_dxf_template_model() -> Ptr:
+    when HUB_CAD_DXF_TMPL_PATH != 0 as Ptr:
+        let m0: Ptr = hub_cad_dxf_read_json(HUB_CAD_DXF_TMPL_PATH)
+        when m0 != 0 as Ptr:
+            return m0
+    let m1: Ptr = hub_cad_dxf_read_json(HUB_CAD_DXF_TEMPLATE_REL)
+    when m1 != 0 as Ptr:
+        return m1
+    let ex: Ptr = hub_exe_dir() as Ptr
+    let c1: Ptr = hub_format("%s/../resource/gb_dxf_template.json" as Ptr, ex) as Ptr
+    let m2: Ptr = hub_cad_dxf_read_json(c1)
+    hub_free(c1)
+    when m2 != 0 as Ptr:
+        return m2
+    let c2: Ptr = hub_format("%s/resource/gb_dxf_template.json" as Ptr, ex) as Ptr
+    let m3: Ptr = hub_cad_dxf_read_json(c2)
+    hub_free(c2)
+    when m3 != 0 as Ptr:
+        return m3
+    return json_decode(HUB_CAD_DXF_TEMPLATE_JSON, hub_strlen(HUB_CAD_DXF_TEMPLATE_JSON))
+
+fn hub_cad_dxf_ir_i(a: Ptr, h: U64, key: Ptr, dflt: I64) -> I64:
+    when h == 0 as U64:
+        return dflt
+    let v: U64 = ir_map_find(a, h, key)
+    when v == 0 as U64:
+        return dflt
+    let k: U8 = ir_kind(a, v)
+    when k == IR_KIND_INT || k == IR_KIND_BOOL:
+        return ir_int_of(a, v)
+    when k == IR_KIND_FLOAT:
+        return ir_float_of(a, v) as I64
+    return dflt
+
+fn hub_cad_dxf_ir_f(a: Ptr, h: U64, key: Ptr, dflt: F64) -> F64:
+    when h == 0 as U64:
+        return dflt
+    let v: U64 = ir_map_find(a, h, key)
+    when v == 0 as U64:
+        return dflt
+    let k: U8 = ir_kind(a, v)
+    when k == IR_KIND_FLOAT:
+        return ir_float_of(a, v)
+    when k == IR_KIND_INT || k == IR_KIND_BOOL:
+        return ir_int_of(a, v) as F64
+    return dflt
+
+fn hub_cad_dxf_ir_s(a: Ptr, h: U64, key: Ptr, dflt: Ptr) -> Ptr:
+    when h == 0 as U64:
+        return dflt
+    let v: U64 = ir_map_find(a, h, key)
+    when v == 0 as U64:
+        return dflt
+    let k: U8 = ir_kind(a, v)
+    when k == IR_KIND_TEXT || k == IR_KIND_RAW:
+        let s: Ptr = ir_text_of(a, v)
+        when s != 0 as Ptr:
+            return s
+    return dflt
+
+fn hub_cad_dxf_node_f(a: Ptr, h: U64, dflt: F64) -> F64:
+    when h == 0 as U64:
+        return dflt
+    let k: U8 = ir_kind(a, h)
+    when k == IR_KIND_FLOAT:
+        return ir_float_of(a, h)
+    when k == IR_KIND_INT || k == IR_KIND_BOOL:
+        return ir_int_of(a, h) as F64
+    return dflt
+
+fn hub_cad_dxf_node_s(a: Ptr, h: U64, dflt: Ptr) -> Ptr:
+    when h == 0 as U64:
+        return dflt
+    let k: U8 = ir_kind(a, h)
+    when k == IR_KIND_TEXT || k == IR_KIND_RAW:
+        let s: Ptr = ir_text_of(a, h)
+        when s != 0 as Ptr:
+            return s
+    return dflt
+
+# ---- DXF 组码输出辅助 ----
+fn hub_cad_dxf_cs(out: HubSlice, code: I32, s: Ptr) -> Void:
+    when s == 0 as Ptr:
+        s = "" as Ptr
+    let t: Ptr = hub_format("%d\n" as Ptr, code) as Ptr
+    hub_slice_puts(out, t)
+    hub_free(t)
+    hub_slice_puts(out, s)
+    slice_wbyte(out, 10)
+
+fn hub_cad_dxf_ci(out: HubSlice, code: I32, v: I32) -> Void:
+    let t1: Ptr = hub_format("%d\n" as Ptr, code) as Ptr
+    let t2: Ptr = hub_format("%d\n" as Ptr, v) as Ptr
+    hub_slice_puts(out, t1)
+    hub_slice_puts(out, t2)
+    hub_free(t1)
+    hub_free(t2)
+
+fn hub_cad_dxf_cf(out: HubSlice, code: I32, v: F64) -> Void:
+    let t: Ptr = hub_format("%d\n" as Ptr, code) as Ptr
+    hub_slice_puts(out, t)
+    hub_free(t)
+    hub_cad_dxf_put_f(out, v)
+    slice_wbyte(out, 10)
+
+fn hub_cad_dxf_emit_line(out: HubSlice, layer: Ptr, x1: F64, y1: F64, x2: F64, y2: F64) -> Void:
+    hub_slice_puts(out, "0\nLINE\n8\n" as Ptr)
+    hub_slice_puts(out, layer)
+    hub_slice_puts(out, "\n10\n" as Ptr)
+    hub_cad_dxf_put_f(out, x1)
+    hub_slice_puts(out, "\n20\n" as Ptr)
+    hub_cad_dxf_put_f(out, y1)
+    hub_slice_puts(out, "\n30\n0.0\n11\n" as Ptr)
+    hub_cad_dxf_put_f(out, x2)
+    hub_slice_puts(out, "\n21\n" as Ptr)
+    hub_cad_dxf_put_f(out, y2)
+    hub_slice_puts(out, "\n31\n0.0\n" as Ptr)
+
+fn hub_cad_dxf_emit_rect(out: HubSlice, layer: Ptr, x0: F64, y0: F64, x1: F64, y1: F64) -> Void:
+    hub_cad_dxf_emit_line(out, layer, x0, y0, x1, y0)
+    hub_cad_dxf_emit_line(out, layer, x1, y0, x1, y1)
+    hub_cad_dxf_emit_line(out, layer, x1, y1, x0, y1)
+    hub_cad_dxf_emit_line(out, layer, x0, y1, x0, y0)
+
+fn hub_cad_dxf_emit_text(out: HubSlice, layer: Ptr, style: Ptr, x: F64, y: F64, h: F64, text: Ptr) -> Void:
+    when text == 0 as Ptr || hub_strlen(text) == 0:
+        return
+    hub_slice_puts(out, "0\nTEXT\n8\n" as Ptr)
+    hub_slice_puts(out, layer)
+    hub_slice_puts(out, "\n7\n" as Ptr)
+    hub_slice_puts(out, style)
+    hub_slice_puts(out, "\n10\n" as Ptr)
+    hub_cad_dxf_put_f(out, x)
+    hub_slice_puts(out, "\n20\n" as Ptr)
+    hub_cad_dxf_put_f(out, y)
+    hub_slice_puts(out, "\n30\n0.0\n40\n" as Ptr)
+    hub_cad_dxf_put_f(out, h)
+    hub_slice_puts(out, "\n1\n" as Ptr)
+    hub_slice_puts(out, text)
+    slice_wbyte(out, 10)
+
+fn hub_cad_dxf_segs_bbox(segs: HubSlice) -> Ptr:
+    let bb: Ptr = ptr_calloc(1 as U64, 32 as U64)
+    when bb == 0 as Ptr:
+        return 0 as Ptr
+    let n: I32 = slice_len(segs)
+    when n <= 0:
+        return bb
+    let r0: Ptr = slice_get(segs, 0)
+    let minx: F64 = *(r0 as *F64)
+    let miny: F64 = *(ptr_add(r0, 8) as *F64)
+    let maxx: F64 = *(ptr_add(r0, 16) as *F64)
+    let maxy: F64 = *(ptr_add(r0, 24) as *F64)
+    let sxmin: F64 = minx
+    let symin: F64 = miny
+    let sxmax: F64 = minx
+    let symax: F64 = miny
+    let sx2: F64 = maxx
+    let sy2: F64 = maxy
+    # 第一条线段两个端点都纳入包围盒
+    let lx: F64 = sxmin
+    when sx2 < lx:
+        lx = sx2
+    let ly: F64 = symin
+    when sy2 < ly:
+        ly = sy2
+    let hx: F64 = sxmin
+    when sx2 > hx:
+        hx = sx2
+    let hy: F64 = symin
+    when sy2 > hy:
+        hy = sy2
+    let i: I32 = 1
+    loop:
+        when i >= n:
+            break
+        let r: Ptr = slice_get(segs, i)
+        let x1: F64 = *(r as *F64)
+        let y1: F64 = *(ptr_add(r, 8) as *F64)
+        let x2: F64 = *(ptr_add(r, 16) as *F64)
+        let y2: F64 = *(ptr_add(r, 24) as *F64)
+        when x1 < lx:
+            lx = x1
+        when x1 > hx:
+            hx = x1
+        when y1 < ly:
+            ly = y1
+        when y1 > hy:
+            hy = y1
+        when x2 < lx:
+            lx = x2
+        when x2 > hx:
+            hx = x2
+        when y2 < ly:
+            ly = y2
+        when y2 > hy:
+            hy = y2
+        i = i + 1
+    *(bb as *F64) = lx
+    *(ptr_add(bb, 8) as *F64) = ly
+    *(ptr_add(bb, 16) as *F64) = hx
+    *(ptr_add(bb, 24) as *F64) = hy
+    return bb
+
+fn hub_cad_dxf_find_size(a: Ptr, sizes: U64, code: Ptr) -> U64:
+    let n: I32 = ir_child_count(a, sizes) as I32
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let it: U64 = ir_child_at(a, sizes, i)
+        let nm: Ptr = hub_cad_dxf_ir_s(a, it, "code" as Ptr, "" as Ptr)
+        when hub_str_eq(nm, code) == true:
+            return it
+        i = i + 1
+    return 0 as U64
+
+# plan: 0=w, 8=h, 16=a, 24=c, 32=sx, 40=sy（48 字节）；未启用图框回 0。
+fn hub_cad_dxf_plan_sheet(a: Ptr, root: U64, bb: Ptr) -> Ptr:
+    let fr: U64 = ir_map_find(a, root, "frame" as Ptr)
+    when fr == 0 as U64 || hub_cad_dxf_ir_i(a, fr, "enabled" as Ptr, 1 as I64) == 0 as I64:
+        return 0 as Ptr
+    let sheets: U64 = ir_map_find(a, fr, "sheets" as Ptr)
+    when sheets == 0 as U64 || bb == 0 as Ptr:
+        return 0 as Ptr
+    let order: U64 = ir_map_find(a, sheets, "order" as Ptr)
+    let sizes: U64 = ir_map_find(a, sheets, "sizes" as Ptr)
+    when sizes == 0 as U64:
+        return 0 as Ptr
+    let minx: F64 = *(bb as *F64)
+    let miny: F64 = *(ptr_add(bb, 8) as *F64)
+    let maxx: F64 = *(ptr_add(bb, 16) as *F64)
+    let maxy: F64 = *(ptr_add(bb, 24) as *F64)
+    let bw: F64 = maxx - minx
+    let bh: F64 = maxy - miny
+    let pad: F64 = hub_cad_dxf_ir_f(a, fr, "pad" as Ptr, 5.0 as F64)
+    let chosen: U64 = 0 as U64
+    let on: I32 = ir_child_count(a, order) as I32
+    let oi: I32 = 0
+    loop:
+        when oi >= on || chosen != 0 as U64:
+            break
+        let code: Ptr = hub_cad_dxf_node_s(a, ir_child_at(a, order, oi), "" as Ptr)
+        let sz: U64 = hub_cad_dxf_find_size(a, sizes, code)
+        when sz != 0 as U64:
+            let w: F64 = hub_cad_dxf_ir_f(a, sz, "w" as Ptr, 0.0 as F64)
+            let h: F64 = hub_cad_dxf_ir_f(a, sz, "h" as Ptr, 0.0 as F64)
+            let am: F64 = hub_cad_dxf_ir_f(a, sz, "a" as Ptr, 25.0 as F64)
+            let cm: F64 = hub_cad_dxf_ir_f(a, sz, "c" as Ptr, 5.0 as F64)
+            when w - am - cm >= bw + pad * 2.0 as F64 && h - cm * 2.0 as F64 >= bh + pad * 2.0 as F64:
+                chosen = sz
+        oi = oi + 1
+    when chosen == 0 as U64:
+        # 包围盒超出所选系列时退回最大幅面，保证图框仍存在。
+        let sn: I32 = ir_child_count(a, sizes) as I32
+        let si: I32 = 0
+        loop:
+            when si >= sn:
+                break
+            let sz2: U64 = ir_child_at(a, sizes, si)
+            when chosen == 0 as U64:
+                chosen = sz2
+            else:
+                let w2: F64 = hub_cad_dxf_ir_f(a, sz2, "w" as Ptr, 0.0 as F64)
+                let h2: F64 = hub_cad_dxf_ir_f(a, sz2, "h" as Ptr, 0.0 as F64)
+                let wc: F64 = hub_cad_dxf_ir_f(a, chosen, "w" as Ptr, 0.0 as F64)
+                let hc: F64 = hub_cad_dxf_ir_f(a, chosen, "h" as Ptr, 0.0 as F64)
+                when w2 * h2 > wc * hc:
+                    chosen = sz2
+            si = si + 1
+    let w: F64 = hub_cad_dxf_ir_f(a, chosen, "w" as Ptr, 420.0 as F64)
+    let h: F64 = hub_cad_dxf_ir_f(a, chosen, "h" as Ptr, 297.0 as F64)
+    let am: F64 = hub_cad_dxf_ir_f(a, chosen, "a" as Ptr, 25.0 as F64)
+    let cm: F64 = hub_cad_dxf_ir_f(a, chosen, "c" as Ptr, 5.0 as F64)
+    let plan: Ptr = ptr_calloc(1 as U64, 48 as U64)
+    when plan == 0 as Ptr:
+        return 0 as Ptr
+    # 图框固定在图纸坐标系 (0,0)..(w,h)；模型平移/居中见 hub_cad_dxf_write。
+    *(plan as *F64) = w
+    *(ptr_add(plan, 8) as *F64) = h
+    *(ptr_add(plan, 16) as *F64) = am
+    *(ptr_add(plan, 24) as *F64) = cm
+    *(ptr_add(plan, 32) as *F64) = 0.0 as F64
+    *(ptr_add(plan, 40) as *F64) = 0.0 as F64
+    return plan
+
+fn hub_cad_dxf_write_header(out: HubSlice, a: Ptr, root: U64, minx: F64, miny: F64, maxx: F64, maxy: F64) -> Void:
+    hub_slice_puts(out, "0\nSECTION\n2\nHEADER\n" as Ptr)
+    hub_cad_dxf_cs(out, 9, "$ACADVER" as Ptr)
+    hub_cad_dxf_cs(out, 1, hub_cad_dxf_ir_s(a, root, "acadver" as Ptr, "AC1009" as Ptr))
+    hub_cad_dxf_cs(out, 9, "$INSUNITS" as Ptr)
+    hub_cad_dxf_ci(out, 70, hub_cad_dxf_ir_i(a, root, "insunits" as Ptr, 4 as I64) as I32)
+    hub_cad_dxf_cs(out, 9, "$MEASUREMENT" as Ptr)
+    hub_cad_dxf_ci(out, 70, hub_cad_dxf_ir_i(a, root, "measurement" as Ptr, 1 as I64) as I32)
+    hub_cad_dxf_cs(out, 9, "$LTSCALE" as Ptr)
+    hub_cad_dxf_cf(out, 40, hub_cad_dxf_ir_f(a, root, "ltscale" as Ptr, 1.0 as F64))
+    hub_cad_dxf_cs(out, 9, "$TEXTSTYLE" as Ptr)
+    hub_cad_dxf_cs(out, 7, hub_cad_dxf_ir_s(a, root, "textstyle" as Ptr, "GB" as Ptr))
+    hub_cad_dxf_cs(out, 9, "$DIMTXT" as Ptr)
+    hub_cad_dxf_cf(out, 40, hub_cad_dxf_ir_f(a, root, "dimtxt" as Ptr, 3.5 as F64))
+    hub_cad_dxf_cs(out, 9, "$DIMASZ" as Ptr)
+    hub_cad_dxf_cf(out, 40, hub_cad_dxf_ir_f(a, root, "dimasz" as Ptr, 3.5 as F64))
+    hub_cad_dxf_cs(out, 9, "$EXTMIN" as Ptr)
+    hub_cad_dxf_cf(out, 10, minx)
+    hub_cad_dxf_cf(out, 20, miny)
+    hub_cad_dxf_cf(out, 30, 0.0 as F64)
+    hub_cad_dxf_cs(out, 9, "$EXTMAX" as Ptr)
+    hub_cad_dxf_cf(out, 10, maxx)
+    hub_cad_dxf_cf(out, 20, maxy)
+    hub_cad_dxf_cf(out, 30, 0.0 as F64)
+    hub_slice_puts(out, "0\nENDSEC\n" as Ptr)
+
+fn hub_cad_dxf_write_tables(out: HubSlice, a: Ptr, root: U64) -> Void:
+    hub_slice_puts(out, "0\nSECTION\n2\nTABLES\n" as Ptr)
+    # LTYPE
+    let lt: U64 = ir_map_find(a, root, "linetypes" as Ptr)
+    let lc: I32 = ir_child_count(a, lt) as I32
+    hub_slice_puts(out, "0\nTABLE\n2\nLTYPE\n" as Ptr)
+    hub_cad_dxf_ci(out, 70, lc)
+    let i: I32 = 0
+    loop:
+        when i >= lc:
+            break
+        let it: U64 = ir_child_at(a, lt, i)
+        let nm: Ptr = hub_cad_dxf_ir_s(a, it, "name" as Ptr, "CONTINUOUS" as Ptr)
+        let desc: Ptr = hub_cad_dxf_ir_s(a, it, "description" as Ptr, "" as Ptr)
+        let pat: U64 = ir_map_find(a, it, "pattern" as Ptr)
+        let pc: I32 = ir_child_count(a, pat) as I32
+        let total: F64 = 0.0 as F64
+        let j: I32 = 0
+        loop:
+            when j >= pc:
+                break
+            let v: F64 = hub_cad_dxf_node_f(a, ir_child_at(a, pat, j), 0.0 as F64)
+            when v >= 0.0 as F64:
+                total = total + v
+            else:
+                total = total - v
+            j = j + 1
+        hub_slice_puts(out, "0\nLTYPE\n" as Ptr)
+        hub_cad_dxf_cs(out, 2, nm)
+        hub_cad_dxf_ci(out, 70, 0)
+        hub_cad_dxf_cs(out, 3, desc)
+        hub_cad_dxf_ci(out, 72, 65)
+        hub_cad_dxf_ci(out, 73, pc)
+        hub_cad_dxf_cf(out, 40, total)
+        let j2: I32 = 0
+        loop:
+            when j2 >= pc:
+                break
+            hub_cad_dxf_cf(out, 49, hub_cad_dxf_node_f(a, ir_child_at(a, pat, j2), 0.0 as F64))
+            j2 = j2 + 1
+        i = i + 1
+    hub_slice_puts(out, "0\nENDTAB\n" as Ptr)
+    # LAYER
+    let ly: U64 = ir_map_find(a, root, "layers" as Ptr)
+    let yc: I32 = ir_child_count(a, ly) as I32
+    hub_slice_puts(out, "0\nTABLE\n2\nLAYER\n" as Ptr)
+    hub_cad_dxf_ci(out, 70, yc)
+    let yi: I32 = 0
+    loop:
+        when yi >= yc:
+            break
+        let it2: U64 = ir_child_at(a, ly, yi)
+        hub_slice_puts(out, "0\nLAYER\n" as Ptr)
+        hub_cad_dxf_cs(out, 2, hub_cad_dxf_ir_s(a, it2, "name" as Ptr, "0" as Ptr))
+        hub_cad_dxf_ci(out, 70, 0)
+        hub_cad_dxf_ci(out, 62, hub_cad_dxf_ir_i(a, it2, "color" as Ptr, 7 as I64) as I32)
+        hub_cad_dxf_cs(out, 6, hub_cad_dxf_ir_s(a, it2, "linetype" as Ptr, "CONTINUOUS" as Ptr))
+        hub_cad_dxf_ci(out, 370, hub_cad_dxf_ir_i(a, it2, "lineweight" as Ptr, 25 as I64) as I32)
+        yi = yi + 1
+    hub_slice_puts(out, "0\nENDTAB\n" as Ptr)
+    # STYLE
+    let st: U64 = ir_map_find(a, root, "styles" as Ptr)
+    let sc: I32 = ir_child_count(a, st) as I32
+    hub_slice_puts(out, "0\nTABLE\n2\nSTYLE\n" as Ptr)
+    hub_cad_dxf_ci(out, 70, sc)
+    let si: I32 = 0
+    loop:
+        when si >= sc:
+            break
+        let it3: U64 = ir_child_at(a, st, si)
+        hub_slice_puts(out, "0\nSTYLE\n" as Ptr)
+        hub_cad_dxf_cs(out, 2, hub_cad_dxf_ir_s(a, it3, "name" as Ptr, "GB" as Ptr))
+        hub_cad_dxf_ci(out, 70, 0)
+        hub_cad_dxf_cf(out, 40, hub_cad_dxf_ir_f(a, it3, "height" as Ptr, 0.0 as F64))
+        hub_cad_dxf_cf(out, 41, hub_cad_dxf_ir_f(a, it3, "width" as Ptr, 0.7 as F64))
+        hub_cad_dxf_cf(out, 50, hub_cad_dxf_ir_f(a, it3, "oblique" as Ptr, 0.0 as F64))
+        hub_cad_dxf_ci(out, 71, 0)
+        hub_cad_dxf_cf(out, 42, 3.5 as F64)
+        hub_cad_dxf_cs(out, 3, hub_cad_dxf_ir_s(a, it3, "font" as Ptr, "gbenor.shx" as Ptr))
+        let bf: Ptr = hub_cad_dxf_ir_s(a, it3, "bigfont" as Ptr, "" as Ptr)
+        when hub_strlen(bf) > 0:
+            hub_cad_dxf_cs(out, 4, bf)
+        si = si + 1
+    hub_slice_puts(out, "0\nENDTAB\n0\nENDSEC\n" as Ptr)
+
+fn hub_cad_dxf_write_frame(out: HubSlice, a: Ptr, root: U64, plan: Ptr) -> Void:
+    when plan == 0 as Ptr:
+        return
+    let fr: U64 = ir_map_find(a, root, "frame" as Ptr)
+    when fr == 0 as U64:
+        return
+    let w: F64 = *(plan as *F64)
+    let h: F64 = *(ptr_add(plan, 8) as *F64)
+    let am: F64 = *(ptr_add(plan, 16) as *F64)
+    let cm: F64 = *(ptr_add(plan, 24) as *F64)
+    let sx: F64 = *(ptr_add(plan, 32) as *F64)
+    let sy: F64 = *(ptr_add(plan, 40) as *F64)
+    let olayer: Ptr = hub_cad_dxf_ir_s(a, fr, "outer_layer" as Ptr, "02" as Ptr)
+    when hub_strlen(olayer) > 0:
+        hub_cad_dxf_emit_rect(out, olayer, sx, sy, sx + w, sy + h)
+    let blayer: Ptr = hub_cad_dxf_ir_s(a, fr, "border_layer" as Ptr, "01" as Ptr)
+    hub_cad_dxf_emit_rect(out, blayer, sx + am, sy + cm, sx + w - cm, sy + h - cm)
+    let tb: U64 = ir_map_find(a, fr, "title_block" as Ptr)
+    when tb == 0 as U64:
+        return
+    let tw: F64 = hub_cad_dxf_ir_f(a, tb, "width" as Ptr, 180.0 as F64)
+    let th: F64 = hub_cad_dxf_ir_f(a, tb, "height" as Ptr, 56.0 as F64)
+    let tx: F64 = sx + w - cm - tw
+    let ty: F64 = sy + cm
+    let tstyle: Ptr = hub_cad_dxf_ir_s(a, tb, "text_style" as Ptr, hub_cad_dxf_ir_s(a, root, "textstyle" as Ptr, "GB" as Ptr))
+    let tlayer: Ptr = hub_cad_dxf_ir_s(a, tb, "text_layer" as Ptr, "11" as Ptr)
+    let lines: U64 = ir_map_find(a, tb, "lines" as Ptr)
+    let ln: I32 = ir_child_count(a, lines) as I32
+    let li: I32 = 0
+    loop:
+        when li >= ln:
+            break
+        let lnitem: U64 = ir_child_at(a, lines, li)
+        let x1: F64 = hub_cad_dxf_node_f(a, ir_child_at(a, lnitem, 0), 0.0 as F64)
+        let y1: F64 = hub_cad_dxf_node_f(a, ir_child_at(a, lnitem, 1), 0.0 as F64)
+        let x2: F64 = hub_cad_dxf_node_f(a, ir_child_at(a, lnitem, 2), 0.0 as F64)
+        let y2: F64 = hub_cad_dxf_node_f(a, ir_child_at(a, lnitem, 3), 0.0 as F64)
+        let lay: Ptr = hub_cad_dxf_node_s(a, ir_child_at(a, lnitem, 4), blayer)
+        hub_cad_dxf_emit_line(out, lay, tx + x1, ty + y1, tx + x2, ty + y2)
+        li = li + 1
+    let texts: U64 = ir_map_find(a, tb, "texts" as Ptr)
+    let tn: I32 = ir_child_count(a, texts) as I32
+    let ti: I32 = 0
+    loop:
+        when ti >= tn:
+            break
+        let item: U64 = ir_child_at(a, texts, ti)
+        let txt: Ptr = hub_cad_dxf_ir_s(a, item, "text" as Ptr, "" as Ptr)
+        let x: F64 = hub_cad_dxf_ir_f(a, item, "x" as Ptr, 0.0 as F64)
+        let y: F64 = hub_cad_dxf_ir_f(a, item, "y" as Ptr, 0.0 as F64)
+        let tht: F64 = hub_cad_dxf_ir_f(a, item, "h" as Ptr, 3.5 as F64)
+        let tlay: Ptr = hub_cad_dxf_ir_s(a, item, "layer" as Ptr, tlayer)
+        hub_cad_dxf_emit_text(out, tlay, tstyle, tx + x, ty + y, tht, txt)
+        ti = ti + 1
+
+# 把线段切片按内置 GB 模板写成 R12 DXF（LINE/TEXT + LTYPE/LAYER/STYLE + 图框/标题栏）。
+fn hub_cad_dxf_write(path: Ptr, segs: HubSlice) -> I32:
+    when path == 0 as Ptr:
+        return -1
+    let tm: Ptr = hub_cad_dxf_template_model()
+    when tm == 0 as Ptr:
+        return -3
+    let a: Ptr = ir_model_arena(tm)
+    let root: U64 = ir_model_root(tm)
+    let n: I32 = slice_len(segs)
+    let bb: Ptr = hub_cad_dxf_segs_bbox(segs)
+    let minx: F64 = *(bb as *F64)
+    let miny: F64 = *(ptr_add(bb, 8) as *F64)
+    let maxx: F64 = *(ptr_add(bb, 16) as *F64)
+    let maxy: F64 = *(ptr_add(bb, 24) as *F64)
+    let plan: Ptr = hub_cad_dxf_plan_sheet(a, root, bb)
+    let exminx: F64 = minx
+    let exminy: F64 = miny
+    let exmaxx: F64 = maxx
+    let exmaxy: F64 = maxy
+    let mdx: F64 = 0.0 as F64
+    let mdy: F64 = 0.0 as F64
+    when plan != 0 as Ptr:
+        let sx0: F64 = *(ptr_add(plan, 32) as *F64)
+        let sy0: F64 = *(ptr_add(plan, 40) as *F64)
+        let w0: F64 = *(plan as *F64)
+        let h0: F64 = *(ptr_add(plan, 8) as *F64)
+        let am0: F64 = *(ptr_add(plan, 16) as *F64)
+        let cm0: F64 = *(ptr_add(plan, 24) as *F64)
+        let inner_w: F64 = w0 - am0 - cm0
+        let inner_h: F64 = h0 - cm0 * 2.0
+        # 模型包围盒居中放入内框（图框/标题栏留在图纸坐标 0..w x 0..h）。
+        mdx = sx0 + am0 + (inner_w - (maxx - minx)) * 0.5 as F64 - minx
+        mdy = sy0 + cm0 + (inner_h - (maxy - miny)) * 0.5 as F64 - miny
+        exminx = sx0
+        exminy = sy0
+        exmaxx = sx0 + w0
+        exmaxy = sy0 + h0
+    let out: HubSlice = slice_create(1 as U8, 16384)
+    # 999 注释：模板名/版本 + 所依据的国家制图标准
+    let tname: Ptr = hub_cad_dxf_ir_s(a, root, "name" as Ptr, "GB/T CAD template" as Ptr)
+    let tver: Ptr = hub_cad_dxf_ir_s(a, root, "version" as Ptr, "1.0" as Ptr)
+    hub_cad_dxf_cs(out, 999, tname)
+    hub_cad_dxf_cs(out, 999, tver)
+    let stds: U64 = ir_map_find(a, root, "standards" as Ptr)
+    let sn: I32 = ir_child_count(a, stds) as I32
+    let si: I32 = 0
+    loop:
+        when si >= sn:
+            break
+        let stxt: Ptr = hub_cad_dxf_node_s(a, ir_child_at(a, stds, si), "" as Ptr)
+        when hub_strlen(stxt) > 0:
+            hub_cad_dxf_cs(out, 999, stxt)
+        si = si + 1
+    hub_cad_dxf_write_header(out, a, root, exminx, exminy, exmaxx, exmaxy)
+    hub_cad_dxf_write_tables(out, a, root)
+    hub_slice_puts(out, "0\nSECTION\n2\nENTITIES\n" as Ptr)
+    hub_cad_dxf_write_frame(out, a, root, plan)
+    let dlayer: Ptr = hub_cad_dxf_ir_s(a, root, "default_layer" as Ptr, "01" as Ptr)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let r: Ptr = slice_get(segs, i)
+        hub_cad_dxf_emit_line(out, dlayer, *(r as *F64) + mdx, *(ptr_add(r, 8) as *F64) + mdy, *(ptr_add(r, 16) as *F64) + mdx, *(ptr_add(r, 24) as *F64) + mdy)
+        i = i + 1
+    hub_slice_puts(out, "0\nENDSEC\n0\nEOF\n" as Ptr)
+    let rc: I32 = hub_file_write_all(path, out.data, slice_len(out))
+    slice_free(out)
+    when plan != 0 as Ptr:
+        ptr_free(plan)
+    when bb != 0 as Ptr:
+        ptr_free(bb)
+    ir_model_free(tm)
+    ptr_free(tm)
+    return rc
+
+# 网格 → DXF 一步到位；使用内置 GB 模板（resource/gb_dxf_template.json 可覆盖）。
+fn hub_cad_dxf_export(m: Ptr, path: Ptr, axis: I32) -> I32:
+    let segs: HubSlice = hub_cad_dxf_project(m, axis)
+    when slice_len(segs) <= 0:
+        slice_free(segs)
+        return -2
+    let rc: I32 = hub_cad_dxf_write(path, segs)
+    slice_free(segs)
+    return rc

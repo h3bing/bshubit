@@ -47,7 +47,7 @@
 | `L4-domain/media/hub_mesh.bs` | 166 行，F32 顶点 + U32 三角形 + AABB | 三角化结果的统一承载；导出 STL/GLB/OBJ |
 | `L4-domain/media/hub_scene3d.bs` / `hub_camera.bs` / `hub_mat4.bs` | 场景节点树、TRS/四元数、4×4 矩阵 | 装配变换、相机、渲染入口 |
 | `L4-domain/media/hub_scene_render.bs` | 214 行，画家算法平面着色 | Phase 1 预览够用；后续补裁剪/Z-buffer/线框 |
-| `L4-domain/media/hub_sdf.bs` | 8,608 行，SDF CSG + marching tetrahedra/dual contouring + STL/PLY/GLB | 隐式建模互补；**不是** STEP B-rep |
+| `L4-domain/cad/hub_sdf.bs` | 8,608 行，SDF CSG + marching tetrahedra/dual contouring + STL/PLY/GLB | 隐式建模互补；**不是** STEP B-rep |
 | `L4-domain/codec/data/mesh_formats.bs` / `gltf.bs` | OBJ/STL、GLB 读写 | STEP 三角化后导出 |
 | `L4-domain/codec/document/svg.bs` / `dxf.bs` / `L4-domain/document/doc_vector.bs` | 2D 矢量/文档 | 2D 预览、截面、与文档管道衔接 |
 | `L6-app/agent/mcp/*` + `mcp_common.bs` | 9 个现成 MCP 服务（含 `stepmcp`） | `stepmcp` 直接套用 stdio JSON-RPC / 工具 schema / 测试骨架 |
@@ -89,7 +89,7 @@ L4-domain/cad/
 - `L6-app/agent/mcp/stepmcp_lib.bs` + `stepmcp.bs`（stdio MCP，复用 `mcp_common.bs`）
 - 可选：`L6-app/agent/tools/tool_cad.bs`（把 STEP 能力挂进内置工具注册表）
 - 可选：`L6-app/gui/` 3D 预览/选择（Phase 4）
-- `tests/cases/step21.bs`、`step_geom.bs`、`step_tess.bs`、`stepmcp.bs`、`step_feature.bs`、`cadmcp.bs`
+- `tests/cases/step21.bs`、`step_geom.bs`、`step_tess.bs`、`stepmcp.bs`、`step_feature.bs`、`gbcadmcp.bs`
 - `tests/data/step/`：小型手工 STEP 夹具（AP203 盒体、AP214 颜色、装配变换、NURBS 曲面）
 - `docs/step_cad.md`（设计/边界）、`docs/stepmcp.md`（stepmcp 手册）
 
@@ -244,7 +244,7 @@ Go/no-go：能在一个真实/手工 AP203 文件上得到正确实体表和包�
 ## 十二、参考（本仓现有能力）
 
 - 3D 网格/场景/渲染：`L4-domain/media/hub_mesh.bs`、`hub_scene3d.bs`、`hub_scene_render.bs`、`hub_mat4.bs`、`hub_camera.bs`
-- SDF 内核（隐式建模/CSG/网格化）：`L4-domain/media/hub_sdf.bs`
+- SDF 内核（隐式建模/CSG/网格化）：`L4-domain/cad/hub_sdf.bs`
 - 网格格式：`L4-domain/codec/data/mesh_formats.bs`（OBJ/STL）、`gltf.bs`（GLB）
 - 2D CAD/矢量：`L4-domain/codec/document/dxf.bs`、`svg.bs`、`L4-domain/document/doc_vector.bs`
 - MCP 模板：`L6-app/agent/mcp/mcp_common.bs`、`sdfmcp*`、`binmcp*`、`docmcp*`

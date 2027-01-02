@@ -1,10 +1,9 @@
 # bshubit MCP servers
 
-把 bshubit 仓库里 `make mcp` 产出的十个 MCP 服务端（stdio，每行一条 JSON-RPC）挂载到 DSH：
+把 bshubit 仓库里 `make mcp` 产出的八个 MCP 服务端（stdio，每行一条 JSON-RPC）挂载到 DSH：
 
 | serverName | 可执行文件 | 工具命名空间示例 |
 |---|---|---|
-| `sdfmcp` | `bin/sdfmcp` | `mcp__sdfmcp__build/render/export/...` |
 | `imagemcp` | `bin/imagemcp` | `mcp__imagemcp__build/render/export/...` |
 | `audiomcp` | `bin/audiomcp` | `mcp__audiomcp__build/render/export/...` |
 | `videomcp` | `bin/videomcp` | `mcp__videomcp__script/render/export/...` |
@@ -12,8 +11,7 @@
 | `gismcp` | `bin/gismcp` | `mcp__gismcp__calc/route/geojson/render` |
 | `binmcp` | `bin/binmcp` | `mcp__binmcp__info/sections/symbols/...` |
 | `docmcp` | `bin/docmcp` | `mcp__docmcp__convert/extract/render` |
-| `cadmcp` | `bin/cadmcp` | `mcp__cadmcp__build/render/tree_json/export/...` |
-| `stepmcp` | `bin/stepmcp` | `mcp__stepmcp__inspect/tessellate/render/...` |
+| `gbcadmcp` | `bin/gbcadmcp` | `mcp__gbcadmcp__build/step_inspect/sdf_build/export/...`（40 工具，含 `step_*`/`sdf_*`） |
 
 ## 在 DSH 里怎么用
 
@@ -24,9 +22,9 @@
 ## 查看/管理列表
 
 - 本 bundle 使用 `@deepseek-ai/dsh-mcp-manager/server` 行（字面配置），在
-  **插件 → Connectors**（需启用官方 `Connectors` 实验插件）里会列出这 10 个服务：
+  **插件 → Connectors**（需启用官方 `Connectors` 实验插件）里会列出这 8 个服务：
   显示服务名、命令、开关，可编辑、测试连接、删除（bundle 层加的不可删除，可改或关）。
-- 仓库里的十个命令默认指向 `E:/bshubit/bin/<name>.exe`、`cwd: E:/bshubit`。换机器时可在
+- 仓库里的八个命令默认指向 `E:/bshubit/bin/<name>.exe`、`cwd: E:/bshubit`。换机器时可在
   Connectors 页面逐项修改（会写进 profile 的 patch），或改本目录的 `cordis.patch.yml` 后重装。
 - 若二进制尚未构建：在 bshubit 根目录执行 `make mcp`（Windows 用 `mingw32-make mcp`），或单独
-  `make cadmcp` 等。重建后 mcp-client 会自动重启子进程。
+  `make gbcadmcp` 等。重建后 mcp-client 会自动重启子进程。

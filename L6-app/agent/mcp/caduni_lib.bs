@@ -1,0 +1,170 @@
+# ================================================================
+# @title: CadUniLib — 统一 CAD MCP 路由（gbcadmcp 主工具 + step_* + sdf_*）
+# @layer: L6-app/agent
+# @category: agent
+# @description: 把三个 CAD 内核合并进一个进程：主工具沿用 gbcadmcp 的
+#   help/build/tree*/evaluate/render/export；stepmcp_lib 的 17 个工具统一加
+#   step_ 前缀；sdfmcp_lib 的 7 个工具统一加 sdf_ 前缀。initialize 返回统一
+#   说明，tools/list 运行时合并并缓存（共 40 工具），tools/call 按前缀改写
+#   params.name 后路由到对应 *_call_tool；resources/prompts 委托 gbcadmcp。
+# @related: L6-app/agent/mcp/gbcadmcp_lib.bs, L6-app/agent/mcp/stepmcp_lib.bs,
+#   L6-app/agent/mcp/sdfmcp_lib.bs, L6-app/agent/mcp/gbcadmcp.bs, docs/dual_kernel.md
+# @ai_keywords: mcp, cad, step, sdf, unified, router, prefix, merge, L6
+# @usage: import 后 caduni_handle(一行 JSON-RPC) → 一行响应；resources/prompts
+#   仍然可用；main 见 gbcadmcp.bs（先 sdfm_init，退出时 caduni_free/sdfm_free）
+# @complexity: medium
+# @score: doc=4 fn=4 perf=2 test=2 avg=3.00 grade=A trust=yes
+# ================================================================
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_text.bs"
+import "L2-structure/hub_slice.bs"
+import "L2-structure/hub_ir.bs"
+import "L4-domain/codec/document/json.bs"
+import "L4-domain/system/hub_file.bs"
+import "L6-app/agent/mcp/mcp_common.bs"
+import "L6-app/agent/mcp/gbcadmcp_lib.bs"
+import "L6-app/agent/mcp/stepmcp_lib.bs"
+import "L6-app/agent/mcp/sdfmcp_lib.bs"
+
+const CADUNI_VERSION = "0.1.0"
+const CADUNI_INIT_JSON = "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{},\"resources\":{},\"prompts\":{}},\"serverInfo\":{\"name\":\"gbcadmcp\",\"version\":\"0.1.0\",\"websiteUrl\":\"https://gitee.com/h3bing/bshubit\"},\"instructions\":\"gbcadmcp is the unified CAD MCP server for LLMs: one feature-tree kernel plus two advanced kernels. Main tools (help/build/tree*/add_feature/update_feature/evaluate/render/export) model parametric parts as a JSON feature tree (STEP kernel, editable STEP export with BSH_FT_* metadata, unified PBR render, stl/stl_ascii/obj/glb export, and dxf export with the built-in GB/T drafting template (GB/T 14689/14691/17450/18229/10609.1: layers 01-16, GB linetypes, long-fangsong fonts, frame + title block), optional kernel=auto|step|sdf hints). Advanced STEP-file tools are prefixed step_*: step_inspect/tessellate/measure/transform/extrude/revolve/boolean/offset/shell/chamfer/section/repair/tree/validate/render/export/help. Advanced SDF distance-field tools are prefixed sdf_*: sdf_build/inspect/tx/export/render/dxf/help. Start with help (or step_help/sdf_help); call tools/list for exact schemas. Loop: model -> render PNG and read numeric stats -> revise -> export. Contact: h3bing@163.com.\"}"
+
+# 合并后的工具表只构造一次；put/list 反复调用复用同一份 JSON 文本。
+let CADUNI_TOOLS: Ptr = 0 as Ptr
+let CADUNI_LAST_TOOL: Ptr = 0 as Ptr
+
+# 把 {"tools":[...]} 的 tools 数组内容追加到 out；每个 "name":" 后插入 prefix。
+# 三个 lib 的工具常量均为紧凑 JSON（工具名紧跟 description），故该模式只命中工具名。
+fn caduni_append_tools(out: HubSlice, src: Ptr, prefix: Ptr) -> Void:
+    when src == 0 as Ptr:
+        return
+    let n: I32 = hub_strlen(src)
+    let end: I32 = n - 2
+    when end <= 10:
+        return
+    let i: I32 = 10
+    loop:
+        when i >= end:
+            break
+        let p: Ptr = ptr_add(src, i)
+        let hit: I32 = 0
+        when i + 8 <= end:
+            when ptr_read_u8(p) == 34 && ptr_read_u8(ptr_add(p, 1)) == 110 && ptr_read_u8(ptr_add(p, 2)) == 97 && ptr_read_u8(ptr_add(p, 3)) == 109 && ptr_read_u8(ptr_add(p, 4)) == 101 && ptr_read_u8(ptr_add(p, 5)) == 34 && ptr_read_u8(ptr_add(p, 6)) == 58 && ptr_read_u8(ptr_add(p, 7)) == 34:
+                hit = 1
+        when hit == 1:
+            hub_slice_wbytes(out, p, 8)
+            hub_slice_puts(out, prefix)
+            i = i + 8
+        else:
+            slice_wbyte(out, ptr_read_u8(p) as I32)
+            i = i + 1
+    return
+
+# 统一 tools/list 的 result：gbcadmcp 原样 + step_* + sdf_*。
+fn caduni_tools_json() -> Ptr:
+    when CADUNI_TOOLS != 0 as Ptr:
+        return CADUNI_TOOLS
+    let out: HubSlice = slice_create(1, 8192)
+    hub_slice_puts(out, "{\"tools\":[" as Ptr)
+    caduni_append_tools(out, GBCADMCP_TOOLS_JSON as Ptr, "" as Ptr)
+    hub_slice_puts(out, "," as Ptr)
+    caduni_append_tools(out, STEPMCP_TOOLS_JSON as Ptr, "step_" as Ptr)
+    hub_slice_puts(out, "," as Ptr)
+    caduni_append_tools(out, SDFM_TOOLS_JSON as Ptr, "sdf_" as Ptr)
+    hub_slice_puts(out, "]}" as Ptr)
+    CADUNI_TOOLS = hub_slice_finish(out)
+    return CADUNI_TOOLS
+
+# tools/call 路由：step_/sdf_ 前缀剥掉后改写 params.name，再进对应 call_tool。
+# 其余名字全部交给 gbcadmcp_call_tool（未知工具由它回 -32602）。
+fn caduni_call_tool(s: HubSlice, a: Ptr, idh: U64, root: U64) -> Ptr:
+    let ph: U64 = ir_map_find(a, root, "params" as Ptr)
+    when ph == 0 as U64:
+        return mcp_err(s, a, idh, 0 - 32602, "missing params" as Ptr)
+    let nh: U64 = ir_map_find(a, ph, "name" as Ptr)
+    when nh == 0 as U64 || ir_kind(a, nh) != IR_KIND_TEXT:
+        return mcp_err(s, a, idh, 0 - 32602, "missing tool name" as Ptr)
+    let nm: Ptr = ir_text_of(a, nh)
+    CADUNI_LAST_TOOL = nm
+    when hub_text_find(nm, "step_" as Ptr) == 0:
+        let sub: Ptr = ptr_add(nm, 5)
+        when hub_strlen(sub) == 0:
+            return mcp_err(s, a, idh, 0 - 32602, "unknown tool" as Ptr)
+        let _r1: I32 = ir_set_text(a, nh, sub)
+        return stepmcp_call_tool(s, a, idh, root)
+    when hub_text_find(nm, "sdf_" as Ptr) == 0:
+        let sub2: Ptr = ptr_add(nm, 4)
+        when hub_strlen(sub2) == 0:
+            return mcp_err(s, a, idh, 0 - 32602, "unknown tool" as Ptr)
+        let _r2: I32 = ir_set_text(a, nh, sub2)
+        return sdfm_call_tool(s, a, idh, root)
+    return gbcadmcp_call_tool(s, a, idh, root)
+
+# 统一入口：initialize/tools/list/tools/call 由路由处理；resources/prompts 委托 gbcadmcp。
+# 通知（缺 id 键）不回包，但副作用仍执行（与三个独立服务一致）。
+fn caduni_handle(line: Ptr) -> Ptr:
+    let t0: I64 = hub_time_now()
+    CADUNI_LAST_TOOL = 0 as Ptr
+    let sl: HubSlice = slice_create(1, 1024)
+    when line == 0 as Ptr || hub_strlen(line) == 0:
+        slice_free(sl)
+        return 0 as Ptr
+    let m: Ptr = json_decode(line, hub_strlen(line))
+    when m == 0 as Ptr:
+        return mcp_parse_error(sl)
+    let ar: Ptr = ir_model_arena(m)
+    let rt: U64 = ir_model_root(m)
+    let idh: U64 = ir_map_find(ar, rt, "id" as Ptr)
+    let notify: I32 = 0
+    when idh == 0 as U64:
+        notify = 1
+    let mh: U64 = ir_map_find(ar, rt, "method" as Ptr)
+    let methlog: Ptr = "-" as Ptr
+    let out: Ptr = 0 as Ptr
+    when mh != 0 as U64 && ir_kind(ar, mh) == IR_KIND_TEXT:
+        let meth: Ptr = ir_text_of(ar, mh)
+        methlog = meth
+        # resources/prompts 复用 gbcadmcp 的资源与提示词；先释放本地解析副本。
+        when hub_text_find(meth, "resources/" as Ptr) == 0 || hub_text_find(meth, "prompts/" as Ptr) == 0:
+            slice_free(sl)
+            ir_model_free(m)
+            ptr_free(m)
+            return gbcadmcp_handle(line)
+        when hub_str_eq(meth, "initialize" as Ptr) == true:
+            out = mcp_result(sl, ar, idh, CADUNI_INIT_JSON as Ptr)
+        else when hub_str_eq(meth, "tools/list" as Ptr) == true:
+            out = mcp_result(sl, ar, idh, caduni_tools_json())
+        else when hub_str_eq(meth, "tools/call" as Ptr) == true:
+            out = caduni_call_tool(sl, ar, idh, rt)
+        else when hub_str_eq(meth, "ping" as Ptr) == true:
+            out = mcp_result(sl, ar, idh, "{}" as Ptr)
+        else:
+            when idh != 0 as U64:
+                out = mcp_err(sl, ar, idh, 0 - 32601, "method not found" as Ptr)
+    else:
+        out = mcp_err(sl, ar, idh, 0 - 32600, "invalid request" as Ptr)
+    when notify != 0:
+        when out != 0 as Ptr:
+            ptr_free(out)
+        out = 0 as Ptr
+    when GBCADMCP_LOG != 0:
+        let tl: Ptr = CADUNI_LAST_TOOL
+        when tl == 0 as Ptr:
+            tl = "-" as Ptr
+        hub_fprintf(hub_stderr(), "gbcadmcp method=%s tool=%s ms=%lld\n" as Ptr, methlog, tl, hub_time_now() - t0)
+        hub_fflush(hub_stderr())
+    ir_model_free(m)
+    ptr_free(m)
+    return out
+
+# 进程退出时释放一次性的工具表缓存与 gbcadmcp 特征树。
+fn caduni_free() -> Void:
+    when CADUNI_TOOLS != 0 as Ptr:
+        ptr_free(CADUNI_TOOLS)
+        CADUNI_TOOLS = 0 as Ptr
+    when GBCADMCP_FT != 0 as Ptr:
+        hub_ft_free(GBCADMCP_FT)
+        GBCADMCP_FT = 0 as Ptr
+    return

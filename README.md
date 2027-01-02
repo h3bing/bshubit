@@ -83,19 +83,15 @@ sudo apt install libtcc-dev tcc
 ```bash
 make            # ① 编译引导器 → bin/bscc（默认用 tcc；实测约 3 秒）
 make bootstrap  # ② 自举出七个交付件：bshost / bslsp / bsagent / bs / bsclientgui / bsagentgui / bsclient（实测约 4.5 秒）
-make mcp        # ③ 可选：MCP 交付件 bin/sdfmcp + bin/imagemcp + bin/audiomcp + bin/videomcp + bin/guimcp + bin/gismcp + bin/binmcp + bin/docmcp + bin/cadmcp + bin/stepmcp（同 make sdfmcp / imagemcp / audiomcp / videomcp / guimcp / gismcp / binmcp / docmcp / cadmcp / stepmcp）
+make mcp        # ③ 可选：MCP 交付件 bin/imagemcp + bin/audiomcp + bin/videomcp + bin/guimcp + bin/gismcp + bin/binmcp + bin/docmcp + bin/gbcadmcp（同 make imagemcp / audiomcp / videomcp / guimcp / gismcp / binmcp / docmcp / gbcadmcp）
 make sfx        # ④ 可选：自解压工具链 bin/sfxstub + bin/sfxpack（程序 + 资源打成一个单文件）
 ```
 
 `bin/` 下的可执行产物**不入库**（见 `.gitignore`），必须自己构建。
 
-`bin/sdfmcp` 是 SDF 几何内核的 MCP 服务端（stdio，一行一条 JSON-RPC），可以独立交付给任意 MCP 客户端：
-
-```json
-{ "mcpServers": { "sdfmcp": { "command": "<repo>/bin/sdfmcp" } } }
-```
-
-工具目录、操作表与交互设计见 [`docs/sdfmcp.md`](docs/sdfmcp.md)。
+SDF 几何内核已并入 `bin/gbcadmcp` 的 `sdf_*` 工具（`sdf_help`/`sdf_build`/`sdf_inspect`/
+`sdf_tx`/`sdf_export`/`sdf_render`/`sdf_dxf`），不再单独交付独立的 SDF MCP；操作表与交互设计见
+[`docs/sdfmcp.md`](docs/sdfmcp.md)。
 
 `bin/imagemcp` 是同一协议下的图像侧 MCP：以 SVG 为底的分层图像文档（图层 + 矢量元素进，SVG / PNG 出）：
 
@@ -167,25 +163,31 @@ op 目录、回执读法与边界见 [`docs/gismcp.md`](docs/gismcp.md)。
 
 格式清单、回执读法与边界见 [`docs/docmcp.md`](docs/docmcp.md)。
 
-`cadmcp` 是 JSON 特征树驱动的 CAD 建模 MCP：大模型生成 JSON 特征树，`build` 建树，
+`gbcadmcp` 是 JSON 特征树驱动的 CAD 建模 MCP：大模型生成 JSON 特征树，`build` 建树，
 `render` 返回 PNG 预览与体积/面积/水密统计，`export` 通过特征树求值写出模型文件（`format=step`
-写出内嵌 `BSH_FT_*` 元数据的可编辑 STEP），`tree_import`/`tree_json` 回读后继续修改，形成建模闭环：
+写出内嵌 `BSH_FT_*` 元数据的可编辑 STEP），`tree_import`/`tree_json` 回读后继续修改，形成建模闭环。
+`export format=dxf` 内置 GB/T 制图模板（GB/T 14689/14691/17450/18229/10609.1：01–16 图层、
+国标线型/线宽/颜色、长仿宋字体样式、A3–A0 图框与 180×56 标题栏），模板见
+`resource/gb_dxf_template.json`，说明见 [`docs/gb_dxf_template.md`](docs/gb_dxf_template.md)。
+`bin/gbcadmcp` 同时是统一 CAD MCP 入口：一个进程共 40 个工具 —— 16 个主工具保持原名，
+STEP 底层内核的 17 个工具加 `step_` 前缀、SDF 内核的 7 个工具加 `sdf_` 前缀（独立服务已退役）：
 
 ```json
-{ "mcpServers": { "cadmcp": { "command": "<repo>/bin/cadmcp" } } }
+{ "mcpServers": { "gbcadmcp": { "command": "bin/gbcadmcp" } } }
 ```
 
-用法、JSON 特征树 schema、实施例与边界见 [`docs/cadmcp.md`](docs/cadmcp.md)。
+用法、JSON 特征树 schema、实施例与边界见 [`docs/gbcadmcp.md`](docs/gbcadmcp.md)。
+`extrude`/`sweep` 支持 `holes`，配合单轮廓旋转可精确表达板/法兰/齿轮/螺母/L 支架等常见规则机械件；
+扩展基准与能力边界见 [`docs/cad_suite.md`](docs/cad_suite.md)。
 
-`stepmcp` 是 STEP 底层内核 MCP：解析任意 `.step` 文件并做 inspect/tessellate/measure/validate/
-render/export，以及网格级 transform/boolean/offset/shell/repair/chamfer/section/截面等运算：
-
-```json
-{ "mcpServers": { "stepmcp": { "command": "<repo>/bin/stepmcp" } } }
-```
-
-底层 STEP 工具手册见 [`docs/stepmcp.md`](docs/stepmcp.md)；内核路线图见
+STEP 底层内核以 `step_*` 工具并入同一个 `bin/gbcadmcp`：解析任意 `.step` 文件并做
+`step_inspect`/`step_tessellate`/`step_measure`/`step_validate`/`step_render`/`step_export`，
+以及网格级 `step_transform`/`step_boolean`/`step_offset`/`step_shell`/`step_repair`/
+`step_chamfer`/`step_section` 等运算。底层 STEP 工具手册见 [`docs/stepmcp.md`](docs/stepmcp.md)；内核路线图见
 [`plans/step_cad_kernel.md`](plans/step_cad_kernel.md)。
+STEP 规则件与 SDF 复杂形可组合为**统一双内核**：同一棵特征树（SDF 为 `typ=9` 节点）、
+统一材质/场景/相机/PBR 渲染，统一导出 STL/OBJ/GLB/STEP/DXF；见
+[`docs/dual_kernel.md`](docs/dual_kernel.md)。
 
 `sfx` 是「自解压可执行文件」工具链：`bin/sfxstub` 是原生外壳，`bin/sfxpack` 把一棵目录
 （内层程序 + 资源）打成 ZIP 追加到外壳后面。运行产物时，外壳解包到临时目录、`chdir`

@@ -1,45 +1,48 @@
-# sdfmcp — 给大模型用的 SDF 几何内核 MCP
+# sdfmcp — SDF 几何内核（gbcadmcp 的 sdf_* 工具）
 
 > 仓库：<https://gitee.com/h3bing/bshubit>
-> 落点：`L6-app/agent/mcp/sdfmcp.bs`（stdio 入口）+ `sdfmcp_lib.bs`（协议与全部工具）
-> 内核：`L4-domain/media/hub_sdf.bs`（节点树、求值、投影/渲染、网格化、导出、历史）
+> 落点：`L6-app/agent/mcp/sdfmcp_lib.bs`（协议与全部工具；共享库，由 `gbcadmcp` 经 `caduni_lib.bs` 统一路由）
+> 内核：`L4-domain/cad/hub_sdf.bs`（节点树、求值、投影/渲染、网格化、导出、历史）
 > 门禁：`tests/cases/sdfmcp.bs` → `tests/expected/sdfmcp.out`（`bash tests/run.sh =sdfmcp`，93 条判线）+ `tests/cases/sdfmcp_fuzz.bs`（畸形操作表 / 协议行）
 > 参考：sculta 的 `eval / inspect / tx / export` 四件套（本仓 `L6-app/agent/mcp/README.md` §四）
 
-一句话：**大模型负责建模决策，sdfmcp 只做几何内核**。模型写一张扁平的 JSON 操作表，
+一句话：**大模型负责建模决策，SDF 内核只做几何求值与反馈**。模型写一张扁平的 JSON 操作表，
 内核把它变成 SDF 树、求值、出图、出网格，并把读数原样交回去；一批操作要么全成、要么全退。
+
+> 合并入口：独立 `sdfmcp` 服务端已退役，不再产出 `bin/sdfmcp`。本库的 7 个工具全部以 `sdf_` 前缀
+> 并入 `bin/gbcadmcp`（`sdf_help`/`sdf_build`/`sdf_inspect`/`sdf_tx`/`sdf_export`/`sdf_render`/
+> `sdf_dxf`），与 gbcadmcp 主工具、`step_*` 工具共用同一个 stdio 进程；共享库 `sdfmcp_lib.bs`
+> 继续由 `gbcadmcp` 复用，库级测试直接调用 `sdfmcp_handle`。
 
 ---
 
 ## 一、怎么跑
 
 ```bash
-# ① 构建交付件（独立产品；make mcp 一次建九个 MCP）
-make sdfmcp            # → bin/sdfmcp
+# ① 构建统一入口（make mcp 一次建八个 MCP）
+make gbcadmcp          # → bin/gbcadmcp（含 sdf_* 工具）
 
 # ② 直接起服务（stdio，一行一条 JSON-RPC）
-bin/sdfmcp
+bin/gbcadmcp
 
 # ③ 用请求文件喂一遍
-bin/sdfmcp < requests.jsonl
+bin/gbcadmcp < requests.jsonl
 
 # ④ 任意 MCP 客户端里挂（命令 + 参数）
-# { "mcpServers": { "sdfmcp": { "command": "<repo>/bin/sdfmcp" } } }
-
-# ⑤ 装到 PATH（PREFIX/DESTDIR 可覆盖）
-make install           # → $(PREFIX)/bin/sdfmcp（连同另外七个 MCP）
+# { "mcpServers": { "gbcadmcp": { "command": "<repo>/bin/gbcadmcp" } } }
 ```
 
-开发期也可以不建二进制，直接用解释器跑同一份源码：
+开发期也可以不建二进制，直接用解释器跑同一份源码（统一入口自 `caduni_lib` 路由）：
 
 ```bash
-bin/bshost L6-app/agent/mcp/sdfmcp.bs --run
+bin/bshost L6-app/agent/mcp/gbcadmcp.bs --run
 ```
 
-`bin/sdfmcp` 用 `--no-arena` 构建：它是**长驻进程**，arena 模式下 `hub_free` 是
+`bin/gbcadmcp` 用 `--no-arena` 构建：它是**长驻进程**，arena 模式下 `hub_free` 是
 no-op，逐行请求的缓冲会永久堆积（实测 3000 条 `tools/list` 从 4.9 MB 涨到 2.48 GB；
-`--no-arena` 下同负载 3.9 MB）。环境变量：`SDFMCP_LOG=1` 把每条请求的方法/工具/耗时
-打到 stderr；`SDFMCP_AUTOSAVE=<path>` 在每次提交后把世界与 id 表写盘。
+`--no-arena` 下同负载 3.9 MB）。运行期开关走 `config/mcp.json`：`log_gbcadmcp=1` 把
+每条请求的方法/工具/耗时打到 stderr；`autosave_gbcadmcp=<path>` 在每次提交后把世界与
+id 表写盘（默认关）。`sdfmcp_lib` 的库级日志/自动落盘读取同一组 `gbcadmcp` 配置键。
 
 协议：MCP `2024-11-05`，提供 tools / resources / prompts，一行一条 JSON-RPC，
 `id` 支持整数与字符串，通知（没有 `id` 键）不回包。`initialize` 的 `instructions` 里带了最短用法。
@@ -207,7 +210,7 @@ ring2{outer, inner}          tri_prism{r, h}
 - `mesh` 字段是**实际写文件用的**网格：`obj`/`stl` 写出器固定 `weld`，要别的模式请用 `ply`/`glb`。
 - `render` 给图，`inspect distance/ray` 给点线读数，`export mass` 给积分读数：三种反馈互补。
 - `render` 的返回是 MCP `image` content；多模态客户端（如 LongCat）可以把这张图作为下一条
-  消息回灌给模型，形成「建 → 看 → 改」的视觉闭环。这一步在客户端，不在 sdfmcp。
+  消息回灌给模型，形成「建 → 看 → 改」的视觉闭环。这一步在客户端，不在 gbcadmcp sdf_* 工具。
 - `render mode=views` 把 **front / top / side / iso** 四个正交视图拼进一张图（2×2；
   `views=[...]` 可换、`views_mode=silhouette|depth|shaded`）。`invert` 缺省按画法走：
   剪影反成白底黑形，`depth/shaded` 保持原色。`shaded` 会为**每个视图单独打一盏来自观察者一侧的灯**
@@ -287,29 +290,32 @@ ring2{outer, inner}          tri_prism{r, h}
 ```bash
 bash tests/run.sh =sdfmcp       # 93 条判线：协议、回退、stale、dry-run、save/load、坏 .ids、全操作表、导出、渲染
 bash tests/run.sh =sdfmcp_fuzz  # 3 个种子 × 60 个畸形操作表 + 13 条畸形协议行：请求必有响应、通知不回包、不崩溃
-bash tests/scan.sh             # 全库静态扫描（新文件也在其中）
-bin/bshost L6-app/agent/mcp/sdfmcp.bs --check
+bash tests/run.sh =caduni       # 统一路由门禁（sdf_* 前缀与资源/提示词委托）
+bash tests/scan.sh              # 全库静态扫描（新文件也在其中）
+bin/bshost L6-app/agent/mcp/sdfmcp_lib.bs --check
 ```
 
-## 九、作为独立产品交付
+## 九、共享库与交付
+
+独立 `bin/sdfmcp` 已退役，`sdfmcp_lib.bs` 作为 `gbcadmcp` 的共享实现保留：
 
 ```bash
-make mcp                     # → bin/sdfmcp
-make install                 # → /usr/local/bin/sdfmcp；可 PREFIX=/opt DESTDIR=/tmp/pkg
-bin/sdfmcp --version         # sdfmcp 0.1.0 (https://gitee.com/h3bing/bshubit)
-bin/sdfmcp --help
+make gbcadmcp                # → bin/gbcadmcp（统一入口，含 sdf_* 工具）
+make install                 # → /usr/local/bin/gbcadmcp；可 PREFIX=/opt DESTDIR=/tmp/pkg
+bin/gbcadmcp --version       # gbcadmcp 0.1.0 (https://gitee.com/h3bing/bshubit)
+bin/gbcadmcp --help
 ```
 
-命令行只有 `--version` / `--help`；运行期开关走环境变量：
+运行期配置（`config/mcp.json`）：
 
-| 变量 | 作用 |
+| 键 | 作用 |
 |---|---|
-| `SDFMCP_LOG=1` | 每个请求往 **stderr** 打一行 `method/tool/毫秒`（stdout 只留协议） |
-| `SDFMCP_AUTOSAVE=<path>` | 每次提交后把世界与 id 旁挂表写盘（默认关） |
+| `log_gbcadmcp` | 非空/1 时每个请求往 **stderr** 打一行 `method/tool/毫秒`（stdout 只留协议） |
+| `autosave_gbcadmcp` | 每次提交后把世界与 id 旁挂表写盘（默认关） |
 
 协议能力：**tools / resources / prompts**。
 
-- resources：`sdfmcp://help`、`sdfmcp://scene/summary`、`sdfmcp://scene/tree`（`resources/list` + `resources/read`）。
+- resources：`gbcadmcp://manual`、`gbcadmcp://tools`、`gbcadmcp://examples`（兼容 `gbcadmcp://help` 旧别名；统一入口 `gbcadmcp` 委派到主服务的资源列表）。
 - prompts：`model_part{idea}`（`prompts/list` + `prompts/get`）。
 - 请求带 `params._meta.progressToken` 时，`build` 每 16 条操作、`export`/`render` 的关键阶段会发
   `notifications/progress`。
@@ -317,12 +323,12 @@ bin/sdfmcp --help
 **边界**：渲染与网格化是同步内核调用，单线程下收不到取消通知，`notifications/cancelled`
 中断不了已经在跑的长任务；只能在两次调用之间取消。要真正可取消，需要线程或非阻塞传输层。
 
-**`make mcp` / `make sdfmcp` 已用 `--no-arena`（真堆）构建交付件**：长驻进程必须让
+**`make gbcadmcp` 已用 `--no-arena`（真堆）构建交付件**：长驻进程必须让
 每个请求的分配真正归还，而不是留在 arena 里。实测 3000 条 `tools/list`：arena 构建
 2.48 GB，`--no-arena` 构建 3.9 MB。开发期手动重造同一条命令：
 
 ```bash
-bin/bshost L6-app/agent/mcp/sdfmcp.bs --no-arena -o bin/sdfmcp
+bin/bshost L6-app/agent/mcp/gbcadmcp.bs --no-arena -o bin/gbcadmcp
 ```
 
 实测 `--no-arena` 下 93 条判线与 180 个坏输入同样通过。

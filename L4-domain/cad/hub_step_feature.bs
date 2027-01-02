@@ -20,12 +20,18 @@ import "L4-domain/media/hub_mesh.bs"
 import "L4-domain/cad/hub_step_mesh.bs"
 import "L4-domain/cad/hub_step_boolean.bs"
 import "L4-domain/cad/hub_step_view.bs"
+import "L4-domain/cad/hub_sdf.bs"
 import "L4-domain/system/hub_file.bs"
 import "L4-domain/cad/hub_step21.bs"
 import "L2-structure/hub_ir.bs"
 
 const HUB_FT_NODE_SIZE = 208
-const HUB_FT_SIZE = 32
+const HUB_FT_SIZE = 48
+# 统一内核标记：节点 p15（偏移 144）。0=自动、1=STEP、2=SDF。
+const HUB_FT_KERNEL_AUTO = 0
+const HUB_FT_KERNEL_STEP = 1
+const HUB_FT_KERNEL_SDF = 2
+const HUB_FT_KERNEL = 144
 # 节点尾部材质槽（184..207）：0xRRGGBB 基础色 + PBR 金属度/粗糙度/自发光。
 const HUB_FT_MAT_COLOR = 184
 const HUB_FT_MAT_METAL = 188
@@ -36,8 +42,8 @@ const HUB_FT_MAT_HAVE = 200
 const HUB_FT_DEF_COLOR: U32 = 0xC8CDD4 as U32
 const HUB_FT_DEF_METAL: F32 = 0.15 as F32
 const HUB_FT_DEF_ROUGH: F32 = 0.38 as F32
-# 导入/导出单文件上限，与 stepmcp 的 STEPMCP_MAX_FILE 同口径：防止恶意/巨型文件按
-# I64 尺寸截断成 I32 负长度或把 cadmcp 长驻进程内存打爆。
+# 导入/导出单文件上限，与 stepmcp_lib 的 STEPMCP_MAX_FILE 同口径：防止恶意/巨型文件按
+# I64 尺寸截断成 I32 负长度或把 gbcadmcp 长驻进程内存打爆。
 const HUB_FT_MAX_FILE: I64 = 268435456 as I64
 
 view HubFtNode:
@@ -82,6 +88,10 @@ view HubFt:
     pts: Ptr @ 16
     n_pts: I32 @ 24
     cap_pts: I32 @ 28
+    # 统一构造树里的 SDF 子树：一个特征树最多挂一个 SDF world；
+    # typ=9 的节点通过 prev/i0 把 SDF 网格并回规则实体。
+    sdf: Ptr @ 32
+    sdf_res: I32 @ 40
 
 fn hub_ft_new() -> Ptr:
     let ft: Ptr = ptr_calloc(1 as U64, HUB_FT_SIZE as U64)
@@ -101,6 +111,8 @@ fn hub_ft_new() -> Ptr:
     tv.cap_nodes = 16
     tv.pts = pts
     tv.cap_pts = 1024
+    tv.sdf = 0 as Ptr
+    tv.sdf_res = 32
     *(ft as *HubFt) = tv
     return ft
 
@@ -116,6 +128,8 @@ fn hub_ft_free(ft: Ptr) -> Void:
         when nm != 0 as Ptr:
             ptr_free(nm)
         i = i + 1
+    when tv.sdf != 0 as Ptr:
+        sdf_world_free(tv.sdf)
     when tv.nodes != 0 as Ptr:
         ptr_free(tv.nodes)
     when tv.pts != 0 as Ptr:
@@ -385,6 +399,168 @@ fn hub_ft_set_boolean(ft: Ptr, idx: I32, op: I32, a: I32, b: I32) -> I32:
     *(ft as *HubFt) = tv
     return 0
 
+# ----------------------------------------------------------------
+# 统一构造树：SDF 子树
+# 一个特征树可挂一个 SDF world；typ=9 节点 = 「把 SDF 网格并回当前实体」。
+# op：0=union、1=difference（prev − SDF）、2=intersection。
+# 节点参数：i0(+152)=网格化分辨率，i2(+160)=op，p15(+144)=内核标记（SDF）。
+# ----------------------------------------------------------------
+
+fn hub_ft_sdf_world(ft: Ptr) -> Ptr:
+    when ft == 0 as Ptr:
+        return 0 as Ptr
+    let tv: HubFt = *(ft as *HubFt)
+    when tv.sdf == 0 as Ptr:
+        tv.sdf = sdf_world_new(16 as I32)
+        when tv.sdf == 0 as Ptr:
+            return 0 as Ptr
+        *(ft as *HubFt) = tv
+    return tv.sdf
+
+fn hub_ft_set_sdf_res(ft: Ptr, res: I32) -> I32:
+    when ft == 0 as Ptr:
+        return -1
+    let r: I32 = res
+    when r < 8:
+        r = 8
+    when r > 192:
+        r = 192
+    let tv: HubFt = *(ft as *HubFt)
+    tv.sdf_res = r
+    # 同步已存在的 typ=9 节点，保证「场景 res」是全局口径，而不是只影响以后新建节点。
+    let i: I32 = 0
+    loop:
+        when i >= tv.n_nodes:
+            break
+        let off: I32 = i * HUB_FT_NODE_SIZE
+        when ptr_read_i32(ptr_add(tv.nodes, off + 4)) == 9:
+            ptr_write_i32(ptr_add(tv.nodes, off + 152), r)
+            *(ptr_add(tv.nodes, off + 24) as *F64) = r as F64
+        i = i + 1
+    *(ft as *HubFt) = tv
+    return 0
+
+fn hub_ft_add_sdf(ft: Ptr, body: I32, op: I32, res: I32) -> I32:
+    when ft == 0 as Ptr || op < 0 || op > 2:
+        return -1
+    when hub_ft_sdf_world(ft) == 0 as Ptr:
+        return -1
+    let tv: HubFt = *(ft as *HubFt)
+    when body < 0 || body >= tv.n_nodes:
+        return -1
+    let body_off: I32 = body * HUB_FT_NODE_SIZE
+    let prev: I32 = ptr_read_i32(ptr_add(tv.nodes, body_off + 156))
+    let idx: I32 = hub_ft_add_node(ft, 3 as I32, 9 as I32, body, prev, "SDF" as Ptr)
+    when idx < 0:
+        return -1
+    tv = *(ft as *HubFt)
+    let off: I32 = idx * HUB_FT_NODE_SIZE
+    let r: I32 = res
+    when r <= 0:
+        r = tv.sdf_res
+    when r < 8:
+        r = 8
+    when r > 192:
+        r = 192
+    tv.sdf_res = r
+    # 调用方可能只 add_* 图元而忘记 set_root：默认取世界最后一个节点，避免静默空操作。
+    let root9: I32 = sdf_world_root(tv.sdf)
+    when root9 < 0:
+        root9 = sdf_scene_root(sdf_world_nodes(tv.sdf))
+        when root9 >= 0:
+            sdf_world_set_root(tv.sdf, root9)
+    ptr_write_i32(ptr_add(tv.nodes, off + 152), r)
+    ptr_write_i32(ptr_add(tv.nodes, off + 156), root9)
+    *(ptr_add(tv.nodes, off + 24) as *F64) = r as F64
+    ptr_write_i32(ptr_add(tv.nodes, off + 160), op)
+    ptr_write_i32(ptr_add(tv.nodes, off + HUB_FT_KERNEL), HUB_FT_KERNEL_SDF)
+    ptr_write_i32(ptr_add(tv.nodes, body_off + 156), idx)
+    *(ft as *HubFt) = tv
+    return idx
+
+fn hub_ft_set_sdf(ft: Ptr, idx: I32, op: I32, res: I32) -> I32:
+    when ft == 0 as Ptr || op < 0 || op > 2:
+        return -1
+    let tv: HubFt = *(ft as *HubFt)
+    when idx < 0 || idx >= tv.n_nodes:
+        return -1
+    let off: I32 = idx * HUB_FT_NODE_SIZE
+    when ptr_read_i32(ptr_add(tv.nodes, off + 4)) != 9:
+        return -2
+    let r: I32 = res
+    when r < 8:
+        r = 8
+    when r > 192:
+        r = 192
+    tv.sdf_res = r
+    ptr_write_i32(ptr_add(tv.nodes, off + 152), r)
+    *(ptr_add(tv.nodes, off + 24) as *F64) = r as F64
+    ptr_write_i32(ptr_add(tv.nodes, off + 160), op)
+    *(ft as *HubFt) = tv
+    return 0
+
+fn hub_ft_has_sdf(ft: Ptr) -> Bool:
+    when ft == 0 as Ptr:
+        return false
+    let tv: HubFt = *(ft as *HubFt)
+    when tv.sdf != 0 as Ptr && sdf_world_root(tv.sdf) >= 0:
+        return true
+    let i: I32 = 0
+    loop:
+        when i >= tv.n_nodes:
+            break
+        when ptr_read_i32(ptr_add(tv.nodes, i * HUB_FT_NODE_SIZE + 4)) == 9:
+            return true
+        i = i + 1
+    return false
+
+# 统一内核标记：0=自动、1=STEP、2=SDF；查询时沿 parent 继承。
+fn hub_ft_set_kernel(ft: Ptr, idx: I32, kernel: I32) -> I32:
+    when ft == 0 as Ptr || kernel < 0 || kernel > 2:
+        return -1
+    let tv: HubFt = *(ft as *HubFt)
+    when idx < 0 || idx >= tv.n_nodes:
+        return -1
+    ptr_write_i32(ptr_add(tv.nodes, idx * HUB_FT_NODE_SIZE + HUB_FT_KERNEL), kernel)
+    *(ft as *HubFt) = tv
+    return 0
+
+fn hub_ft_kernel(ft: Ptr, idx: I32) -> I32:
+    when ft == 0 as Ptr:
+        return HUB_FT_KERNEL_AUTO
+    let tv: HubFt = *(ft as *HubFt)
+    when idx < 0 || idx >= tv.n_nodes:
+        return HUB_FT_KERNEL_AUTO
+    let cur: I32 = idx
+    loop:
+        let k: I32 = ptr_read_i32(ptr_add(tv.nodes, cur * HUB_FT_NODE_SIZE + HUB_FT_KERNEL))
+        when k != HUB_FT_KERNEL_AUTO:
+            return k
+        cur = ptr_read_i32(ptr_add(tv.nodes, cur * HUB_FT_NODE_SIZE + 8))
+        when cur < 0 || cur >= tv.n_nodes:
+            break
+    return HUB_FT_KERNEL_AUTO
+
+# SDF 网格化：优先 dual（三角少），非流形/开边回退 weld。
+fn hub_ft_sdf_mesh(ft: Ptr, res: I32) -> Ptr:
+    let tv: HubFt = *(ft as *HubFt)
+    when tv.sdf == 0 as Ptr || sdf_world_root(tv.sdf) < 0:
+        return 0 as Ptr
+    let m: Ptr = sdf_to_mesh_dual(tv.sdf, res)
+    when m == 0 as Ptr:
+        return sdf_to_mesh_weld(tv.sdf, res)
+    let ck: Ptr = ptr_calloc(1 as U64, 36 as U64)
+    when ck == 0 as Ptr:
+        return m
+    hub_step_mesh_check(m, ck)
+    let b: I32 = ptr_read_i32(ptr_add(ck, 12))
+    let nm: I32 = ptr_read_i32(ptr_add(ck, 16))
+    ptr_free(ck)
+    when b > 0 || nm > 0:
+        hub_mesh_free(m)
+        return sdf_to_mesh_weld(tv.sdf, res)
+    return m
+
 fn hub_ft_set_extrude(ft: Ptr, idx: I32, dx: F64, dy: F64, dz: F64) -> I32:
     when ft == 0 as Ptr:
         return -1
@@ -554,14 +730,35 @@ fn hub_ft_revolve_profile_ok(ft: Ptr, idx: I32, axis: I32) -> I32:
     let maxa: F64 = 0.0 as F64
     let maxb: F64 = 0.0 as F64
     let maxc: F64 = 0.0 as F64
+    let mnx: F64 = 100000000000000000000.0 as F64
+    let mny: F64 = mnx
+    let mnz: F64 = mnx
+    let mxx: F64 = 0.0 as F64 - mnx
+    let mxy: F64 = mxx
+    let mxz: F64 = mxx
     let i: I32 = 0
     loop:
         when i >= cnt:
             break
         let p: Ptr = ptr_add(tv.pts, (st + i) * 24)
-        let x: F64 = *(p as *F64)
-        let y: F64 = *(ptr_add(p, 8) as *F64)
-        let z: F64 = *(ptr_add(p, 16) as *F64)
+        let sx: F64 = *(p as *F64)
+        let sy: F64 = *(ptr_add(p, 8) as *F64)
+        let sz: F64 = *(ptr_add(p, 16) as *F64)
+        when sx < mnx:
+            mnx = sx
+        when sx > mxx:
+            mxx = sx
+        when sy < mny:
+            mny = sy
+        when sy > mxy:
+            mxy = sy
+        when sz < mnz:
+            mnz = sz
+        when sz > mxz:
+            mxz = sz
+        let x: F64 = sx
+        let y: F64 = sy
+        let z: F64 = sz
         when x < 0.0 as F64:
             x = 0.0 as F64 - x
         when y < 0.0 as F64:
@@ -583,6 +780,19 @@ fn hub_ft_revolve_profile_ok(ft: Ptr, idx: I32, axis: I32) -> I32:
     when scale < 0.000000001 as F64:
         return 0
     let tol: F64 = scale * 0.000001 as F64
+    # 整周旋转且轮廓沿轴方向无跨度（轮廓垂直于轴、贴在一个轴坐标上）：
+    # 扫掠体是零体积的扁平圆环/圆盘，会产生共面重叠面，直接拒绝。
+    let ang: F64 = *(ptr_add(tv.nodes, off + 24) as *F64)
+    when ang > 6.283185307179586 as F64 - 0.000001 as F64:
+        let axial: F64 = 0.0 as F64
+        when axis == 0:
+            axial = mxx - mnx
+        else when axis == 1:
+            axial = mxy - mny
+        else:
+            axial = mxz - mnz
+        when axial <= tol:
+            return 0
     # 判断轮廓是否位于过轴的坐标平面，并选取带符号径向分量
     let use_comp: I32 = 0 - 1 as I32
     when axis == 2:
@@ -624,6 +834,48 @@ fn hub_ft_revolve_profile_ok(ft: Ptr, idx: I32, axis: I32) -> I32:
     when pos != 0 && neg != 0:
         return 0
     return 1
+
+# 折线扫掠实体：>2 个路径点时逐段建棱柱并用布尔并集连接。
+# 面扫掠式 miter 在折弯处会把内角斜切、外角过伸（体积=两段棱柱之和而非并集），
+# 对实体是错误口径；逐段棱柱求并是通用且几何正确的做法。
+fn hub_ft_sweep_solid(profile: Ptr, path: Ptr, pc: I32) -> Ptr:
+    when profile == 0 as Ptr || path == 0 as Ptr || pc < 2:
+        return 0 as Ptr
+    when pc == 2:
+        return hub_step_mesh_sweep(profile, path, 2 as I32)
+    let seg: Ptr = ptr_calloc(2 as U64, 24 as U64)
+    when seg == 0 as Ptr:
+        return 0 as Ptr
+    let acc: Ptr = 0 as Ptr
+    let i: I32 = 0
+    loop:
+        when i >= pc - 1:
+            break
+        *(seg as *F64) = *(ptr_add(path, i * 24) as *F64)
+        *(ptr_add(seg, 8) as *F64) = *(ptr_add(path, i * 24 + 8) as *F64)
+        *(ptr_add(seg, 16) as *F64) = *(ptr_add(path, i * 24 + 16) as *F64)
+        *(ptr_add(seg, 24) as *F64) = *(ptr_add(path, (i + 1) * 24) as *F64)
+        *(ptr_add(seg, 32) as *F64) = *(ptr_add(path, (i + 1) * 24 + 8) as *F64)
+        *(ptr_add(seg, 40) as *F64) = *(ptr_add(path, (i + 1) * 24 + 16) as *F64)
+        let pm: Ptr = hub_step_mesh_sweep(profile, seg, 2 as I32)
+        when pm == 0 as Ptr:
+            when acc != 0 as Ptr:
+                hub_mesh_free(acc)
+            ptr_free(seg)
+            return 0 as Ptr
+        when acc == 0 as Ptr:
+            acc = pm
+        else:
+            let u: Ptr = hub_step_boolean(acc, pm, 0 as I32)
+            hub_mesh_free(acc)
+            hub_mesh_free(pm)
+            when u == 0 as Ptr:
+                ptr_free(seg)
+                return 0 as Ptr
+            acc = u
+        i = i + 1
+    ptr_free(seg)
+    return acc
 
 fn hub_ft_eval_feature(ft: Ptr, idx: I32) -> Ptr:
     return hub_ft_eval_feature_d(ft, idx, 0)
@@ -680,9 +932,37 @@ fn hub_ft_eval_feature_d(ft: Ptr, idx: I32, depth: I32) -> Ptr:
         when qcount < 1 || qstart < 0 || qstart + qcount > tv.n_pts:
             hub_mesh_free(pm3)
             return 0 as Ptr
-        let sp: Ptr = hub_step_mesh_sweep(pm3, ptr_add(tv.pts, qstart * 24), qcount)
+        let sp: Ptr = hub_ft_sweep_solid(pm3, ptr_add(tv.pts, qstart * 24), qcount)
         hub_mesh_free(pm3)
         return sp
+    when typ == 9:
+        # 统一构造树里的 SDF 子节点：SDF 网格与当前实体做布尔。
+        let r9: I32 = ptr_read_i32(ptr_add(tv.nodes, off + 152))
+        when r9 < 8:
+            r9 = tv.sdf_res
+        # 每个 typ=9 节点记住创建时的 SDF root，因此同一棵树可以有多个独立 SDF 特征。
+        let wr9: I32 = ptr_read_i32(ptr_add(tv.nodes, off + 156))
+        let saved9: I32 = 0 - 1
+        when tv.sdf != 0 as Ptr && wr9 >= 0:
+            saved9 = sdf_world_root(tv.sdf)
+            sdf_world_set_root(tv.sdf, wr9)
+        let sm9: Ptr = hub_ft_sdf_mesh(ft, r9)
+        when saved9 >= 0:
+            sdf_world_set_root(tv.sdf, saved9)
+        when prev < 0:
+            return sm9
+        let base9: Ptr = hub_ft_eval_feature_d(ft, prev, depth + 1)
+        when base9 == 0 as Ptr:
+            when sm9 != 0 as Ptr:
+                hub_mesh_free(sm9)
+            return 0 as Ptr
+        when sm9 == 0 as Ptr:
+            return base9
+        let op9: I32 = ptr_read_i32(ptr_add(tv.nodes, off + 160))
+        let r9m: Ptr = hub_step_boolean(base9, sm9, op9)
+        hub_mesh_free(base9)
+        hub_mesh_free(sm9)
+        return r9m
     when prev >= 0:
         let base: Ptr = hub_ft_eval_feature_d(ft, prev, depth + 1)
         when base == 0 as Ptr:

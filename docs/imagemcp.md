@@ -4,7 +4,7 @@
 > 落点：`L6-app/agent/mcp/imagemcp.bs`（stdio 入口）+ `imagemcp_lib.bs`（协议与全部工具）
 > 内核：`L4-domain/gui/hub_imagedoc.bs`（分层文档、元素、符号表、SVG 输出、光栅化、历史、存取）
 > 门禁：`tests/cases/imagemcp.bs` → `tests/expected/imagemcp.out`（`bash tests/run.sh =imagemcp`，87 条判线）
-> 兄弟件：`docs/sdfmcp.md`（同一套 eval / inspect / tx / export 交互，几何侧）
+> 兄弟件：`docs/sdfmcp.md`（同一套 eval / inspect / tx / export 交互，SDF 几何内核，已并入 `gbcadmcp` 的 `sdf_*` 工具）
 
 一句话：**大模型负责构图决策，imagemcp 只做图像内核**。模型写一张扁平的 JSON
 操作表，内核把它变成图层栈上的矢量元素、文本与位图，出 SVG、出 PNG、把读数原样
@@ -270,7 +270,7 @@ bin/bshost L6-app/agent/mcp/imagemcp.bs --check
 ## 十、作为独立 MCP 交付
 
 ```bash
-make imagemcp                # → bin/imagemcp（make mcp 连 sdfmcp 一起造）
+make imagemcp                # → bin/imagemcp（make mcp 造齐八个 MCP 交付件）
 make install                 # → /usr/local/bin/imagemcp；可 PREFIX=/opt DESTDIR=/tmp/pkg
 bin/imagemcp --version       # imagemcp 0.1.0 (https://gitee.com/h3bing/bshubit)
 bin/imagemcp --help

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""bshubit MCP 十服务冒烟：直接打 bin/<server>.exe（--no-arena 交付件）。
+"""bshubit MCP 八服务冒烟：直接打 bin/<server>（--no-arena 交付件）。
 
 为什么要有这个脚本：仓库的 tests/cases/<server>.bs 是在**宿主进程内**跑
 （`bshost --run`，arena 分配器，`_bsa_free` 是空操作），所以
@@ -8,10 +8,16 @@
 交付件是 `--no-arena`（真实 malloc/free），一崩就是 `0xC0000374`（堆损坏）。
 2027-01-01 的 videomcp 字体格子（8 字节装 HubTtf）就是这么漏过去的。
 
+跨平台/路径规则（与 config/paths.conf 一致）：
+  - 不使用环境变量；
+  - 不硬编码绝对路径；项目根由本文件位置向上找 config/paths.conf；
+  - 二进制后缀按 os.name 判定（Windows 用 .exe，其它平台不加）；
+  - 服务清单与素材路径来自 config/mcp_smoke.json（项目内相对路径）。
+
 用法：
-    python3 tests/tools/mcp_smoke.py                # 十个服务全跑
-    python3 tests/tools/mcp_smoke.py cadmcp docmcp  # 只跑指定服务
-    MCP_SUFFIX=.new python3 tests/tools/mcp_smoke.py  # 先验还没替换的二进制
+    python3 tests/tools/mcp_smoke.py                # 配置里的服务全跑
+    python3 tests/tools/mcp_smoke.py gbcadmcp docmcp  # 只跑指定服务
+    python3 tests/tools/mcp_smoke.py --config config/mcp_smoke.json
 
 判据（每个服务）：initialize 合法且 serverInfo.name 与目录名一致；instructions
 非空；tools/list 合法且每个工具都有 description 与 inputSchema；help 可调用；
@@ -24,33 +30,61 @@ import subprocess
 import sys
 import time
 
-ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-SUFFIX = os.environ.get("MCP_SUFFIX", "")
-ASSET = ROOT + "/tests/data/png/adam7_16x16.png"
 
-# 每个服务一条「代表性调用」：真的走一遍主流程，而不是只问 help
-PROBES = {
-    "sdfmcp": ("build", {"ops": [{"op": "sphere", "r": 8, "id": "s"},
-                                 {"op": "model", "root": "s", "name": "ball"}]}),
-    "imagemcp": ("build", {"ops": [{"op": "canvas", "w": 64, "h": 64},
-                                   {"op": "layer_add", "name": "l"},
-                                   {"op": "rect", "layer": "l", "x": 8, "y": 8,
-                                    "w": 48, "h": 48, "fill": "#33aaff"}]}),
-    "audiomcp": ("build", {"ops": [{"op": "tone", "id": "t1", "freq": 440, "dur": 0.2}]}),
-    "videomcp": ("assets", {"action": "probe", "path": ASSET}),
-    "guimcp": ("validate", {"frame": {"page": "smoke.main", "rev": 1,
-                                      "tree": {"t": "pages", "i": "root",
-                                               "k": [{"t": "label", "i": "t1", "v": "hi"}]}}}),
-    "gismcp": ("calc", {"ops": [{"op": "point", "id": "a", "lon": 116.397, "lat": 39.909},
-                                {"op": "point", "id": "b", "lon": 121.473, "lat": 31.230},
-                                {"op": "distance", "a": "a", "b": "b"}]}),
-    "binmcp": ("info", {"path": ROOT + "/bin/bshost.exe"}),
-    "docmcp": ("formats", {}),
-    "cadmcp": ("build", {"tree": {"name": "S", "parts": [{"name": "p", "body": {"name": "b",
-                 "features": [{"type": "extrude", "profile": {"type": "circle", "r": 5},
-                               "dz": 4}]}}]}}),
-    "stepmcp": ("inspect", {"path": ROOT + "/tests/data/step/cube_ap203.step"}),
-}
+def project_root():
+    """从本文件向上找 config/paths.conf，避免任何绝对路径/环境变量。"""
+    d = os.path.dirname(os.path.abspath(__file__))
+    while True:
+        if os.path.isfile(os.path.join(d, "config", "paths.conf")):
+            return d
+        parent = os.path.dirname(d)
+        if parent == d:
+            raise SystemExit("!! 找不到 config/paths.conf（从 %s 向上）" % d)
+        d = parent
+
+
+ROOT = project_root()
+EXE = ".exe" if os.name == "nt" else ""
+
+
+def load_config(path):
+    with open(path, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def asset(rel):
+    """配置里的项目相对路径 → 绝对路径（只用于本机进程参数）。"""
+    return os.path.join(ROOT, rel.replace("/", os.sep))
+
+
+def exe_path(cfg, name):
+    return os.path.join(ROOT, cfg.get("binary_dir", "bin"), name + EXE)
+
+
+# 每个服务一条「代表性调用」：真的走一遍主流程，而不是只问 help。
+# 依赖素材的调用在 main() 里用配置路径填充。
+def build_probes(cfg):
+    png = asset(cfg["assets"]["png"])
+    bshost = asset(cfg["assets"]["bshost"]) + EXE
+    return {
+        "imagemcp": ("build", {"ops": [{"op": "canvas", "w": 64, "h": 64},
+                                       {"op": "layer_add", "name": "l"},
+                                       {"op": "rect", "layer": "l", "x": 8, "y": 8,
+                                        "w": 48, "h": 48, "fill": "#33aaff"}]}),
+        "audiomcp": ("build", {"ops": [{"op": "tone", "id": "t1", "freq": 440, "dur": 0.2}]}),
+        "videomcp": ("assets", {"action": "probe", "path": png}),
+        "guimcp": ("validate", {"frame": {"page": "smoke.main", "rev": 1,
+                                          "tree": {"t": "pages", "i": "root",
+                                                   "k": [{"t": "label", "i": "t1", "v": "hi"}]}}}),
+        "gismcp": ("calc", {"ops": [{"op": "point", "id": "a", "lon": 116.397, "lat": 39.909},
+                                    {"op": "point", "id": "b", "lon": 121.473, "lat": 31.230},
+                                    {"op": "distance", "a": "a", "b": "b"}]}),
+        "binmcp": ("info", {"path": bshost}),
+        "docmcp": ("formats", {}),
+        "gbcadmcp": ("build", {"tree": {"name": "S", "parts": [{"name": "p", "body": {"name": "b",
+                     "features": [{"type": "extrude", "profile": {"type": "circle", "r": 5},
+                                   "dz": 4}]}}]}}),
+    }
 
 
 class Client(object):
@@ -92,10 +126,10 @@ class Client(object):
             pass
 
 
-def check(name, results):
-    exe = os.path.join(ROOT, "bin", name + SUFFIX + ".exe")
+def check(name, probes, results):
+    exe = exe_path(CFG, name)
     if not os.path.exists(exe):
-        results.append((name, "MISSING", "bin/%s%s.exe not found" % (name, SUFFIX)))
+        results.append((name, "MISSING", "%s not found" % exe))
         return
     c = Client(exe)
     try:
@@ -185,7 +219,7 @@ def check(name, results):
             if "smoke" not in text:
                 problems.append("prompts/get 未带上 task 参数")
 
-        tool, args = PROBES.get(name, ("help", {}))
+        tool, args = probes.get(name, ("help", {}))
         st, txt = c.call(tool, args)
         if st != "OK":
             problems.append("%s failed: %s" % (tool, txt[:120]))
@@ -210,11 +244,28 @@ def check(name, results):
 
 
 def main():
-    want = sys.argv[1:]
-    names = want or list(PROBES.keys())
+    global CFG
+    args = sys.argv[1:]
+    cfg_path = os.path.join(ROOT, "config", "mcp_smoke.json")
+    if "--config" in args:
+        i = args.index("--config")
+        if i + 1 >= len(args):
+            print("!! --config 需要一个路径")
+            return 2
+        cfg_path = args[i + 1]
+        if not os.path.isabs(cfg_path):
+            cfg_path = os.path.join(ROOT, cfg_path)
+        del args[i:i + 2]
+    CFG = load_config(cfg_path)
+    probes = build_probes(CFG)
+    want = args
+    names = want or list(CFG.get("servers", []))
+    if not names:
+        print("!! config/mcp_smoke.json 没有 servers")
+        return 2
     results = []
     for n in names:
-        check(n, results)
+        check(n, probes, results)
         sys.stdout.write(".")
         sys.stdout.flush()
     print()

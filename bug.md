@@ -38306,9 +38306,9 @@ modal 由智能页出）；`--window --selfplay` 从 37 项扩到 **42** 项；
   不能靠函数头注释推断（dxf.bs 头注只说「渲染 800×600 SVG」，
   说不出词汇表与属性面）。
 
-## §435 cadmcp/stepmcp shell 口径缺陷：顶点法线偏移致壁厚不均（体积 -25%），改面等距标准薄壁
+## §435 gbcadmcp/stepmcp shell 口径缺陷：顶点法线偏移致壁厚不均（体积 -25%），改面等距标准薄壁
 
-- 现象（2027-01-01 cadmcp 深度测试）：20×10×5 盒 `shell` t=1 时 `cadmcp evaluate`
+- 现象（2027-01-01 gbcadmcp 深度测试）：20×10×5 盒 `shell` t=1 时 `gbcadmcp evaluate`
   `volume_approx=424.43`（标准面等距薄壁应为 568 = 1000−18×8×3），`watertight=true` 但壁厚不均；
   `stepmcp shell` 对 cube_ap203.step（10×20×5）同 424。渲染外壳看不见内腔。
 - 根因：`L4-domain/cad/hub_step_mesh.bs` 的 `hub_step_mesh_shell` 用
@@ -38318,14 +38318,285 @@ modal 由智能页出）；`--window --selfplay` 从 37 项扩到 **42** 项；
   外壳 = 输入 12 三角原样；内壳 = 8 个内缩角点（`x0+t`…`x1−t` 等 8 点，共点）+ 6 个裁剪内缩面
   （每个外表三角映射到内缩角点，绕序反转 → 法线朝内腔），焊接后 `watertight=true`、`components=2`、
   volume = 1000−432 = 568（`surface_area` 1144）；非盒网格保留顶点法线偏移回退。
-- 门禁更新（两处金标 424→568）：`tests/cases/cadmcp.bs:148`、`tests/cases/stepmcp.bs:236`；
+- 门禁更新（两处金标 424→568）：`tests/cases/gbcadmcp.bs:148`、`tests/cases/stepmcp.bs:236`；
   `tests/cases/step_deep.bs`（10×10×6 盒 t=1 → 344，原断言 200<vol<600 仍成立）、
   `tests/cases/step_feature.bs`（300<vol<700 仍成立）无需改。
 - 验证：`python .temp/cad_deep_test.py` shell_box vol_dev=0% / area_dev=0% / watertight=true；
-  `bash tests/cad_gate.sh` 8/8 PASS（step21/step_mesh/step_view/cadmcp/step_brep/step_corpus/step_feature/stepmcp）；
+  `bash tests/cad_gate.sh` 8/8 PASS（step21/step_mesh/step_view/gbcadmcp/step_brep/step_corpus/step_feature/stepmcp）；
   `step_deep.bs` `deep.shell ok=1`（同件 `deep.pairwise_boolean ok=0` 的 6 对失败为既有曲面布尔稳健性问题，
   失败对 (0,5)(1,2)(2,5)(4,5) 不涉及 shell 网格，与本次改动无关）。
 - 教训：`watertight=true` 不等于口径正确——旧 shell 双壳闭合水密，但角部壁厚只有 0.58t；
   体积/面积读数必须与独立数学公式对拍（只信 watertight 会漏掉这类「封闭但形状错」的缺陷）。
+
+## §436 CAD 实体四处口径缺陷：布尔 T 接容差过大 / 非盒 shell 顶点法线偏移 / 折线 sweep 面斜接 / watertight 漏翻向
+
+- 现象（2027-01-01 合并 gitee §435 后逐特征多视角目检 + 独立网格诊断）：
+  - `box(12×10×8) ∪ fillet_box` 与 `sweep∩fillet` 经 BSP 布尔后出现 **10 条非流形边**，
+    同一长条三角面重复 258 次、515 个零面积面（1522 三角只有 249 唯一顶点）；
+  - 圆柱 `shell t=1.5` 有 **34 对自交**，外壁出现竖缝、顶缘缺口，体积 2023.8（均匀壁厚应为 2415.5）；
+  - 90° 折弯 `sweep` 网格虽水密，但内角被斜切、外角过伸，体积 288（正确并集应为 272）；
+  - 两张曲面布尔（`cyl_cyl_union`）在相贯线处有 **1 条悬垂边 + 2 条非流形边**；
+  - `watertight=true` 的网格仍可能有翻转边（检查器只统计未纳入判定）。
+- 根源（四条独立口径，均在 `L4-domain/cad/`）：
+  1. `hub_step_boolean.bs` 的 T 接修复 `bp_find_on_edge` 用**固定 eps=5e-4**，远大于焊接容差 1e-5；
+     只是“靠近”长边的顶点被递归插入，长边切成上百条薄片/退化三角，并制造非流形边。
+  2. `hub_step_mesh_offset` 用**顶点面积加权法线偏移**：盒角只内缩 t/√3、圆柱顶缘方向错误，
+     非盒 shell 内壳与外壳在顶缘自交（§435 只修了盒快路径，非盒回退仍有病）。
+  3. `hub_step_mesh_sweep` 对折线用**面扫掠式 miter**（角平分线环 + 1/cos 拉伸）；
+     对实体而言它给的是两段棱柱“之和”，内角被斜切、外角过伸，不是并集。
+  4. `hub_step_mesh_check` 的 `watertight` 只看 boundary/nonmanifold，
+     不把 `flipped`（有向边同向重复=翻向面）纳入；`step_deep` 的 pairwise 还把**空交集/空差集**
+     当成失败（不相交的交集为空、被包含体的差集为空都是正确语义）。
+- 修法：
+  - T 接容差改为 `diag×1e-7` 夹在 `[1e-9, 1e-5]`（上界=焊接容差），并作为参数下传；
+  - `hub_step_mesh_offset` 重写为**通用面等距 miter**：每顶点聚集相邻三角面单位法向 n_i，
+    解最小二乘 `n_i·δ=dist`（3×3 对称正规方程 + 正则化 Cramer）；盒角得 (t,t,t)、
+    圆柱侧得 t/cos(θ/2)、圆柱顶缘得径向+轴向斜接；非盒 shell 改用它；
+  - 折线 sweep 在 feature 层改为**逐段棱柱 + `hub_step_boolean` 并集**（2 点直线路径仍走原 loft）；
+  - `watertight` 增加 `flipped==0`；`step_deep` pairwise 允许空差集/空交集并修正 `mr` 泄漏；
+  - PBR 补光不再复用主光阴影（主光遮挡形状会印到补光上，在平面形成“内嵌矩形”、柱面形成竖条）；
+  - `revolve` 整周且轮廓沿轴无跨度（零体积扁环）时明确拒绝；非盒 fillet/chamfer 报错文案点名
+    “axis-aligned box solids only”，不再只说“no mesh”。
+- 门禁：`tests/cases/gbcadmcp.bs` 增 5 单元（shell.cyl 2415.52 / sweep.bent 272 / bool.curved 3251.32 /
+  fillet.nonbox 报错 / revolve.degenerate 拒绝），金标 `tests/expected/gbcadmcp.out` 57→62 单元；
+  `tests/cases/step_mesh.bs` 增圆柱壳 vol/wt 2 单元（170 单元）；
+  `tests/cases/step_deep.bs` 增 `deep.shell.cyl` 并修正 pairwise 空结果口径（45/45）。
+- 验证：45 用例 × 7 视角（gbcadmcp build→evaluate→render→STL）+ 独立 Python 网格诊断
+  （边界/非流形/共面重叠/自交/翻转/重复退化）**全部零缺陷**；
+  6×6×3=54 组（含 9 组自身）布尔矩阵 `b=0/nm=0/flipped=0`，63 组含自身两两全绿；
+  `bash tests/cad_gate.sh` 8/8 PASS；`bash tests/run.sh =gbcadmcp` / `=step_mesh` / `=step_feature` PASS。
+- 教训：
+  - **T 接修复的容差必须 ≤ 焊接容差**，否则会把“近邻”当“共线”，越修越碎；
+  - 面扫掠 miter 只适用于**开放轮廓/曲面**；实体扫掠的正确语义是逐段棱柱求并；
+  - **watertight 必须含翻向**，否则“封闭但法向错乱”的网格会被判绿；
+  - 空布尔结果是合法语义，测试不能用“三角数>0”一刀切；
+  - 目检+独立诊断比只看 `watertight`/体积更可靠，尤其是共面重叠与薄片重复。
+
+## §437 扩大 STEP/CAD 测试范围后：布尔凹多边形扇形化越界、相贯残差、共棱非流形、带孔布尔壳共面重叠；MCP/测试路径配置化
+
+- 背景（2027-01-02）：按用户要求把 STEP 几何内核测试从 45 个手工用例扩到
+  **158 个配置驱动用例**（逐特征/退化输入/布尔矩阵/曲面布尔/变换装配/序列/尺度/
+  校验/50+ STEP 语料/可编辑 roundtrip），并新增纯标准库诊断器与基线门禁。
+  测试台/门禁同时按 `config/paths.conf` 裁定整改：**不用环境变量、不硬编码绝对路径、
+  产物只落项目内 `.temp`**，MCP 增加 `config/mcp.json` + `--config` 配置接口。
+- 新发现（现象 → 根源 → 处置）：
+  1. **`bool.extrude.revolve.union` 1 对自交**（盒顶/底平面 × 圆柱外侧相贯处）：
+     根源是 `bp_list_to_mesh` 对 CSG 输出多边形用**固定扇形三角化**，凹/退化多边形会
+     产生越界/交叉三角形。修法：改用 `sm_ear_clip_uv`（投影到多边形法向主轴后耳切，
+     退化回退扇形）——union 自交归零；difference/intersection 仍有 1 对残差，
+     属 BSP 平面-曲面相贯的稳健性边界，已登记 `known_boundaries`。
+  2. **`edge.union.touch_edge` 1 条非流形边**：两实体仅共棱，并集在数学上就是非流形
+     输出；流形网格内核无法表示（CGAL 同样要求输出流形）。登记为能力边界。
+  3. **`seq.bool.shell` 8 对共面重叠**：布尔结果（带通孔）再做 shell，内壳带孔底板的
+     三角化在 z=1 处出现重叠（外壳/内壳各 2 分量、水密、无自交）。登记为能力边界，
+     后续可先清理布尔共面碎片再 shell。
+  4. **`step.B2HH6-14-A-84-CW`**（OCC 14 实体装配，10 万三角）：可解析/三角化，
+     但 `flipped_edges≈4249`、`degenerate≈40`、`watertight=false`；作为曲面朝向/
+     退化面的量化目标（基线记录，不直接判 fail）。
+  5. **gbcadmcp 对非标准 JSON `Infinity` 优雅拒绝**（parse error）；测试台最初把
+     `id:null` 的 parse error 当成超时，已修（按当前请求回执处理）。
+  6. **step 语料判据**：`cyl_ap214`/`dangling_ref` 等只有曲面/曲线、无 ADVANCED_FACE，
+     `measure` 0 面是预期——新增 `empty` 状态，避免把“无面语料”误判成内核失败；
+     `dangling_ref` 的引用完整性由 `stepmcp validate` 判。
+- 配置化整改（与 `config/paths.conf` 一致）：
+  - `mcp_common.bs` 新增 `mcp_cfg_load/text/flag/num/path/out_dir`、`mcp_log_enabled`、
+    `mcp_cfg_autosave_path`；`config/mcp.json` 为唯一配置（`resource_root`/`font`/
+    `out_dir`/`log_<server>`/`autosave_<server>`/`gui_root`/`ckb_root`）；
+  - 删除所有 MCP 的 `hub_getenv`（LOG/AUTOSAVE/FONT/ROOT/RES/CKB），
+    `mcp_res_dir`/`mcp_font_path` 不再探测系统目录；`gbcadmcp`/`stepmcp` 支持 `--config`；
+  - `audiomcp` 默认导出落 `out_dir`（`.temp/mcp`），不再写 `/tmp`；
+  - `tests/cases/*mcp*.bs` 与 CAD 用例的产物从 `/tmp/opencode` 改为项目内
+    `.temp/<name>`（展示图仍为 `out/cad_deep`）；`mcp_smoke.py` 改为配置驱动
+    （`config/mcp_smoke.json`，按 `os.name` 判 `.exe`，无 `MCP_SUFFIX` env）；
+  - `mcp_config.sh` 的 `BSAGENT` env 覆盖删除；`profile_mcp_guard.py` 的
+    `BSAGENT`/`W` env 改为 `--agent/--work` CLI。
+- 验证：`tests/tools/cad_suite.py --fast` 158 用例 = **123 pass / 24 reject /
+  3 boundary / 8 empty / 0 fail**（实测 63.5 秒）；`--gate` regress=0/fixed=0/drift=0；
+  `bash tests/cad_suite_gate.sh` PASS；`bash tests/cad_gate.sh` 9/9（含 `cad.suite`）；
+  `tests/tools/mcp_smoke.py` 10/10（Linux，无 `.exe`/env）；`tests/mcp_config.sh` PASS；
+  `tests/run.sh =gbcadmcp/stepmcp/step_mesh/...` 全 PASS；`scan.sh` 404/404 clean。
+- 教训：
+  - **扩大测试范围才会暴露相贯/退化边界**：手工 45 用例全绿时，158 用例仍能量出
+    曲面-平面布尔的自交与共棱非流形；
+  - 测试台本身也会制造假红/假绿：空结果语义、两服务路由、`id:null` parse error、
+    “无面 STEP 语料”都必须显式建模，否则读数不可信；
+  - 基准要区分 **pass / reject / boundary / empty / fail**，并把已知边界写进
+    `known_boundaries`，这样后续修复会显示 FIXED 而不是把边界当回归；
+  - 路径/配置治理不是形式：`config/paths.conf` 的「无 env/无绝对路径/项目内 .temp」
+    是跨平台可复现的前提，MCP 与门禁都应遵守。
+
+## §438 常见规则机械零部件精确表达：轮廓带孔挤出（holes）+ 17 件机械件基准
+
+- 需求（2027-01-02）：STEP 几何内核至少**准确表达常见的规则机械零部件**；复杂自由曲面
+  可暂不处理或简化。此前扩测表明：圆弧回转件、盒/板/支架（无孔）已精确；但「平板开孔/
+  长圆孔/齿轮/螺母」若走「平面×柱面布尔」，会在相贯处残留自交（§437 的 1 对残差）。
+- 方案：**优先单轮廓挤出/单旋转轮廓，绕开曲面布尔**。
+  - `gbcadmcp` 的 `extrude`/`sweep` 新增 `"holes": [[[x,y,z],...],...]`：解析时把每个孔
+    反转后按最右 x 降序 `sm_merge_hole` 桥接进外轮廓（与 STEP 带孔面同口径），再走
+    既有 `hub_step_mesh_extrude` / `hub_step_mesh_sweep`，得到**单轮廓带孔实体**。
+  - 实现：`gbcadmcp_merge_holes`（多孔排序 + 逐孔合并 + 失败回滚/错误文案）；
+    `extrude`/`sweep` 解析处调用；`tree_json` 返回合并后的轮廓（孔以桥接 slit 表示，
+    可回喂 build；单孔独立编辑待后续扩展）。
+  - 常见件口径：平板/安装板/齿轮/螺母 → `extrude` + `holes`；法兰/垫圈/隔套/衬套/
+    滑轮/沉孔盘/阶梯轴 → 单条 `revolve` 轮廓；L/U 支架、V 块、T 槽板 → 凹多边形
+    `extrude`（+ `holes`）；六角螺栓 → 六棱柱 ∪ 圆柱。复杂自由曲面/多曲面相贯按简化。
+- 机械件基准（`config/cad_suite.json` 的 `mechanical` 组，纳入 `cad_suite_baseline`）：
+  17 件 —— 板带 5 孔、双长圆孔板、双方槽板、L 支架（2 孔）、U 支架、法兰、垫圈、隔套、
+  带法兰衬套、V 滑轮、齿轮（中心孔）、六角螺母、六角螺栓（简化）、V 块、T 槽板、
+  沉孔盘、空心弯管。
+- 结果：**17/17 pass** —— 水密、`boundary=0 / nonmanifold=0 / flipped=0`、
+  自交与共面重叠均 0，体积与解析值一致（如 40×20×4 板 + 10×10 方孔 = 2800；
+  80×40×20 T 槽板 = 61600；六角螺母/齿轮/法兰等均对拍）。
+  空心弯管用「外圆 + 内孔」环形轮廓直接扫掠（不再做外/内扫掠差），
+  精确诊断 boundary/nonmanifold/flipped 全 0；`evaluate.watertight` 因检查器 1e-3
+  量化对近重合顶点保守，标为 `watertight_mode:"diag"`（以精确诊断为准）。
+- 验证：`tests/tools/cad_suite.py --fast` 扩到 **175 用例 = 140 pass / 24 reject /
+  3 boundary / 8 empty / 0 fail**（实测 77 秒）；`--gate` regress=0/fixed=0/drift=0；
+  `bash tests/cad_gate.sh` 9/9（含 `cad.suite`）；gbcadmcp 金标增 `gbcadmcp.extrude.holes`
+  单元（63 units）；`tests/run.sh =gbcadmcp/stepmcp/step_mesh/...` PASS；scan 全绿。
+- 教训：
+  - **常见规则件不必都走布尔**：把孔/槽/台阶画进轮廓，用单轮廓挤出/旋转即可得到
+    精确、水密、无自交的实体，且比曲面布尔快得多；
+  - 弯曲扫掠要中空时，用「带孔环形轮廓」一次扫掠，而不是「外扫掠 − 内扫掠」；
+  - 测试里的轮廓生成（长圆孔/stadium）自身画错会制造假红（体积大于毛胚），
+    轮廓方向与半圆侧别必须先自检；
+  - 检查器的 1e-3 量化与焊接 1e-5 容差是两个尺度，近重合顶点会被前者保守判翻向；
+    基准里用 `watertight_mode:"diag"` 明确区分「精确拓扑」与「粗量化读数」。
+
+> AI生成
+
+## §439 STEP/SDF 统一双内核：SDF 入 cad、树内 typ=9、统一场景/材质/相机/导出 + DXF
+
+- 需求（2027-01-02）：① 把 SDF 模块移入 `cad`；② 统一特征树/构造树、材质、场景、
+  相机、渲染、导出（STEP 另算、SDF 可导出网格 STEP、统一 DXF）；③ 是否加 STEP/SDF
+  关键字；④ 大模型选内核还是 CAD 自动选。
+- 目录：`git mv L4-domain/media/hub_sdf.bs L4-domain/cad/hub_sdf.bs`，
+  新模块 `hub_scene.bs`、`hub_cad_dxf.bs` 同放 `L4-domain/cad/`；所有 import/文档
+  路径同步，无 `media/hub_sdf` 残留。
+- 统一树：`HubFt` 增 `sdf: Ptr`（SDF world）与 `sdf_res: I32`，`HUB_FT_SIZE=48`；
+  新增特征 **`typ=9`**（名字 `SDF`）：`prev` 是作用前实体、`i0`(152)=分辨率、
+  `i2`(160)=0 union/1 difference/2 intersection；求值时 SDF world →
+  `sdf_to_mesh_dual`（开边/非流形回退 weld）→ 与 `prev` 网格做 `hub_step_boolean`。
+  API：`hub_ft_sdf_world` / `hub_ft_add_sdf` / `hub_ft_set_sdf` / `hub_ft_has_sdf`。
+  规则特征与 SDF 特征在同一棵树里按任意顺序混合，不再维护第二棵树。
+- 统一材质/场景/相机/渲染：`hub_scene.bs` 持有唯一 `HubFt` 与 yaw/pitch/zoom/res；
+  `hub_ft_set_material` 对任意节点设 PBR、沿 parent 继承，STEP 实体与 SDF 网格共用
+  `hub_step_render_pbr_items`；`hub_scene_render` 直接消费场景相机。
+- 统一导出：`hub_scene_export(fmt)` = stl / stl_ascii / obj / glb / step / dxf。
+  STEP 纯规则树保留可编辑 `BSH_FT_*`，含 SDF 子树时几何按网格写入（允许的 SDF 出口），
+  节点元数据仍保留。DXF 由新模块 `hub_cad_dxf.bs` 统一实现：网格顶点 1e-3 量化去重，
+  逐边统计相邻面在投影轴上的正/反/垂直，只输出剪影边与边界边（平面内部边不输出），
+  写最小 R12（HEADER `$ACADVER`/`$INSUNITS` + TABLES `LAYER 0` + ENTITIES `LINE`），
+  `axis=0` 侧视 / `1` 正视 / `2` 俯视；STEP 规则件与 SDF 网格共用。
+- 内核关键字：节点 `p15`(144) 存 `HUB_FT_KERNEL_AUTO/STEP/SDF`（0/1/2），
+  `hub_ft_set_kernel` / `hub_ft_kernel`（沿 parent 继承）。`gbcadmcp` 的 `build` /
+  `add_feature` / `update_feature` 接受可选 `kernel` 字段，写入节点并在 `tree_json`
+  回显；拼错返回 `kernel must be step|sdf|auto`。目前是提示/标记，真正按标记自动
+  调度放 Phase 3；默认 **CAD 自动选**，大模型仅在需要时覆盖（调度规则见
+  `docs/dual_kernel.md` §5）。
+- 测试：`tests/cases/unified_scene.bs`（16 单元）钉住板+球：SDF dual 2220 三角，
+  树内 union 5118 三角/体积 17071.5，difference 3566/9878.9，统一相机 PNG，
+  STL/OBJ/GLB/STEP/DXF 全导出，DXF 含 `ENTITIES`/`LINE`；替换原 `dual_smoke` 并进
+  `tests/cad_gate.sh`。`gbcadmcp` 增 `gbcadmcp.export.dxf` 与 `gbcadmcp.kernel.step/bad`
+  （66 units），金标已刷新。`cad_gate` 10/10，scan 406/406，doc_index/debt PASS。
+- 已知边界：SDF 子树暂不落参数化 STEP（只写网格 + 节点结构，roundtrip 留 Phase 4）；
+  DXF 是剪影线框，不做隐藏线消除/剖切/标注；混合布尔精度受 `res` 限制；
+  `hub_step_mesh_check` 1e-3 量化对 dual 网格仍可能保守报 6 条非流形，基准以精确诊断
+  + 体积/bbox/三角数为准。
+
+> AI生成
+
+
+## §440 三个 CAD MCP 合并为单一 gbcadmcp：统一路由 + step_*/sdf_* 前缀（40 工具）
+
+- 需求（2027-01-02）：把 `gbcadmcp` / `stepmcp` / `sdfmcp` 三个 CAD MCP 合并成一个进程，
+  同时保留三个独立服务；工具面采用「统一语义主工具 + `step_*`/`sdf_*` 前缀高级工具」。
+- 实现：新增 `L6-app/agent/mcp/caduni_lib.bs`。`caduni_handle(line)` 只解析一次 JSON-RPC：
+  - `initialize` 返回统一说明（`serverInfo.name="gbcadmcp"`，含主工具/step_*/sdf_* 提示与
+    联系邮箱，满足 `mcp_smoke.py`）；
+  - `tools/list` 首次把三份工具常量按 `"name":"` 字节模式插入前缀后合并成合法 JSON 并
+    缓存到 `CADUNI_TOOLS`：主工具 16 + `step_*` 17 + `sdf_*` 7 = **40 个唯一工具**；
+  - `tools/call` 剥前缀后**就地改写** `params.name`（`ir_set_text`，避免 map 追加重复键）
+    再路由到 `stepmcp_call_tool` / `sdfm_call_tool` / `gbcadmcp_call_tool`，未知工具回 `-32602`；
+  - `resources/*`、`prompts/*` 释放本次解析副本后委托 `gbcadmcp_handle`；通知不回包但副作用
+    仍执行（`sdf_build` 等）。
+  `gbcadmcp.bs` 入口改走 `caduni_handle`，启动调用 `sdfm_init()`、退出 `caduni_free()` +
+  `sdfm_free()`；`stepmcp.bs` / `sdfmcp.bs` 独立入口不动。
+- 接口补全：`gbcadmcp` 的 `export` 工具 JSON schema 补 `axis`（DXF 投影轴 0=YZ/1=XZ/2=XY）；
+  `help` 增统一高级工具提示；`docs/gbcadmcp.md`、`docs/dual_kernel.md`、`docs/stepmcp.md`、
+  `docs/sdfmcp.md`、README 同步说明合并入口与前缀。
+- 测试：新增 `tests/cases/caduni.bs` + `tests/expected/caduni.out`（19 单元）钉住
+  initialize、40 工具与合法 JSON、三组 help、`step_inspect/measure/validate`、`sdf_build/
+  inspect/export`、主工具 `build/evaluate`、通知副作用、resources/prompts 委托、
+  未知/非法请求；接入 `tests/cad_gate.sh`（11 案）。`mcp_smoke.py gbcadmcp` 通过
+  （40 tools, instr=826）；`cad_gate`、`scan`、`doc_index_sync`、`debt_ledger` 全绿。
+- 已知边界：按 `kernel` 标记的自动调度仍属 Phase 3 待做；SDF 子树仍不落参数化 STEP
+  （Phase 4）；`sdfmcp` 自己的 `dxf` 仍是 ray-march 投影，暂未迁到统一 `hub_cad_dxf`。
+
+> AI生成
+
+## §441 gbcadmcp 更名 + 内置 GB/T 制图模板 DXF 导出（图层/线型/字体/图框/标题栏）
+
+- 需求（2027-01-02）：输出 DXF 时内置 GB 模板，线型、字体、图层、图框、标题栏符合国家制图
+  标准；先查阅标准再制定模板文件；`cadmcp` 更名为 `gbcadmcp`。
+- 标准依据：GB/T 14689-2008（幅面/图框 a/c）、GB/T 14690-1993（比例）、GB/T 14691-1993
+  （字体高度与长仿宋 0.7 宽）、GB/T 14665-2012（线宽组 0.7/0.35 优先）、GB/T 18229-2000
+  （CAD 图层 01–16、层色/线型/线宽、文字 3.5/5）、GB/T 17450-1998 / 4457.4-2002（图线
+  线素 12d/3d、24d/3d 等）、GB/T 10609.1-2008（180×56 标题栏分区与粗细实线）。
+- 模板文件：新增 `resource/gb_dxf_template.json`（纯 JSON，运行期无需 Python/ezdxf）：
+  - HEADER 变量 `$ACADVER=AC1009`、`$INSUNITS=4`、`$MEASUREMENT=1`、`$LTSCALE`、
+    `$TEXTSTYLE=GB`、`$DIMTXT/$DIMASZ=3.5`；
+  - LTYPE：`CONTINUOUS` + `GB_DASHED` / `GB_DASHED_THICK` / `GB_CENTER` /
+    `GB_CENTER_THICK` / `GB_PHANTOM`（按线宽 d 的 12d/3d、24d/3d 等线素）；
+  - LAYER：系统 `0` + GB/T 18229 的 `01`–`16`（颜色 7/3/2/2/1/32/6…、线型、线宽
+    0.7/0.35/0.25 对应 DXF 370 值 70/35/25）；
+  - STYLE：`GB`（`gbenor.shx` + `gbcbig.shx`，宽高比 0.7）、`GB_ITALIC`（`gbeitc.shx` +
+    `gbcbig.shx`）；
+  - frame：A4–A0 幅面表（a=25，c=5/10）、留装订边图框（细外框/粗内框）、GB/T 10609.1
+    180×56 标题栏（7 行×8 mm、左 80 六列 10/10/16/16/12/16，中 50 其他区，右 50 名称及代号区；
+    外框粗实线、分格细实线、文字 11 层 3.5 mm）；模型包围盒超 A3 时自动升幅并留 5 mm 边距。
+- 实现：`L4-domain/cad/hub_cad_dxf.bs` 升级——用 `json_decode`/IR 读取模板
+  （cwd `resource/gb_dxf_template.json` → `<exe>/../resource/` → `<exe>/resource/`，
+  都缺时用模块内嵌同内容 JSON 回退，独立二进制可用）；输出 999 标准注释 +
+  HEADER/TABLES(LTYPE/LAYER/STYLE)/ENTITIES（图框/标题栏/剪影 LINE 默认 01 层 + 标题栏
+  TEXT），新增 `hub_cad_dxf_set_template(path)` 供覆盖/测试。
+  `hub_scene_export(...,"dxf")` 与 `gbcadmcp export format=dxf` 自动获得 GB 模板。
+- 更名：`cadmcp` → `gbcadmcp`：文件 `L6-app/agent/mcp/gbcadmcp.bs`、
+  `gbcadmcp_lib.bs`、`tests/cases/gbcadmcp.bs`、`docs/gbcadmcp.md`；Makefile 目标/交付件
+  `make gbcadmcp` → `bin/gbcadmcp`；serverInfo/instructions/help/版本日志/resources URI
+  `bshubit://gbcadmcp/manual`/`config/mcp.json`（`log_gbcadmcp`）/`mcp_smoke.json`/
+  `cad_suite.json`/`mcp_smoke.py`/`cad_suite.py`/`cad_gate.sh`/`cad_suite_gate.sh` 全量同步；
+  对外工具名保持原语义不变。
+- 测试：`tests/cases/unified_scene.bs` 增 `scene.dxf.gb`（17 单元）、
+  `tests/cases/gbcadmcp.bs` 增 `gbcadmcp.export.dxf.gb`（67 单元），断言 `$INSUNITS`/
+  `$MEASUREMENT`、`GB_DASHED`/`GB_CENTER_THICK`/`GB_PHANTOM`、`gbenor.shx`/`gbcbig.shx`、
+  剪影 `LINE` 落 `01` 层、标题栏 `TEXT` 在 `11` 层；`doc_index_sync`、`cad_gate`、
+  `mcp_smoke gbcadmcp` 通过。新增 `docs/gb_dxf_template.md` 记录标准依据与模板 schema。
+- 布局修正：图框固定在图纸坐标 (0,0)–(w,h)（不再随模型平移到负坐标），模型剪影居中进内框，
+  `$EXTMIN/$EXTMAX` 覆盖整张图框；`gbcadmcp.export.dxf.gb` 同时断言图框坐标与标题栏文字。
+- 已知边界：DXF 仍为剪影线框，不做隐藏线消除/剖切/标注；R12 的 370 线宽块与 SHX 字体名
+  依赖 CAD 软件解析；`sdfmcp` 自带 `sdf_dxf` 仍为 ray-march 投影，未迁移。
+
+> AI生成
+
+## §442 退役独立 stepmcp/sdfmcp 服务端：保留共享库，CAD 统一为 gbcadmcp（8 MCP）
+
+- 决策（2027-01-02，用户选定方案 1）：`gbcadmcp` 已成为唯一 CAD MCP 入口（主工具 16 +
+  `step_*` 17 + `sdf_*` 7 = 40 工具），独立 `stepmcp`/`sdfmcp` 服务端不再交付。
+- 删除：`L6-app/agent/mcp/stepmcp.bs`、`L6-app/agent/mcp/sdfmcp.bs` 两个 stdio 入口，
+  `bin/stepmcp` / `bin/sdfmcp` 交付件及 `Makefile`、`config/mcp.json`、`config/mcp_smoke.json`、
+  `dsh/bshubit-mcp` 桥接清单中的对应服务；MCP 交付数收敛为 8（imagemcp/audiomcp/
+  videomcp/guimcp/gismcp/binmcp/docmcp/gbcadmcp）。
+- 保留：`stepmcp_lib.bs` / `sdfmcp_lib.bs` 作为共享库继续被 `caduni_lib.bs` 路由；
+  库级门禁 `tests/cases/stepmcp.bs`、`sdfmcp.bs`、`sdfmcp_fuzz.bs` 保留；
+  日志/自动保存配置键与 resource URI 统一到 `gbcadmcp`。
+- 同步：`tests/run.sh` 库级用例、`cad_gate.sh`、`cad_suite.py`、`mcp_smoke.py`、
+  `dsh/bshubit-mcp/*`、README/docs、`skill.bs` 3D 指引与 `hub_audit` 模块基线。
+- 验证：`=stepmcp` / `=sdfmcp` / `=sdfmcp_fuzz` / `=caduni` / `=gbcadmcp` /
+  `=unified_scene` / `=mcp_real` / `mcp_smoke` 8/8、`hub_audit_gate`（orphan 0，
+  exact 5，struct 220）、`cad_suite_gate`、`cad_gate`、`doc_index_sync`、`debt_ledger`、
+  `hygiene_scan`、`name_uniq`、`tool_count_sync`、`l46_consumers`、`xref_ledger` PASS。
+- 边界：历史文档 `CHANGELOG.md`/`DEBT.md`/`plans/` 中旧服务名保留作沿革；库级别名无兼容需求
+  （无 `bin/stepmcp`、`bin/sdfmcp`）。
 
 > AI生成

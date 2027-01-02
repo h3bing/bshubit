@@ -195,23 +195,24 @@ python3 tests/tools/mcp_stdio_probe.py \
 
 ---
 
-## 九、sdfmcp：SDF 几何内核的 MCP
+## 九、sdfmcp_lib：SDF 几何内核（gbcadmcp 的 sdf_* 工具）
 
-`server_lib.bs` 之外，本目录还有一套面向大模型建模的 MCP：
+共享库 `sdfmcp_lib.bs` 是 `gbcadmcp` 的 SDF 内核实现（原独立 `sdfmcp` 服务端已退役）：
 
 | 文件 | 职责 |
 |---|---|
-| `sdfmcp.bs` | stdio 入口：逐行读 → `sdfmcp_handle` → 逐行写 |
-| `sdfmcp_lib.bs` | 协议 + 七个工具（help / build / inspect / tx / export / render / dxf）+ SDF 会话 |
+| `sdfmcp_lib.bs` | 协议 + 七个工具（help / build / inspect / tx / export / render / dxf）+ SDF 会话；由 `caduni_lib.bs` 以 `sdf_*` 前缀路由 |
 | `../../../docs/sdfmcp.md` | 交互设计、操作目录、回执格式、三层回退与边界 |
-| `../../../tests/cases/sdfmcp.bs` | 金标门禁（69 条判线） |
+| `../../../tests/cases/sdfmcp.bs` | 库级金标门禁（93 条判线） |
+| `../../../tests/cases/sdfmcp_fuzz.bs` | 坏输入门禁 |
 
-大模型写一张扁平 JSON 操作表，`hub_sdf` 负责求值；`build` 整批原子，
-失败零改动，成功可 `tx undo`，旧 id 在 undo 之后明确报 `stale_ref`。
+大模型写一张扁平 JSON 操作表，`hub_sdf` 负责求值；`sdf_build` 整批原子，
+失败零改动，成功可 `sdf_tx undo`，旧 id 在 undo 之后明确报 `stale_ref`。
 
 ```bash
-bin/bshost L6-app/agent/mcp/sdfmcp.bs --run < requests.jsonl
+bin/bshost L6-app/agent/mcp/gbcadmcp.bs --run < requests.jsonl
 bash tests/run.sh =sdfmcp
+bash tests/run.sh =caduni
 ```
 
 ---
@@ -317,35 +318,36 @@ bash tests/run.sh =docmcp
 
 ---
 
-## 十四、cadmcp：JSON 特征树驱动的 CAD 建模 MCP
+## 十四、gbcadmcp：JSON 特征树驱动的 CAD 建模 MCP
 
 上层 CAD 建模 MCP：大模型生成 JSON 特征树（装配/零件/实体/特征），`build` 原子建树，
 `render` 返回 PNG 与体积/面积/水密统计，`tree_json` / `update_feature` 回读修改，
-`export format=step` 通过特征树求值写出内嵌 `BSH_FT_*` 元数据的可编辑 STEP。
-支持简单特征（extrude/revolve/sweep/shell/chamfer/fillet）与嵌套/n 元布尔
-（union/difference/intersection）组合复杂零件，共 15 工具。
+`export format=step` 通过特征树求值写出内嵌 `BSH_FT_*` 元数据的可编辑 STEP；
+`export format=dxf` 套用内置 GB/T 制图模板（GB/T 18229 01–16 图层、GB/T 17450 线型、
+GB/T 14691 长仿宋字体、GB/T 14689 图框与 GB/T 10609.1 标题栏，模板
+`resource/gb_dxf_template.json`）。支持简单特征（extrude/revolve/sweep/shell/chamfer/fillet）与
+嵌套/n 元布尔（union/difference/intersection）组合复杂零件，共 16 工具。
 
 ```bash
-make cadmcp
-bin/bshost L6-app/agent/mcp/cadmcp.bs --run < requests.jsonl
-bash tests/run.sh =cadmcp
+make gbcadmcp
+bin/bshost L6-app/agent/mcp/gbcadmcp.bs --run < requests.jsonl
+bash tests/run.sh =gbcadmcp
 ```
 
-手册见 [`docs/cadmcp.md`](../../../docs/cadmcp.md)。
+手册见 [`docs/gbcadmcp.md`](../../../docs/gbcadmcp.md)。
 
-## 十五、stepmcp：STEP（ISO 10303-21）底层内核 MCP
+## 十五、stepmcp_lib：STEP（ISO 10303-21）底层内核（gbcadmcp 的 step_* 工具）
 
-底层 STEP 内核：解析任意 STEP 并做 `inspect` / `tessellate` / `measure` / `validate` /
-`render` / `export`，以及网格级 `transform` / `extrude` / `revolve` / `boolean` /
-`offset` / `shell` / `repair` / `chamfer` / `section` 等运算；不承载特征树建模闭环，
-建模入口是 `cadmcp`。
+共享库 `stepmcp_lib.bs`：解析任意 STEP 并做 `step_inspect` / `step_tessellate` / `step_measure` /
+`step_validate` / `step_render` / `step_export`，以及网格级 `step_transform` / `step_extrude` /
+`step_revolve` / `step_boolean` / `step_offset` / `step_shell` / `step_repair` / `step_chamfer` /
+`step_section` 等运算；原独立 `stepmcp` 服务端已退役，由 `gbcadmcp` 经 `caduni_lib.bs` 统一路由。
+不承载特征树建模闭环，建模入口是 `gbcadmcp` 主工具。
 
 ```bash
-make stepmcp
-bin/bshost L6-app/agent/mcp/stepmcp.bs --run < requests.jsonl
+bin/bshost L6-app/agent/mcp/gbcadmcp.bs --run < requests.jsonl
 bash tests/run.sh =stepmcp
+bash tests/run.sh =caduni
 ```
 
 手册见 [`docs/stepmcp.md`](../../../docs/stepmcp.md)。
-
----

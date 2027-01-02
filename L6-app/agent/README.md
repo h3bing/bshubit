@@ -1694,7 +1694,7 @@ Agent Core
         │     └─ Delegate tools（task.<profile>）
         │
         ├── MCP Broker（per host / per session）
-        │     ├─ sculta / sdfmcp
+        │     ├─ gbcadmcp（主工具 + step_* / sdf_*）/ sculta
         │     ├─ imagemcp / videomcp / audiomcp
         │     └─ lifecycle / health / restart / audit
         │
@@ -1722,7 +1722,7 @@ Agent Core
 | 文生视频（时间轴） | `produce(video)` + `verify` | `anim`（script/out/format） | 帧数/时长/格式 |
 | 文生视频（MCP） | `produce(video)` + `verify` | `mcp.videomcp.build` → `render` → `export` | ffprobe/帧检查 |
 | 音频 | `produce(audio)` + `verify` | `mcp.audiomcp.build` → `render`/`export` | WAV/AIFF 解析 |
-| 3D | `produce(mesh)` + `verify` | `mcp.sculta.eval`/`export` 或 `mcp.sdfmcp.build`/`export` | mesh 解码 |
+| 3D | `produce(mesh)` + `verify` | `mcp.gbcadmcp.sdf_build`/`sdf_export` 或 `mcp.sculta.eval`/`export` | mesh 解码 |
 | 研究/审查 | `research` + `verify` | 并行 `task.run(research-worker)` / `read` / `api_lookup` / `mcp.search` | 引用/证据 |
 | 混合多模态 | `delegate` + `wait` + `produce` | `task.run(image/video/doc-worker)` 并行 → `task.wait` → 集成 → `verify` | 每个工件 + 最终交付 |
 
