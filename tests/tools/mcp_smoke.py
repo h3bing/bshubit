@@ -46,6 +46,10 @@ def project_root():
 ROOT = project_root()
 EXE = ".exe" if os.name == "nt" else ""
 
+# 交付件文件名保持不变（DSH 插件按文件名拉起），对外 brand 名可不同：
+# docmcp 二进制自 0.2.0 起对外品牌为 Doc2Canvas（serverInfo.name=doc2canvas）。
+SERVER_BRAND = {"docmcp": "doc2canvas"}
+
 
 def load_config(path):
     with open(path, "r", encoding="utf-8") as f:
@@ -80,7 +84,8 @@ def build_probes(cfg):
                                     {"op": "point", "id": "b", "lon": 121.473, "lat": 31.230},
                                     {"op": "distance", "a": "a", "b": "b"}]}),
         "binmcp": ("info", {"path": bshost}),
-        "docmcp": ("formats", {}),
+        "docmcp": ("render", {"from": "markdown", "content": "# smoke\n\nDoc2Canvas",
+                              "preset": "xhs", "h": 480}),
         "gbcadmcp": ("build", {"tree": {"name": "S", "parts": [{"name": "p", "body": {"name": "b",
                      "features": [{"type": "extrude", "profile": {"type": "circle", "r": 5},
                                    "dz": 4}]}}]}}),
@@ -131,6 +136,7 @@ def check(name, probes, results):
     if not os.path.exists(exe):
         results.append((name, "MISSING", "%s not found" % exe))
         return
+    brand = SERVER_BRAND.get(name, name)
     c = Client(exe)
     try:
         c.send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
@@ -145,8 +151,8 @@ def check(name, probes, results):
         si = info.get("serverInfo") or {}
         instr = info.get("instructions") or ""
         problems = []
-        if si.get("name") != name:
-            problems.append("serverInfo.name=%r" % si.get("name"))
+        if si.get("name") != brand:
+            problems.append("serverInfo.name=%r (want %r)" % (si.get("name"), brand))
         if not instr:
             problems.append("empty instructions")
         if "h3bing@163.com" not in instr:
@@ -182,11 +188,11 @@ def check(name, probes, results):
         except Exception:
             uris = []
             problems.append("resources/list 不是合法 JSON")
-        if "bshubit://%s/manual" % name not in uris:
-            problems.append("resources 缺少 bshubit://%s/manual" % name)
+        if "bshubit://%s/manual" % brand not in uris:
+            problems.append("resources 缺少 bshubit://%s/manual" % brand)
         c.rid += 1
         c.send({"jsonrpc": "2.0", "id": c.rid, "method": "resources/read",
-                "params": {"uri": "bshubit://%s/manual" % name}})
+                "params": {"uri": "bshubit://%s/manual" % brand}})
         raw = c.recv(30)
         try:
             body = json.loads(raw)["result"]["contents"][0]["text"]

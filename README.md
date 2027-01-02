@@ -153,15 +153,24 @@ op 目录、回执读法与边界见 [`docs/gismcp.md`](docs/gismcp.md)。
 
 工具与边界见 [`docs/binmcp.md`](docs/binmcp.md)。
 
-`bin/docmcp` 是文档处理 MCP：把 `doc_pipe` 的 58 种文档格式（markdown/html/json/docx/xlsx/pptx/pdf/epub/rtf/odt/…）
-统一 IR 暴露成 `formats` / `convert` / `extract` / `render`：
-任意格式互转（文本 JSON / 二进制 base64 / `out` 落盘）、任意格式抽纯文本或 Markdown、文档渲染成 PNG/JPEG/GIF/BMP/TIFF/PNM image content（字体/画布/边距/字号/行距/间距/配色可配，并支持导出 PDF）：
+**`bin/docmcp` 是对外品牌 `Doc2Canvas`（文档出图画布）的 MCP**（0.2.0）：把 `doc_pipe` 的 58 种文档格式
+（markdown/html/json/docx/xlsx/pptx/pdf/epub/csv/dxf/mermaid/svg…）经统一 IR **渲染到无限画布长图**
+（固定宽度、高度随内容增长，输出 PNG/JPEG/GIF/BMP/TIFF/PNM image content；内置 `doc`/`wechat`/`xhs`/`dark`
+预设与 17 项版式/配色参数），并保留 `convert`（格式互转 / 多页 PDF 导出）、`extract`（抽纯文本）、`formats`、`help`。
+离线单引擎：无浏览器、无 Office/LibreOffice、无 API Key；输入全走 `content`/`content_b64`，无状态可托管：
 
 ```json
-{ "mcpServers": { "docmcp": { "command": "<repo>/bin/docmcp" } } }
+{ "mcpServers": { "doc2canvas": { "command": "<repo>/bin/docmcp" } } }
 ```
 
-格式清单、回执读法与边界见 [`docs/docmcp.md`](docs/docmcp.md)。
+魔搭 MCP 广场（可托管部署 / uvx，wheel 构建脚本 `scripts/build_doc2canvas_wheel.py`）：
+
+```json
+{ "mcpServers": { "doc2canvas": { "command": "uvx", "args": ["bshubit-doc2canvas"] } } }
+```
+
+格式清单、回执读法与边界见 [`docs/docmcp.md`](docs/docmcp.md)；魔搭上架材料见
+[`docs/modelscope/doc2canvas/`](docs/modelscope/doc2canvas/README.zh.md)。
 
 `gbcadmcp` 是 JSON 特征树驱动的 CAD 建模 MCP：大模型生成 JSON 特征树，`build` 建树，
 `render` 返回 PNG 预览与体积/面积/水密统计，`export` 通过特征树求值写出模型文件（`format=step`
